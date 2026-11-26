@@ -750,13 +750,64 @@ func (k packetKind) dialSelection(ctx context.Context, origin connOrigin, _ time
 	return conn, nil, err
 }
 
-func (k packetKind) wrap(c net.PacketConn, origin connOrigin, _ func()) net.PacketConn {
-	return k.s.wrapPacket(c, origin, k.destination)
+func (k packetKind) wrap(c net.PacketConn, origin connOrigin, release func()) net.PacketConn {
+	return k.s.wrapPacket(c, origin, k.destination, release)
 }
 
 // recheck holds because the release sweep closes only sessions already
 // waiting on a reply.
 func (packetKind) recheck() bool { return true }
+
+// errTrialDialTimeout is a trial's setup that outlasted its member's probe
+// timeout.
+var errTrialDialTimeout = errors.New("trial setup timed out")
+
+// dialTrial runs dial within limit, the trial member's probe timeout, which
+// the setup of a slow but healthy route fits in, so a member on trial that
+// never connects leaves the caller time to dial the selection. Past limit,
+// or once ctx ends, it abandons dial and closes the conn it may still
+// return. The context dial gets lives until release is called, which the
+// caller must do once done with conn, since conn may use it.
+func dialTrial[C io.Closer](ctx context.Context, limit time.Duration, dial func(context.Context) (C, error)) (conn C, release func(), err error) {
+	type result struct {
+		conn C
+		err  error
+	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	done := make(chan result, 1)
+	go func() {
+		conn, err := dial(dialCtx)
+		done <- result{conn, err}
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			cancel()
+			return r.conn, nil, r.err
+		}
+		if err := ctx.Err(); err != nil {
+			cancel()
+			// Its close may block, which mustn't hold the caller.
+			go r.conn.Close()
+			return conn, nil, err
+		}
+		return r.conn, cancel, nil
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	cancel()
+	go func() {
+		if r := <-done; r.err == nil {
+			r.conn.Close()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return conn, nil, err
+	}
+	return conn, nil, errTrialDialTimeout
+}
 
 // setUp sets up a conn of kind k: through a member on trial if one is due,
 // else through the selection, failing over once to another member, and
@@ -764,20 +815,37 @@ func (packetKind) recheck() bool { return true }
 func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect, k K) (C, error) {
 	var none C
 	network := k.network()
-	if err := s.awaitStreakReplacement(ctx, network); err != nil {
+	if err := ctx.Err(); err != nil {
 		return none, err
 	}
-	if trial, ok := s.takeTrial(network); ok {
-		conn, err := k.dial(ctx, trial.out)
+	if s.isClosed() {
+		return none, net.ErrClosed
+	}
+	// A trial due goes first: the probes a release waits on can't decide.
+	trial, ok := s.takeTrial(network)
+	if !ok {
+		if err := s.awaitStreakReplacement(ctx, network); err != nil {
+			return none, err
+		}
+		trial, ok = s.takeTrial(network)
+	}
+	if ok {
+		// An override tunes probes, not user traffic: it may lengthen the
+		// trial's budget but not cut it short.
+		typ := trial.out.Type()
+		limit := max(behaviorFor(typ).probeTimeout, s.behavior(typ).probeTimeout)
+		conn, release, err := dialTrial(ctx, limit, func(ctx context.Context) (C, error) { return k.dial(ctx, trial.out) })
 		switch {
 		case err == nil && s.originCurrent(trial):
-			return k.wrap(conn, trial, nil), nil
+			return k.wrap(conn, trial, release), nil
 		case err == nil:
 			// Removed during the setup: no one's trial.
 			conn.Close()
+			release()
 		default:
 			s.logger.ErrorContext(ctx, err)
-			if !errors.Is(ctx.Err(), context.Canceled) && !destinationFailed(err) {
+			// A caller giving up says nothing about the member on trial.
+			if ctx.Err() == nil && !destinationFailed(err) {
 				s.noteTrialFailed(trial, network)
 			}
 		}
@@ -830,7 +898,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		return none, err
 	}
 	if !discarded {
-		s.recordUserFailure(origin, adapter.UserFailureDial, dialed, network, err)
+		s.recordSetupFailure(origin, dialed, network, err)
 	}
 
 	// Fast failover: try one alternate from the current rank. The active
@@ -855,7 +923,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		// The primary dial used up most of the caller's deadline, so an
 		// alternate cut off by it isn't charged.
 		if ctx.Err() == nil {
-			s.recordUserFailure(altOrigin, adapter.UserFailureDial, dialed, network, err)
+			s.recordSetupFailure(altOrigin, dialed, network, err)
 		}
 		outerTag, ladderGeneration = altOrigin.out.Tag(), altOrigin.generation
 	}
@@ -903,8 +971,9 @@ func (s *MutableAutoSelect) wrapStream(conn net.Conn, network string, destinatio
 		if report.confirms() {
 			wrapped.slowResponseAfter = earlyConfirmAfter
 		}
-		report.stream, report.release = wrapped, release
+		report.stream = wrapped
 	}
+	report.release = release
 	s.access.Lock()
 	if N.NetworkName(network) == N.NetworkTCP && s.originCurrentLocked(origin) {
 		trackConnLocked(&s.tcpStreams, o.Tag(), wrapped)
@@ -951,8 +1020,9 @@ func (s *MutableAutoSelect) originCurrentLocked(origin connOrigin) bool {
 }
 
 // wrapPacket watches each exchange on a handle first addressed to
-// destination, and tracks the handle until it closes.
-func (s *MutableAutoSelect) wrapPacket(conn net.PacketConn, origin connOrigin, destination M.Socksaddr) net.PacketConn {
+// destination, and tracks the handle until it closes, then calls release if
+// it isn't nil.
+func (s *MutableAutoSelect) wrapPacket(conn net.PacketConn, origin connOrigin, destination M.Socksaddr, release func()) net.PacketConn {
 	o := origin.out
 	tag := o.Tag()
 	report := s.makeHooks(origin, N.NetworkUDP)
@@ -963,7 +1033,7 @@ func (s *MutableAutoSelect) wrapPacket(conn net.PacketConn, origin connOrigin, d
 	if destination = destination.Unwrap(); destination.IsValid() {
 		wrapped.exchanges.lastDest = destination.String()
 	}
-	report.packet = wrapped
+	report.packet, report.release = wrapped, release
 	s.access.Lock()
 	if s.originCurrentLocked(origin) {
 		trackConnLocked(&s.udpHandles, tag, wrapped)
@@ -1062,7 +1132,7 @@ func (s *MutableAutoSelect) closeStuckUDPLocked(tag, dest string) {
 // idle or hadn't waited long enough then. Otherwise a release it allows is
 // applied. Caller must hold s.access.
 func (s *MutableAutoSelect) afterUDPFailureLocked(tag string) {
-	if s.selected(N.NetworkUDP) != tag && !s.streakSinceLocked(tag, N.NetworkUDP).IsZero() {
+	if s.selected(N.NetworkUDP) != tag && s.udpFailedSinceAnswerLocked(tag) {
 		s.closeStuckUDPLocked(tag, "")
 	}
 	s.reselectUDPLocked()
@@ -1072,7 +1142,7 @@ func (s *MutableAutoSelect) afterUDPFailureLocked(tag string) {
 // latest probe failed, or a confirmed failure gated it. Caller must hold
 // s.access.
 func (s *MutableAutoSelect) failingLocked(tag string) bool {
-	if !s.streakSinceLocked(tag, N.NetworkUDP).IsZero() {
+	if s.udpFailedSinceAnswerLocked(tag) {
 		return true
 	}
 	h, ok := s.peekHistoryLocked(tag)
@@ -1083,7 +1153,18 @@ func (s *MutableAutoSelect) failingLocked(tag string) bool {
 	return consec > 0 || gated
 }
 
-// reselectUDPLocked applies a pending release of the UDP selection for
+// udpFailedSinceAnswerLocked reports whether tag's UDP failure streak
+// reached the limit with no UDP answer since, within the failure window, as
+// failedSinceAnswer has it. Caller must hold s.access.
+func (s *MutableAutoSelect) udpFailedSinceAnswerLocked(tag string) bool {
+	if !s.streakSinceLocked(tag, N.NetworkUDP).IsZero() {
+		return true
+	}
+	h, ok := s.peekHistoryLocked(tag)
+	return ok && h.failedSinceAnswer(streakUDP, time.Now(), s.hist.userFailureWindow)
+}
+
+// reselectUDPLocked applies a pending releaseof the UDP selection for
 // consecutive failures without waiting for the next ListenPacket, which an
 // app holding one socket never makes. Caller must hold s.access.
 func (s *MutableAutoSelect) reselectUDPLocked() {
@@ -2150,6 +2231,23 @@ func (s *MutableAutoSelect) recordUserFailure(origin connOrigin, kind adapter.Us
 	return s.recordUserFailureIf(nil, origin, kind, opened, network, cause)
 }
 
+// recordSetupFailure records the failed setup of a conn on network through
+// origin, dialed at dialed. One the stack aborted, as Windows does both on a
+// dead path and on the device's own network going, is charged only once
+// failureSettle shows the network held, as a transport lost under a conn is.
+func (s *MutableAutoSelect) recordSetupFailure(origin connOrigin, dialed time.Time, network string, err error) {
+	if !stackAborted(err) {
+		s.recordUserFailure(origin, adapter.UserFailureDial, dialed, network, err)
+		return
+	}
+	if s.pausedBefore(dialed) {
+		return
+	}
+	s.afterSettle(func(settled func() bool) {
+		s.recordUserFailureIf(settled, origin, adapter.UserFailureDial, dialed, network, err)
+	})
+}
+
 // recordUserFailureIf is recordUserFailure, except that it records nothing
 // unless current, called with s.access held, reports true. A nil current
 // always does.
@@ -2544,17 +2642,28 @@ func (s *MutableAutoSelect) trialDueLocked(network, sticky string, t *trialState
 		(s.outageSuspectedLocked() || s.probesCantDecideLocked(network, sticky))
 }
 
-// probesCantDecideLocked reports whether the latest probe of sticky,
-// network's selection, failed while no member it could move to has passed
-// one since that probe started: until one does, probes can't tell whether
-// the selection alone is failing. Caller must hold s.access.
+// probesCantDecideLocked reports whether probes can't tell whether sticky,
+// network's selection, alone is failing: its latest probe failed while no
+// member it could move to has passed one since that probe started, or its
+// failure streak is at the limit and every such member failed a probe since,
+// while its own is still to come. Caller must hold s.access.
 func (s *MutableAutoSelect) probesCantDecideLocked(network, sticky string) bool {
-	if !s.latestProbeFailedLocked(sticky) {
+	now := time.Now()
+	if s.latestProbeFailedLocked(sticky) {
+		since := s.probeMembers[sticky].outcome.started
+		pool := s.replacementPoolLocked(now, network, sticky)
+		return len(pool) > 0 && !slices.ContainsFunc(pool, func(c rankedCandidate) bool { return s.passedSinceLocked(c.tag, since) })
+	}
+	since := s.streakSinceLocked(sticky, network)
+	if since.IsZero() {
 		return false
 	}
-	since := s.probeMembers[sticky].outcome.started
-	pool := s.replacementPoolLocked(time.Now(), network, sticky)
-	return len(pool) > 0 && !slices.ContainsFunc(pool, func(c rankedCandidate) bool { return s.passedSinceLocked(c.tag, since) })
+	pool := s.replacementPoolLocked(now, network, sticky)
+	return len(pool) > 0 && !slices.ContainsFunc(pool, func(c rankedCandidate) bool {
+		state := s.probeMembers[c.tag]
+		return state == nil || state.outcome == nil || state.outcome.success || state.outcome.completed.Before(since) ||
+			!s.outcomeCurrentLocked(c.tag, state.outcome)
+	})
 }
 
 // trialForLocked returns network's trial state if it is still that of
@@ -2687,7 +2796,16 @@ func (s *MutableAutoSelect) noteSelectionUnansweredLocked(network, tag, dest str
 			return
 		}
 	}
-	if network == N.NetworkUDP && s.trialDueLocked(network, tag, t, now) && len(s.replacementPoolLocked(now, network, tag)) > 0 {
+	if network == N.NetworkUDP {
+		s.closeForTrialLocked(tag, dest, now)
+	}
+}
+
+// closeForTrialLocked closes the UDP sessions of tag, the UDP selection,
+// stuck on dest, unless dest is "", if a trial for it is due and a member to
+// try exists. Caller must hold s.access.
+func (s *MutableAutoSelect) closeForTrialLocked(tag, dest string, now time.Time) {
+	if s.trialDueLocked(N.NetworkUDP, tag, s.trialsLocked(N.NetworkUDP), now) && len(s.replacementPoolLocked(now, N.NetworkUDP, tag)) > 0 {
 		s.closeStuckUDPLocked(tag, dest)
 	}
 }
@@ -2713,23 +2831,39 @@ func (s *MutableAutoSelect) moveToTrialLocked(network, prev, tag string) {
 }
 
 // outageRecheckInterval spaces the probes that look for the end of a
-// suspected outage. Without them only the periodic cycle, minutes apart,
-// would notice a member coming back while the selection stays down.
-const outageRecheckInterval = 5 * time.Second
+// suspected outage for its first outageRecheckSteady, then doubles up to
+// outageRecheckMax. Without them only the periodic cycle, minutes apart,
+// would notice a member coming back while the selection stays down; most
+// outages end within the first minute, and past it a device left on a
+// network with no internet would spend its radio and battery on them.
+const (
+	outageRecheckInterval = 5 * time.Second
+	outageRecheckSteady   = 90 * time.Second
+	outageRecheckMax      = 2 * time.Minute
+)
 
-// armOutageRecheckLocked probes, every outageRecheckInterval while an
-// outage is suspected and background probing runs, the TCP selection and the
-// members it would move to, a few at a time in turn. Their failures are forgiven, and a pass ends the
+// armOutageRecheckLocked probes, while an outage is suspected and background
+// probing runs, the TCP selection and the members it would move to, a few at
+// a time in turn: every outageRecheckInterval for the suspicion's first
+// outageRecheckSteady, then at twice the previous wait, up to
+// outageRecheckMax. Their failures are forgiven, and a pass ends the
 // suspicion. A pause stops it and probing going idle ends it; waking and
-// probing resuming arm it again. Caller must hold s.access.
+// probing resuming arm it again from outageRecheckInterval, as a new
+// suspicion does. Caller must hold s.access.
 func (s *MutableAutoSelect) armOutageRecheckLocked() {
+	s.armOutageRecheckAfterLocked(outageRecheckInterval)
+}
+
+func (s *MutableAutoSelect) armOutageRecheckAfterLocked(delay time.Duration) {
 	if s.outageRecheck != nil {
 		s.outageRecheck.Stop()
 	}
-	s.outageRecheck = time.AfterFunc(outageRecheckInterval, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		s.access.Lock()
 		defer s.access.Unlock()
-		if s.isClosed() || s.paused() || !s.probing || !s.outageSuspectedLocked() {
+		// One already firing when a later arm replaced it leaves it be.
+		if s.outageRecheck != timer || s.isClosed() || s.paused() || !s.probing || !s.outageSuspectedLocked() {
 			return
 		}
 		sticky := s.selected(N.NetworkTCP)
@@ -2743,8 +2877,13 @@ func (s *MutableAutoSelect) armOutageRecheckLocked() {
 		}
 		s.recheckNext += maxReplacementProbes
 		s.forceProbesLocked(tags...)
-		s.armOutageRecheckLocked()
+		next := delay
+		if time.Since(s.outageSince) >= outageRecheckSteady {
+			next = min(2*delay, outageRecheckMax)
+		}
+		s.armOutageRecheckAfterLocked(next)
 	})
+	s.outageRecheck = timer
 }
 
 // probeSelectionAfterOutageLocked probes the TCP selection again once

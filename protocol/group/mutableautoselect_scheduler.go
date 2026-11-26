@@ -386,6 +386,10 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 	}
 	// After the need above is settled, so a probe it requests stands.
 	s.settleAfterOutageLocked(attempt.tag, outcome)
+	// A probe that leaves the probes unable to decide may make a trial due.
+	if sticky := s.selected(N.NetworkUDP); sticky != "" {
+		s.closeForTrialLocked(sticky, "", time.Now())
+	}
 	// A pass since the switch was decided ends the run of failures it rests
 	// on.
 	if p := &s.pendingConfirmedFailure; success && p.tag == attempt.tag && !attempt.started.Before(p.at) {

@@ -18,7 +18,8 @@ func TestPeerAnswered(t *testing.T) {
 func TestFailedLocally(t *testing.T) {
 	assert.True(t, failedLocally(opErr("connectex", windows.WSAENETUNREACH)))
 	assert.True(t, failedLocally(opErr("wsasend", windows.WSAENETDOWN)))
-	assert.True(t, failedLocally(opErr("wsarecv", syscall.WSAECONNABORTED)))
+	assert.False(t, failedLocally(opErr("wsarecv", syscall.WSAECONNABORTED)), "a dead path's timeout aborts too")
+	assert.True(t, lostTransport(opErr("wsarecv", syscall.WSAECONNABORTED)), "so it is charged only if the network held")
 	assert.False(t, failedLocally(opErr("wsarecv", syscall.WSAECONNRESET)))
 	assert.False(t, failedLocally(nil))
 }

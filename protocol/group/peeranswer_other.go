@@ -21,3 +21,7 @@ func peerAnswered(err error) bool {
 func failedLocally(err error) bool {
 	return errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.ENETDOWN) || errors.Is(err, syscall.ECONNABORTED)
 }
+
+// stackAborted reports false: only Windows aborts a conn on a dead path the
+// same way as on a lost network.
+func stackAborted(error) bool { return false }

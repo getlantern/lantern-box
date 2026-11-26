@@ -330,14 +330,14 @@ func (h *localHistory) streakCounts(now time.Time, window time.Duration) (counts
 func (h *localHistory) clearStreak(network streakNet) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.streaks[network].count = 0
+	h.streaks[network].count, h.streaks[network].limitAt = 0, time.Time{}
 }
 
 func (h *localHistory) clearStreaks() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for i := range h.streaks {
-		h.streaks[i].count = 0
+		h.streaks[i].count, h.streaks[i].limitAt = 0, time.Time{}
 	}
 }
 
@@ -347,8 +347,20 @@ func (h *localHistory) clearStreakBefore(network streakNet, t time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.streaks[network].at.Before(t) {
-		h.streaks[network].count = 0
+		h.streaks[network].count, h.streaks[network].limitAt = 0, time.Time{}
 	}
+}
+
+// failedSinceAnswer reports whether network's streak reached
+// consecutiveUserFailureLimit with no answer since, its latest failure
+// within window of now, though a failure since may have started it over: a
+// member whose streak ran out on a conn opened too long after the one before
+// it still hasn't served.
+func (h *localHistory) failedSinceAnswer(network streakNet, now time.Time, window time.Duration) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.streaks[network]
+	return !st.limitAt.IsZero() && !st.lastAnswerAt.After(st.limitAt) && st.count > 0 && ageWithin(now, st.at, window)
 }
 
 // limitReachedAt returns when network's streak live at now reached
@@ -437,7 +449,7 @@ type failureStreak struct {
 func (st *failureStreak) extend(at, opened time.Time, window, retryWindow time.Duration) {
 	switch {
 	case st.live(at, window) == 0:
-		st.count, st.firstAt, st.started = 1, at, opened
+		st.count, st.firstAt, st.started, st.limitAt = 1, at, opened, time.Time{}
 	case opened.IsZero() || !opened.After(st.at):
 		return
 	case retryWindow > 0 && opened.Sub(st.opened) > retryWindow:

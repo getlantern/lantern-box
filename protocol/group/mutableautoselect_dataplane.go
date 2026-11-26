@@ -37,6 +37,18 @@ const earlyConfirmAfter = 1500 * time.Millisecond
 // gave up, so the wait is judged while the handle is open.
 const defaultUDPUnansweredAfter = 1500 * time.Millisecond
 
+// A UDP handle that has had replies, once reported unanswered, is reported
+// again only once it has had no reply for udpRepeatSilence since the send it
+// first waited on: longer than RTCP's 5s report interval, randomized up to
+// 7.5s, so a held call whose only replies are RTCP reports isn't taken for a
+// dead relay. A handle whose replies have been slower waits twice the longest
+// delay one took, up to udpUnansweredMax. Its first report isn't delayed, so
+// an app's retry still starts an exchange of its own, which chains with it.
+const (
+	udpRepeatSilence = 8 * time.Second
+	udpUnansweredMax = 15 * time.Second
+)
+
 // defaultUnansweredAfter is how long a conn must have waited, for its first
 // response or for more data, before a local close counts as the caller giving
 // up on it. Shorter waits are as likely to be a caller abandoning a request
@@ -239,9 +251,10 @@ func (r *connReport) failure(kind adapter.UserFailureKind, cause error) {
 }
 
 // lostTransport reports whether err is a conn closed under it, as when its
-// member's transport was torn down, with nothing to say what tore it down.
+// member's transport was torn down, or one the stack aborted, as stackAborted
+// reports, with nothing to say what tore it down.
 func lostTransport(err error) bool {
-	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)
+	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || stackAborted(err)
 }
 
 func (r *connReport) charge(kind adapter.UserFailureKind, cause error) {
@@ -413,6 +426,12 @@ type datagramExchanges struct {
 	reportedDest     string
 	lastAnswerNotify time.Time
 	notifiedSources  sourceSet
+	// silentSince is when the first send since the latest reply went out,
+	// or zero once a reply came, maxReplyDelay the longest a reply has
+	// taken from such a send, and replied whether any reply has come.
+	silentSince   time.Time
+	maxReplyDelay time.Duration
+	replied       bool
 	// The current wait's id; its sends still under way and how many joined
 	// it; the join order of the earliest send that sent, or -1; and the
 	// latest destination waited on before it began.
@@ -729,8 +748,29 @@ func (w *dataPlaneWatchdog) beginDatagramWait(dest M.Socksaddr) datagramWait {
 	started := datagramWait{id: x.waitID, since: time.Now(), dest: to}
 	x.awaitingSince, x.waitSends, x.waitJoins, x.waitSentSeq, x.waitPrevDest = started.since, 1, 0, -1, x.lastDest
 	x.lastDest, x.awaitingDest = to, to
-	w.armUnansweredLocked(started.since.Add(w.unansweredAfter))
+	w.armUnansweredLocked(w.unansweredDueLocked(started.since))
 	return started
+}
+
+// unansweredDueLocked returns when a UDP wait begun at since is reported
+// unanswered. Caller must hold ioMu.
+func (w *dataPlaneWatchdog) unansweredDueLocked(since time.Time) time.Time {
+	x := w.udp
+	due := since.Add(w.unansweredAfter)
+	// A handle that never had a reply has no reply cadence to wait out.
+	if x.reportedSinceAnswer && x.replied && !x.silentSince.IsZero() {
+		if repeat := x.silentSince.Add(x.repeatSilenceLocked()); repeat.After(due) {
+			return repeat
+		}
+	}
+	return due
+}
+
+// repeatSilenceLocked returns how long a handle that has had replies goes
+// without one before it is reported again. Caller must hold the watchdog's
+// ioMu.
+func (x *datagramExchanges) repeatSilenceLocked() time.Duration {
+	return max(udpRepeatSilence, min(2*x.maxReplyDelay, udpUnansweredMax))
 }
 
 // armUnansweredLocked has the unanswered timer fire by due. Caller must hold
@@ -766,7 +806,10 @@ func (w *dataPlaneWatchdog) endDatagramSend(wait datagramWait, sent bool) {
 	if sent && (x.waitSentSeq < 0 || wait.seq < x.waitSentSeq) {
 		x.waitSentSeq = wait.seq
 		x.awaitingSince, x.awaitingDest, x.lastDest = wait.since, wait.dest, wait.dest
-		w.armUnansweredLocked(wait.since.Add(w.unansweredAfter))
+		if x.silentSince.IsZero() {
+			x.silentSince = wait.since
+		}
+		w.armUnansweredLocked(w.unansweredDueLocked(wait.since))
 		return
 	}
 	if x.waitSends > 0 || x.waitSentSeq >= 0 {
@@ -804,7 +847,11 @@ func (w *dataPlaneWatchdog) noteDatagramReceived(at time.Time, source M.Socksadd
 	}
 	// The timer, finding no wait, lapses.
 	x.awaitingSince = time.Time{}
-	x.reportedSinceAnswer = false
+	x.reportedSinceAnswer, x.replied = false, true
+	if !x.silentSince.IsZero() {
+		x.maxReplyDelay = max(x.maxReplyDelay, at.Sub(x.silentSince))
+		x.silentSince = time.Time{}
+	}
 	if notify {
 		x.lastAnswerNotify = at
 	}
@@ -874,12 +921,13 @@ func (w *dataPlaneWatchdog) fireUnansweredWhileOpen() {
 	// Until one of its sends has sent, the wait may be for nothing; a send
 	// that does re-arms the timer.
 	waiting := !since.IsZero() && x.waitSentSeq >= 0 && !w.closed.Load()
-	report := waiting && time.Since(since) >= w.unansweredAfter
+	due := w.unansweredDueLocked(since)
+	report := waiting && !time.Now().Before(due)
 	switch {
 	case report:
 		x.awaitingSince, x.reportedSinceAnswer, x.reportedDest = time.Time{}, true, dest
 	case waiting:
-		w.armUnansweredLocked(since.Add(w.unansweredAfter))
+		w.armUnansweredLocked(due)
 	}
 	w.ioMu.Unlock()
 	if report {
@@ -889,14 +937,14 @@ func (w *dataPlaneWatchdog) fireUnansweredWhileOpen() {
 
 // awaitingReply reports whether the handle's latest exchange (with dest,
 // unless dest is "") went unanswered: reported with no reply since, or
-// waiting at least unansweredAfter since a send that went out.
+// waiting past when it is reported, as unansweredDueLocked has it.
 func (w *dataPlaneWatchdog) awaitingReply(now time.Time, dest string) bool {
 	w.ioMu.Lock()
 	defer w.ioMu.Unlock()
 	x := w.udp
 	return (x.reportedSinceAnswer && (dest == "" || x.reportedDest == dest)) ||
 		(!x.awaitingSince.IsZero() && x.waitSentSeq >= 0 && (dest == "" || x.awaitingDest == dest) &&
-			now.Sub(x.awaitingSince) >= w.unansweredAfter)
+			!now.Before(w.unansweredDueLocked(x.awaitingSince)))
 }
 
 func (w *dataPlaneWatchdog) firstWrite() time.Time {
@@ -936,7 +984,11 @@ func (w *dataPlaneWatchdog) closeUnanswered() {
 	default:
 		since = w.lastIO
 	}
-	report := !since.IsZero() && time.Since(since) >= w.unansweredAfter && w.stalled.CompareAndSwap(false, true)
+	due := since.Add(w.unansweredAfter)
+	if w.unansweredWhileOpen && !since.IsZero() {
+		due = w.unansweredDueLocked(since)
+	}
+	report := !since.IsZero() && !time.Now().Before(due) && w.stalled.CompareAndSwap(false, true)
 	if report && w.unansweredWhileOpen {
 		// The open-handle timer must not report this wait as well.
 		w.udp.awaitingSince = time.Time{}
