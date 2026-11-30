@@ -151,13 +151,20 @@ func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations
 		// whole batch would hold every packet in it until the last one's
 		// turn and then send them at once, a stall and a burst instead of
 		// the pace the throttle sets.
+		// A packet too big for the path is skipped, the rest still sent,
+		// as sing's own fallback batch writer does.
+		var tooBig error
 		for i, buffer := range buffers {
 			if err := c.WritePacket(buffer, destinations[i]); err != nil {
+				if N.IsPacketTooBig(err) {
+					tooBig = err
+					continue
+				}
 				buf.ReleaseMulti(buffers[i+1:])
 				return err
 			}
 		}
-		return nil
+		return tooBig
 	}
 	total := 0
 	for _, buffer := range buffers {

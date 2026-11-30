@@ -19,11 +19,16 @@ import (
 type batchConn struct {
 	N.PacketConn
 	batches, bytes, singles int
+	// tooBig makes WritePacket fail packets of this size with EMSGSIZE.
+	tooBig int
 }
 
 func (c *batchConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	defer buffer.Release()
+	if c.tooBig > 0 && buffer.Len() == c.tooBig {
+		return N.ErrPacketTooBig
+	}
 	c.singles++
-	buffer.Release()
 	return nil
 }
 
@@ -121,4 +126,18 @@ func TestPacketConnBatchMismatched(t *testing.T) {
 	bufs, _ := batchOf(t, 100, 200)
 	require.ErrorIs(t, w.WritePacketBatch(bufs, []M.Socksaddr{{}}), os.ErrInvalid)
 	assert.Zero(t, under.batches)
+}
+
+// While throttled, a packet too big for the path is skipped and the rest of
+// the batch still sent, as sing's own fallback batch writer does.
+func TestPacketConnBatchThrottledSkipsTooBig(t *testing.T) {
+	throttler := NewThrottler(0)
+	throttler.Enable(1 << 30)
+	under := &batchConn{tooBig: 9000}
+	w, ok := bufio.CreatePacketBatchWriter(newBatchTestConn(t, under, throttler))
+	require.True(t, ok)
+	bufs, dests := batchOf(t, 100, 9000, 300)
+	err := w.WritePacketBatch(bufs, dests)
+	require.True(t, N.IsPacketTooBig(err), "got %v", err)
+	assert.Equal(t, 2, under.singles, "the packets around the oversized one weren't sent")
 }
