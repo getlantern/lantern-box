@@ -402,4 +402,4 @@ require (
 // uot and the timeout wrappers, recvmmsg reads through ExtendedPacketConn;
 // getlantern/sing lantern/uot-batch). Later sing changes the
 // HTTP handler API sing-box-minimal 1.14.2 uses.
-replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.3
+replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.4
