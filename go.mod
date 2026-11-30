@@ -397,3 +397,8 @@ require (
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 	zombiezen.com/go/sqlite v0.13.1 // indirect
 )
+
+// sing at upstream 879f831 plus UoT batch writes and ExtendedPacketConn
+// batch reads (getlantern/sing lantern/uot-batch). Later sing changes the
+// HTTP handler API sing-box-minimal 1.14.2 uses.
+replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.1
