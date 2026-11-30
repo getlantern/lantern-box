@@ -61,7 +61,7 @@ require (
 	github.com/quic-go/quic-go v0.62.0
 	github.com/refraction-networking/water v0.7.1-alpha
 	github.com/sagernet/quic-go v0.61.0-sing-box-mod.7
-	github.com/sagernet/sing v0.9.7-0.20261110064203-492048d905a7
+	github.com/sagernet/sing v0.9.7-0.20261125120603-879f83111cc3
 	github.com/sagernet/sing-box v1.14.2
 	github.com/sagernet/sing-quic v0.7.1-0.20260924092235-6a3a24d65b99
 	github.com/sagernet/sing-tun v0.9.6-0.20260924001923-ddaa4ca25e3b
