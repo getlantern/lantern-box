@@ -7,6 +7,7 @@ import (
 
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -118,6 +119,42 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 	}
 
 	return c.PacketConn.WritePacket(buffer, destination)
+}
+
+// CreatePacketBatchWriter passes batch writes through to the connection
+// beneath, when it takes them, so a burst of packets can go out in one
+// write. The batch is counted, and throttled, as WritePacket does each
+// packet; the throttler runs on debt, so one wait for the batch's total
+// holds the same rate.
+func (c *PacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	w, ok := bufio.CreatePacketBatchWriter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &packetBatchWriter{conn: c, writer: w}, true
+}
+
+type packetBatchWriter struct {
+	conn   *PacketConn
+	writer N.PacketBatchWriter
+}
+
+func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	total := 0
+	for _, buffer := range buffers {
+		total += buffer.Len()
+	}
+	if total > 0 {
+		c := w.conn
+		c.usage.addBytes(int64(total), c.trafficCategory)
+		if c.throttler.IsEnabled() {
+			if err := c.throttler.WaitWrite(c.ctx, total); err != nil {
+				buf.ReleaseMulti(buffers)
+				return err
+			}
+		}
+	}
+	return w.writer.WritePacketBatch(buffers, destinations)
 }
 
 // Close releases the connection's usage and closes the underlying packet
