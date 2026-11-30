@@ -1,12 +1,17 @@
 package datacap
 
 import (
+	"context"
+	"io"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/canceler"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/assert"
@@ -140,4 +145,69 @@ func TestPacketConnBatchThrottledSkipsTooBig(t *testing.T) {
 	err := w.WritePacketBatch(bufs, dests)
 	require.True(t, N.IsPacketTooBig(err), "got %v", err)
 	assert.Equal(t, 2, under.singles, "the packets around the oversized one weren't sent")
+}
+
+// deadlineConn's reads wait out the read deadline, as a flow's reads do
+// while it only downloads.
+type deadlineConn struct {
+	batchConn
+	mu       sync.Mutex
+	deadline time.Time
+	stop     chan struct{}
+}
+
+func (c *deadlineConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *deadlineConn) ReadPacket(*buf.Buffer) (M.Socksaddr, error) {
+	c.mu.Lock()
+	wait := time.Until(c.deadline)
+	c.mu.Unlock()
+	select {
+	case <-c.stop:
+		return M.Socksaddr{}, io.EOF
+	case <-time.After(wait):
+		return M.Socksaddr{}, os.ErrDeadlineExceeded
+	}
+}
+
+// A throttled batch that takes longer than the flow's idle timeout keeps the
+// flow alive, as the same packets written one by one would: the timeout
+// wrapper sing-box puts above the trackers sees each paced packet go out.
+func TestPacketConnThrottledBatchKeepsTimeoutActive(t *testing.T) {
+	const timeout = 150 * time.Millisecond
+	throttler := NewThrottler(0)
+	throttler.Enable(20_000) // the first 20 KB at once, then 1,000 bytes every 50 ms
+	under := &deadlineConn{stop: make(chan struct{})}
+	c := newBatchTestConn(t, under, throttler)
+	ctx, conn := canceler.NewTimeoutPacketConn(context.Background(), c, timeout)
+	w, ok := bufio.CreatePacketBatchWriter(conn)
+	require.True(t, ok, "batch writer not passed through")
+
+	read := make(chan error, 1)
+	go func() {
+		b := buf.New()
+		defer b.Release()
+		_, err := conn.ReadPacket(b)
+		read <- err
+	}()
+
+	sizes := make([]int, 28)
+	for i := range sizes {
+		sizes[i] = 1000
+	}
+	bufs, dests := batchOf(t, sizes...)
+	start := time.Now()
+	require.NoError(t, w.WritePacketBatch(bufs, dests))
+	require.Greater(t, time.Since(start), 2*timeout, "the batch was too quick to test the timeout")
+	assert.Equal(t, 28, under.singles)
+	assert.NoError(t, context.Cause(ctx), "the flow timed out during the batch")
+
+	close(under.stop)
+	assert.ErrorIs(t, <-read, io.EOF)
+	assert.NoError(t, context.Cause(ctx))
 }

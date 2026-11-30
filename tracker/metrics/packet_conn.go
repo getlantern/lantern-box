@@ -87,6 +87,12 @@ type packetBatchWriter struct {
 }
 
 func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	return w.WritePacketBatchProgress(buffers, destinations, nil)
+}
+
+// WritePacketBatchProgress passes a pacing writer's per-packet progress up
+// from beneath, for the timeout wrapper above.
+func (w *packetBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer, destinations []M.Socksaddr, progress func()) error {
 	if len(destinations) != len(buffers) {
 		buf.ReleaseMulti(buffers)
 		return os.ErrInvalid
@@ -99,5 +105,5 @@ func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations
 	if total > 0 {
 		w.conn.tracker.TrackIO(tx, total, w.conn.attrs)
 	}
-	return w.writer.WritePacketBatch(buffers, destinations)
+	return N.WritePacketBatchProgress(w.writer, buffers, destinations, progress)
 }

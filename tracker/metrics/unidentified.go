@@ -181,11 +181,17 @@ type unidentifiedBatchWriter struct {
 }
 
 func (w *unidentifiedBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	return w.WritePacketBatchProgress(buffers, destinations, nil)
+}
+
+// WritePacketBatchProgress passes a pacing writer's per-packet progress up
+// from beneath, for the timeout wrapper above.
+func (w *unidentifiedBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer, destinations []M.Socksaddr, progress func()) error {
 	total := 0
 	for _, b := range buffers {
 		total += b.Len()
 	}
-	if err := w.writer.WritePacketBatch(buffers, destinations); err != nil {
+	if err := N.WritePacketBatchProgress(w.writer, buffers, destinations, progress); err != nil {
 		return err
 	}
 	w.conn.io.countTx(int64(total))

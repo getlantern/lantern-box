@@ -141,6 +141,13 @@ type packetBatchWriter struct {
 }
 
 func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	return w.WritePacketBatchProgress(buffers, destinations, nil)
+}
+
+// WritePacketBatchProgress calls progress after each packet written. A
+// throttled batch can take longer than the flow's idle timeout, so the
+// timeout wrapper above needs each packet, not only the end of the batch.
+func (w *packetBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer, destinations []M.Socksaddr, progress func()) error {
 	if len(destinations) != len(buffers) {
 		buf.ReleaseMulti(buffers)
 		return os.ErrInvalid
@@ -163,6 +170,9 @@ func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations
 				buf.ReleaseMulti(buffers[i+1:])
 				return err
 			}
+			if progress != nil {
+				progress()
+			}
 		}
 		return tooBig
 	}
@@ -173,7 +183,7 @@ func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations
 	if total > 0 {
 		c.usage.addBytes(int64(total), c.trafficCategory)
 	}
-	return w.writer.WritePacketBatch(buffers, destinations)
+	return N.WritePacketBatchProgress(w.writer, buffers, destinations, progress)
 }
 
 // Close releases the connection's usage and closes the underlying packet

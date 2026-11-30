@@ -111,3 +111,36 @@ func TestUnidentifiedPacketConnPassesBatchesThrough(t *testing.T) {
 		return sumByDirection(rm, "proxy.unidentified.io")["transmit"] == 250
 	}, 2e9, 1e7, "the batch wasn't counted as transmitted")
 }
+
+// progressConn takes batches reporting each packet, as datacap's paced
+// writer does while a device is throttled.
+type progressConn struct {
+	batchConn
+}
+
+func (c *progressConn) WritePacketBatchProgress(buffers []*buf.Buffer, destinations []M.Socksaddr, progress func()) error {
+	for range buffers {
+		progress()
+	}
+	return c.WritePacketBatch(buffers, destinations)
+}
+
+// Both metrics conns pass a pacing writer's per-packet progress up, so the
+// timeout wrapper above them sees a long paced batch as active.
+func TestPacketConnsForwardBatchProgress(t *testing.T) {
+	tracker := NewTracker(context.Background())
+	defer tracker.Close()
+	conns := map[string]N.PacketConn{
+		"metrics":      NewPacketConn(&progressConn{}, testAttributes(), tracker),
+		"unidentified": tracker.RoutedPacketConnection(context.Background(), &progressConn{}, adapter.InboundContext{}, nil, nil),
+	}
+	for name, conn := range conns {
+		w, ok := bufio.CreatePacketBatchWriter(conn)
+		require.True(t, ok, name)
+		progressed := 0
+		// Empty packets track no bytes: the tracker's loop, which Close
+		// doesn't wait for, would otherwise race the next test's setup.
+		require.NoError(t, N.WritePacketBatchProgress(w, packets(t, 0, 0), []M.Socksaddr{{}, {}}, func() { progressed++ }), name)
+		assert.Equal(t, 2, progressed, "%s didn't pass progress up", name)
+	}
+}
