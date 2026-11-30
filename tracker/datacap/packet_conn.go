@@ -2,6 +2,7 @@ package datacap
 
 import (
 	"context"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -113,6 +114,7 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 		// Apply throttling before write (token bucket wait)
 		if c.throttler.IsEnabled() {
 			if waitErr := c.throttler.WaitWrite(c.ctx, packetSize); waitErr != nil {
+				buffer.Release() // WritePacket owns it
 				return waitErr
 			}
 		}
@@ -123,9 +125,8 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 
 // CreatePacketBatchWriter passes batch writes through to the connection
 // beneath, when it takes them, so a burst of packets can go out in one
-// write. The batch is counted, and throttled, as WritePacket does each
-// packet; the throttler runs on debt, so one wait for the batch's total
-// holds the same rate.
+// write. A batch is counted as WritePacket counts each packet; while the
+// device is throttled, its packets go out one by one, each paced.
 func (c *PacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
 	w, ok := bufio.CreatePacketBatchWriter(c.PacketConn)
 	if !ok {
@@ -140,19 +141,30 @@ type packetBatchWriter struct {
 }
 
 func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	if len(destinations) != len(buffers) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	c := w.conn
+	if c.throttler.IsEnabled() {
+		// Packet by packet, each waiting its own turn: one wait for the
+		// whole batch would hold every packet in it until the last one's
+		// turn and then send them at once, a stall and a burst instead of
+		// the pace the throttle sets.
+		for i, buffer := range buffers {
+			if err := c.WritePacket(buffer, destinations[i]); err != nil {
+				buf.ReleaseMulti(buffers[i+1:])
+				return err
+			}
+		}
+		return nil
+	}
 	total := 0
 	for _, buffer := range buffers {
 		total += buffer.Len()
 	}
 	if total > 0 {
-		c := w.conn
 		c.usage.addBytes(int64(total), c.trafficCategory)
-		if c.throttler.IsEnabled() {
-			if err := c.throttler.WaitWrite(c.ctx, total); err != nil {
-				buf.ReleaseMulti(buffers)
-				return err
-			}
-		}
 	}
 	return w.writer.WritePacketBatch(buffers, destinations)
 }

@@ -8,6 +8,7 @@ import (
 	semconv "github.com/getlantern/semconv"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"go.opentelemetry.io/otel/attribute"
@@ -159,6 +160,36 @@ func (c *unidentifiedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.Count
 
 func (c *unidentifiedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
 	return c.PacketConn, []N.CountFunc{c.io.countTx}
+}
+
+// CreatePacketBatchWriter passes batch writes through to the conn beneath,
+// when it takes them. Copy loops strip this conn when it's outermost, by
+// UnwrapPacketWriter, but not beneath another wrapper, such as the timeout
+// sing-box puts around QUIC flows. A batch is counted once written, as
+// WritePacket counts each packet.
+func (c *unidentifiedPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	w, ok := bufio.CreatePacketBatchWriter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &unidentifiedBatchWriter{conn: c, writer: w}, true
+}
+
+type unidentifiedBatchWriter struct {
+	conn   *unidentifiedPacketConn
+	writer N.PacketBatchWriter
+}
+
+func (w *unidentifiedBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	total := 0
+	for _, b := range buffers {
+		total += b.Len()
+	}
+	if err := w.writer.WritePacketBatch(buffers, destinations); err != nil {
+		return err
+	}
+	w.conn.io.countTx(int64(total))
+	return nil
 }
 
 func (c *unidentifiedPacketConn) Upstream() any {

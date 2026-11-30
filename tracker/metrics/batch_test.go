@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
@@ -84,4 +85,29 @@ func TestPacketConnNoBatchesBeneath(t *testing.T) {
 	defer tracker.Close()
 	_, ok := bufio.CreatePacketBatchWriter(NewPacketConn(rejectingPacketConn{}, testAttributes(), tracker))
 	assert.False(t, ok)
+}
+
+// Beneath another wrapper, where copy loops can't strip it, an unidentified
+// conn passes batches through and counts them once written.
+func TestUnidentifiedPacketConnPassesBatchesThrough(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	sdkotel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	SetupMetricsManager(geo.NoLookup{}, "")
+	tracker := NewTracker(context.Background())
+	defer tracker.Close()
+
+	under := &batchConn{}
+	conn := tracker.RoutedPacketConnection(context.Background(), under, adapter.InboundContext{}, nil, nil)
+	_, ok := conn.(*unidentifiedPacketConn)
+	require.True(t, ok, "got %T, want an unidentified conn", conn)
+	w, ok := bufio.CreatePacketBatchWriter(conn)
+	require.True(t, ok, "batch writer not passed through")
+	require.NoError(t, w.WritePacketBatch(packets(t, 100, 150), []M.Socksaddr{{}, {}}))
+	assert.Equal(t, 1, under.batches)
+
+	require.Eventually(t, func() bool {
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(context.Background(), &rm))
+		return sumByDirection(rm, "proxy.unidentified.io")["transmit"] == 250
+	}, 2e9, 1e7, "the batch wasn't counted as transmitted")
 }

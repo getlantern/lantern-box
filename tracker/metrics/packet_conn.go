@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -86,6 +87,10 @@ type packetBatchWriter struct {
 }
 
 func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	if len(destinations) != len(buffers) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
 	total := 0
 	for i, buffer := range buffers {
 		w.conn.attrs.notePacketDestination(destinations[i])

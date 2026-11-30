@@ -1,6 +1,7 @@
 package datacap
 
 import (
+	"os"
 	"testing"
 
 	"github.com/sagernet/sing-box/log"
@@ -17,7 +18,13 @@ import (
 // batchConn is a packet conn that takes batches, recording them.
 type batchConn struct {
 	N.PacketConn
-	batches, bytes int
+	batches, bytes, singles int
+}
+
+func (c *batchConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	c.singles++
+	buffer.Release()
+	return nil
 }
 
 func (c *batchConn) WritePacketBatch(buffers []*buf.Buffer, _ []M.Socksaddr) error {
@@ -72,19 +79,46 @@ func TestPacketConnBatchCounted(t *testing.T) {
 	assert.Equal(t, int64(600), c.usage.pendingBytes())
 }
 
-// With throttling on, a batch waits on the throttler as its packets would;
-// a wait cut short by the connection closing fails the batch, which is
-// released and never written.
-func TestPacketConnBatchThrottled(t *testing.T) {
+// While the device is throttled, a batch goes out packet by packet, each
+// paced by the throttler, rather than held for the whole batch's turn and
+// sent at once.
+func TestPacketConnBatchThrottledPacketByPacket(t *testing.T) {
 	throttler := NewThrottler(0)
-	throttler.Enable(1) // a byte a second: any batch waits
+	throttler.Enable(1 << 30) // throttled, but too fast to slow the test
+	under := &batchConn{}
+	c := newBatchTestConn(t, under, throttler)
+	w, ok := bufio.CreatePacketBatchWriter(c)
+	require.True(t, ok)
+
+	bufs, dests := batchOf(t, 100, 200, 300)
+	require.NoError(t, w.WritePacketBatch(bufs, dests))
+	assert.Zero(t, under.batches, "a throttled batch went out as one write")
+	assert.Equal(t, 3, under.singles)
+	assert.Equal(t, int64(600), c.usage.pendingBytes())
+}
+
+// A throttle wait cut short by the connection closing fails the batch,
+// which is released and never written.
+func TestPacketConnBatchThrottleCancelled(t *testing.T) {
+	throttler := NewThrottler(0)
+	throttler.Enable(1) // a byte a second: any packet waits
 	under := &batchConn{}
 	c := newBatchTestConn(t, under, throttler)
 	w, ok := bufio.CreatePacketBatchWriter(c)
 	require.True(t, ok)
 
 	c.cancel() // as Close does
-	bufs, dests := batchOf(t, 500)
+	bufs, dests := batchOf(t, 500, 500)
 	require.Error(t, w.WritePacketBatch(bufs, dests))
-	assert.Zero(t, under.batches, "a batch whose wait was cut short was written")
+	assert.Zero(t, under.batches+under.singles, "packets whose wait was cut short were written")
+}
+
+// A batch whose buffers and destinations don't match is refused unwritten.
+func TestPacketConnBatchMismatched(t *testing.T) {
+	under := &batchConn{}
+	w, ok := bufio.CreatePacketBatchWriter(newBatchTestConn(t, under, nil))
+	require.True(t, ok)
+	bufs, _ := batchOf(t, 100, 200)
+	require.ErrorIs(t, w.WritePacketBatch(bufs, []M.Socksaddr{{}}), os.ErrInvalid)
+	assert.Zero(t, under.batches)
 }
