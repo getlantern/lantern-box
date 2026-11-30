@@ -419,6 +419,9 @@ func (m *mockPauseManager) WaitActive() {
 	panic("not implemented") // TODO: Implement
 }
 
+func (m *mockPauseManager) WaitActiveContext(ctx context.Context) {
+}
+
 func (m *mockPauseManager) RegisterCallback(callback pause.Callback) *list.Element[pause.Callback] {
 	return nil
 }
