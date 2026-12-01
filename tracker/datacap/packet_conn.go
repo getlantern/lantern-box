@@ -2,11 +2,13 @@ package datacap
 
 import (
 	"context"
+	"os"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -112,12 +114,76 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 		// Apply throttling before write (token bucket wait)
 		if c.throttler.IsEnabled() {
 			if waitErr := c.throttler.WaitWrite(c.ctx, packetSize); waitErr != nil {
+				buffer.Release() // WritePacket owns it
 				return waitErr
 			}
 		}
 	}
 
 	return c.PacketConn.WritePacket(buffer, destination)
+}
+
+// CreatePacketBatchWriter passes batch writes through to the connection
+// beneath, when it takes them, so a burst of packets can go out in one
+// write. A batch is counted as WritePacket counts each packet; while the
+// device is throttled, its packets go out one by one, each paced.
+func (c *PacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	w, ok := bufio.CreatePacketBatchWriter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &packetBatchWriter{conn: c, writer: w}, true
+}
+
+type packetBatchWriter struct {
+	conn   *PacketConn
+	writer N.PacketBatchWriter
+}
+
+func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	return w.WritePacketBatchProgress(buffers, destinations, nil)
+}
+
+// WritePacketBatchProgress calls progress after each packet written. A
+// throttled batch can take longer than the flow's idle timeout, so the
+// timeout wrapper above needs each packet, not only the end of the batch.
+func (w *packetBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer, destinations []M.Socksaddr, progress func()) error {
+	if len(destinations) != len(buffers) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	c := w.conn
+	if c.throttler.IsEnabled() {
+		// Packet by packet, each waiting its own turn: one wait for the
+		// whole batch would hold every packet in it until the last one's
+		// turn and then send them at once, a stall and a burst instead of
+		// the pace the throttle sets.
+		// A packet too big for the path is skipped, the rest still sent,
+		// as sing's own fallback batch writer does.
+		var tooBig error
+		for i, buffer := range buffers {
+			if err := c.WritePacket(buffer, destinations[i]); err != nil {
+				if N.IsPacketTooBig(err) {
+					tooBig = err
+					continue
+				}
+				buf.ReleaseMulti(buffers[i+1:])
+				return err
+			}
+			if progress != nil {
+				progress()
+			}
+		}
+		return tooBig
+	}
+	total := 0
+	for _, buffer := range buffers {
+		total += buffer.Len()
+	}
+	if total > 0 {
+		c.usage.addBytes(int64(total), c.trafficCategory)
+	}
+	return N.WritePacketBatchProgress(w.writer, buffers, destinations, progress)
 }
 
 // Close releases the connection's usage and closes the underlying packet

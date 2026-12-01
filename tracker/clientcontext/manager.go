@@ -488,6 +488,10 @@ func (c *readPacketConn) writeAck(destination metadata.Socksaddr) error {
 	return nil
 }
 
+// WriterReplaceable lets copy loops write to the connection beneath,
+// batches included: the connection only inspects what's read.
+func (c *readPacketConn) WriterReplaceable() bool { return true }
+
 func (c *readPacketConn) Upstream() any {
 	return c.PacketConn
 }
