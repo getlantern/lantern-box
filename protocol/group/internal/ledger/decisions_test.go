@@ -12,12 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This file checks the Book's decisions against eventOracle, which is
-// written from the rules alone and shares none of the Book's code: it keeps
-// every event it is given and judges them in event-time order, a switch and
-// its inheritance included, however late each report came.
-
-// evKind is the kind of an event delivered to both.
 type evKind uint8
 
 const (
@@ -27,6 +21,7 @@ const (
 	evDepart                // owner is released as n's selection at t
 	evEra                   // a network change or pause starts an era at t
 	evOutage                // an outage is suspected (open), or ends at t
+	evAbsolve               // uncount owner's failures on n seen before t
 )
 
 type schedEvent struct {
@@ -34,12 +29,13 @@ type schedEvent struct {
 	e       Event
 	owner   Owner
 	net     Net
-	t       time.Time // when a switch, departure or outage's end happened
+	t       time.Time // effective time of a call other than an outcome
 	open    bool      // for an outage, whether it began rather than ended
 	deliver time.Time
 }
 
 func (s schedEvent) String() string {
+	delivered := s.deliver.Sub(t0)
 	switch s.kind {
 	case evOutcome, evTrial:
 		k := "out"
@@ -47,25 +43,30 @@ func (s schedEvent) String() string {
 			k = "trial"
 		}
 		return fmt.Sprintf("%s{%s %v o=%v st=%v w=%v at=%v d=%d c=%d @%v}", k, s.e.Member.Tag, s.e.Net, s.e.Outcome,
-			s.e.Started.Sub(t0), s.e.Waiting.Sub(t0), s.e.At.Sub(t0), s.e.Dest, s.e.Conn, s.deliver.Sub(t0))
+			s.e.Started.Sub(t0), s.e.Waiting.Sub(t0), s.e.At.Sub(t0), s.e.Dest, s.e.Conn, delivered)
 	case evSwitch:
-		return fmt.Sprintf("switch{%s->%s %v t=%v}", s.owner.Tag, sel.Tag, s.net, s.t.Sub(t0))
+		return fmt.Sprintf("switch{%s->%s %v t=%v @%v}", s.owner.Tag, sel.Tag, s.net, s.t.Sub(t0), delivered)
+	case evDepart:
+		return fmt.Sprintf("depart{%s %v t=%v @%v}", s.owner.Tag, s.net, s.t.Sub(t0), delivered)
 	case evEra:
-		return fmt.Sprintf("era{t=%v}", s.t.Sub(t0))
+		return fmt.Sprintf("era{t=%v @%v}", s.t.Sub(t0), delivered)
 	case evOutage:
-		return fmt.Sprintf("outage{open=%v t=%v}", s.open, s.t.Sub(t0))
+		return fmt.Sprintf("outage{open=%v t=%v @%v}", s.open, s.t.Sub(t0), delivered)
+	case evAbsolve:
+		return fmt.Sprintf("absolve{%s %v t=%v @%v}", s.owner.Tag, s.net, s.t.Sub(t0), delivered)
 	default:
-		return fmt.Sprintf("depart{%s %v t=%v}", s.owner.Tag, s.net, s.t.Sub(t0))
+		return fmt.Sprintf("event{%d @%v}", s.kind, delivered)
 	}
 }
 
-// eventOracle judges by the rules, in event-time order.
+// eventOracle replays events in event-time order to check the Book's decisions independently.
 type eventOracle struct {
-	r        Rules
-	outcomes []Event
-	trials   []Event
-	switches []schedEvent
-	departs  []schedEvent
+	r           Rules
+	outcomes    []Event
+	trials      []Event
+	switches    []schedEvent
+	departs     []schedEvent
+	absolutions []schedEvent
 	// eraStart is when the latest era began: no failure, miss or trial
 	// outcome of an attempt begun before it counts.
 	eraStart time.Time
@@ -167,31 +168,25 @@ func eventOrder(a, b Event) int {
 	}
 	return cmp.Or(a.At.Compare(b.At), b.Started.Compare(a.Started), cmp.Compare(trial(a), trial(b)),
 		cmp.Compare(a.Outcome, b.Outcome), a.Waiting.Compare(b.Waiting), cmp.Compare(a.Dest, b.Dest),
-		strings.Compare(a.Member.Tag, b.Member.Tag), cmp.Compare(a.Conn, b.Conn), cmp.Compare(boolInt(a.Silent), boolInt(b.Silent)))
-}
-
-// oracleStreak is m's run on n live at now: whether it has reached the
-// limit, and when; and whether every failure in it is a UDP miss to one
-// destination, and which.
-type oracleStreak struct {
-	atLimit, oneDest bool
-	limitAt          time.Time
-	dest             uint64
-	// count, firstAt and onlyOneDest describe the live run whether or not
-	// it reached the limit.
-	count       int
-	firstAt     time.Time
-	onlyOneDest bool
+		strings.Compare(a.Member.Tag, b.Member.Tag), cmp.Compare(a.Member.Membership, b.Member.Membership),
+		strings.Compare(a.TrialFor.Tag, b.TrialFor.Tag), cmp.Compare(a.TrialFor.Membership, b.TrialFor.Membership),
+		cmp.Compare(a.Conn, b.Conn), cmp.Compare(boolInt(a.Silent), boolInt(b.Silent)))
 }
 
 // streak returns m's run on n live at now: consecutive counted failures,
 // each begun after the previous was seen, UDP ones within UDPRetryWindow
 // start to start unless both are misses on different known handles, gaps
 // under Window.
-func (o *eventOracle) streak(m Owner, n Net, now time.Time) oracleStreak {
+func (o *eventOracle) streak(m Owner, n Net, now time.Time) Streak {
+	var before time.Time
+	for _, a := range o.absolutions {
+		if a.owner == m && a.net == n && a.t.After(before) {
+			before = a.t
+		}
+	}
 	var evs []Event
 	for _, e := range o.outcomes {
-		if e.Member == m && e.Net == n && e.Outcome != Answered && o.inEra(e) && !o.outageOpen && !e.Started.Before(o.outageEnd) {
+		if e.Member == m && e.Net == n && e.Outcome != Answered && o.inEra(e) && !o.outageOpen && !e.Started.Before(o.outageEnd) && !e.At.Before(before) {
 			evs = append(evs, e)
 		}
 	}
@@ -199,8 +194,7 @@ func (o *eventOracle) streak(m Owner, n Net, now time.Time) oracleStreak {
 	at, _ := o.lastAnswer(m, n)
 	count := 0
 	var last, first Event
-	reached := false
-	var limitAt time.Time
+	var reached, limitAt time.Time
 	var dests map[uint64]bool
 	onlyMisses := true
 	for _, e := range evs {
@@ -208,7 +202,7 @@ func (o *eventOracle) streak(m Owner, n Net, now time.Time) oracleStreak {
 			continue
 		}
 		if count > 0 && max(0, e.At.Sub(last.At)) >= o.r.Window {
-			count, reached, limitAt = 0, false, time.Time{}
+			count, reached, limitAt = 0, time.Time{}, time.Time{}
 		}
 		restart := func() { count, dests, onlyMisses, first = 1, map[uint64]bool{}, true, e }
 		if count > 0 {
@@ -226,7 +220,7 @@ func (o *eventOracle) streak(m Owner, n Net, now time.Time) oracleStreak {
 		case n == UDP && e.Started.Sub(last.Started) > o.r.UDPRetryWindow &&
 			!(e.Outcome == Unanswered && last.Outcome == Unanswered && e.Conn != 0 && last.Conn != 0 && e.Conn != last.Conn):
 			restart()
-			reached, limitAt = false, time.Time{}
+			limitAt = time.Time{}
 		default:
 			count++
 		}
@@ -234,37 +228,15 @@ func (o *eventOracle) streak(m Owner, n Net, now time.Time) oracleStreak {
 		onlyMisses = onlyMisses && e.Outcome == Unanswered && e.Dest != 0
 		last = e
 		if count == o.r.Limit {
-			limitAt = e.At
-		}
-		if count >= o.r.Limit {
-			reached = true
+			limitAt, reached = e.At, e.At
 		}
 	}
-	live := count > 0 && max(0, now.Sub(last.At)) < o.r.Window
-	st := oracleStreak{atLimit: live && reached, limitAt: limitAt}
-	if live {
-		st.count, st.firstAt, st.onlyOneDest = count, first.At, n == UDP && onlyMisses && len(dests) == 1
+	if count == 0 || max(0, now.Sub(last.At)) >= o.r.Window {
+		return Streak{}
 	}
-	if st.atLimit && n == UDP && onlyMisses && len(dests) == 1 {
-		st.oneDest = true
-		for d := range dests {
-			st.dest = d
-		}
-	}
-	return st
-}
-
-// oracleTrial is what the trial rules say of trials for sel on n: the
-// member the first move goes to, or "", and the trials that failed, with
-// their destinations in event order.
-type oracleTrial struct {
-	move string
-	// moveAt is when the outcome that completed the move was seen.
-	moveAt time.Time
-	// failures counts every admitted trial failure; failedDests holds those
-	// begun since the latest outage ended, which hold back trials.
-	failures    int
-	failedDests []uint64
+	return Streak{Count: count, FirstAt: first.At, FirstStarted: first.Started, LastAt: last.At,
+		LimitAt: limitAt, FailedSinceAnswer: !reached.IsZero() && !at.After(reached),
+		OneDestination: n == UDP && onlyMisses && len(dests) == 1, Dest: first.Dest}
 }
 
 // admittedTrials returns the trial outcomes for sel on n that count: in the
@@ -295,7 +267,7 @@ func (o *eventOracle) admittedTrials(n Net) []Event {
 
 // trial returns what the trial rules say at now of trials for sel on n,
 // every admitted outcome considered.
-func (o *eventOracle) trial(n Net, now time.Time) oracleTrial {
+func (o *eventOracle) trial(n Net, now time.Time) Trial {
 	type item struct {
 		e     Event
 		trial bool
@@ -324,7 +296,7 @@ func (o *eventOracle) trial(n Net, now time.Time) oracleTrial {
 		pendingAt, pendingLast time.Time
 		pendingAnswered        []uint64
 		counted                []Event
-		t                      oracleTrial
+		t                      Trial
 	)
 	// destRuleAllows applies the destination rule as stated: if the
 	// counted misses fresh at at name exactly one distinct destination,
@@ -384,8 +356,8 @@ func (o *eventOracle) trial(n Net, now time.Time) oracleTrial {
 			}
 			if pending != "" && e.Started.After(pendingAt) && destRuleAllows(e.At, pendingAnswered) {
 				// The first move stands.
-				if t.move == "" && fresh(e.At, pendingLast) && fresh(now, e.At) {
-					t.move, t.moveAt = pending, e.At
+				if t.Move == "" && fresh(e.At, pendingLast) && fresh(now, e.At) {
+					t.Move, t.MoveAt = pending, e.At
 				}
 				pending = ""
 			}
@@ -393,7 +365,7 @@ func (o *eventOracle) trial(n Net, now time.Time) oracleTrial {
 		}
 		switch {
 		case e.Outcome != Answered:
-			t.failures++
+			t.Failed = true
 			if !e.Started.Before(o.outageEnd) {
 				t.failedDests = append(t.failedDests, e.Dest)
 			}
@@ -401,15 +373,20 @@ func (o *eventOracle) trial(n Net, now time.Time) oracleTrial {
 				pending = ""
 			}
 		case due == nil || !fresh(e.At, due.At):
-		case t.failures > 0 || freshCount(e.At) < o.r.Limit || !destRuleAllows(e.At, []uint64{e.Dest}):
+		case t.Failed || freshCount(e.At) < o.r.Limit || !destRuleAllows(e.At, []uint64{e.Dest}):
 			if pending != e.Member.Tag || !fresh(e.At, pendingLast) {
 				pending, pendingAt, pendingAnswered = e.Member.Tag, e.At, nil
 			}
 			pendingLast = e.At
 			pendingAnswered = append(pendingAnswered, e.Dest)
-		case t.move == "" && fresh(now, e.At):
-			t.move, t.moveAt = e.Member.Tag, e.At
+		case t.Move == "" && fresh(now, e.At):
+			t.Move, t.MoveAt = e.Member.Tag, e.At
 		}
+	}
+	t.Misses = freshCount(now)
+	t.Fresh = due != nil && fresh(now, due.At)
+	if pending != "" && fresh(now, pendingLast) {
+		t.Pending = pending
 	}
 	return t
 }
@@ -421,14 +398,14 @@ func (o *eventOracle) trial(n Net, now time.Time) oracleTrial {
 // whether the hold's rule, not the trial rules, named it.
 func (o *eventOracle) heldMove(n Net, now time.Time) (string, bool) {
 	st := o.streak(sel, n, now)
-	if !st.oneDest {
+	if st.Count < o.r.Limit || !st.OneDestination {
 		return "", false
 	}
-	if tr := o.trial(n, now); tr.move != "" && tr.moveAt.Before(st.limitAt) {
-		return tr.move, false
+	if tr := o.trial(n, now); tr.Move != "" && tr.MoveAt.Before(st.LimitAt) {
+		return tr.Move, false
 	}
 	for _, e := range o.admittedTrials(n) {
-		if e.Outcome == Answered && e.Dest == st.dest && !e.At.Before(st.limitAt) && now.Sub(e.At) <= o.r.Fresh {
+		if e.Outcome == Answered && e.Dest == st.Dest && !e.At.Before(st.LimitAt) && now.Sub(e.At) <= o.r.Fresh {
 			return e.Member.Tag, true
 		}
 	}
@@ -461,10 +438,10 @@ func (o *eventOracle) probationAt(m Owner, n Net, since, now time.Time) time.Tim
 		return time.Time{}
 	}
 	st := o.streak(m, n, now)
-	if st.count == 0 || st.firstAt.Before(since) || st.onlyOneDest {
+	if st.Count == 0 || st.FirstAt.Before(since) || st.OneDestination {
 		return time.Time{}
 	}
-	return st.firstAt
+	return st.FirstAt
 }
 
 // departedAt returns when m was last released as n's selection, if it hasn't
@@ -546,15 +523,17 @@ func oracleDecisions(o *eventOracle, now time.Time) decisions {
 	var d decisions
 	for n := range Net(2) {
 		tr := o.trial(n, now)
-		d.Move[n], d.Failures[n], d.FailedDests[n] = tr.move, len(tr.failedDests), fmt.Sprint(tr.failedDests)
-		d.Failed[n] = tr.failures > 0
-		d.MoveAt[n] = sinceT0(tr.moveAt)
+		d.Move[n], d.Failures[n], d.FailedDests[n] = tr.Move, len(tr.failedDests), fmt.Sprint(tr.failedDests)
+		d.Failed[n] = tr.Failed
+		d.MoveAt[n] = sinceT0(tr.MoveAt)
 		d.HeldMove[n], d.HeldMoveByHold[n] = o.heldMove(n, now)
 		for i, m := range owners {
 			st := o.streak(m, n, now)
-			d.AtLimit[i][n], d.OneDest[i][n], d.Dest[i][n] = st.atLimit, st.oneDest, st.dest
-			if st.atLimit {
-				d.LimitAt[i][n] = sinceT0(st.limitAt)
+			if st.Count >= o.r.Limit {
+				d.AtLimit[i][n], d.LimitAt[i][n] = true, sinceT0(st.LimitAt)
+				if st.OneDestination {
+					d.OneDest[i][n], d.Dest[i][n] = true, st.Dest
+				}
 			}
 			d.DepartedAt[i][n] = sinceT0(o.departedAt(m, n))
 			d.HoldOffUntil[i][n] = sinceT0(o.holdOffUntil(m, n))

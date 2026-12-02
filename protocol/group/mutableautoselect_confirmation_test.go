@@ -88,8 +88,7 @@ func TestDialContext_PassingConfirmationKeepsSelection(t *testing.T) {
 		synctest.Wait()
 
 		assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
-		h, _ := s.peekHistoryLocked("a")
-		assert.False(t, h.hasRecoveryGate())
+		assert.False(t, s.hasRecoveryGate("a"))
 	})
 }
 
@@ -160,14 +159,13 @@ func TestTrySwitchAfterConfirmedFailure(t *testing.T) {
 				before := loadString(&s.selections[ledger.TCP].tag)
 				switchAfterConfirmedFailure(s, "a", "b")
 
-				h, _ := s.peekHistoryLocked("a")
 				if tt.want != "" {
 					assert.Equal(t, tt.want, loadString(&s.selections[ledger.TCP].tag))
-					assert.True(t, h.hasRecoveryGate())
+					assert.True(t, s.hasRecoveryGate("a"))
 					assert.Equal(t, tt.want, s.lastConfirmedFailureSwitch.selectedTag)
 				} else {
 					assert.Equal(t, before, loadString(&s.selections[ledger.TCP].tag))
-					assert.False(t, h.hasRecoveryGate())
+					assert.False(t, s.hasRecoveryGate("a"))
 				}
 			})
 		})
@@ -176,7 +174,7 @@ func TestTrySwitchAfterConfirmedFailure(t *testing.T) {
 
 func TestRecoveryGate_SelectionAndClearing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b")
+		s, _ := newConfirmationTestMUR(t, "a", "b")
 		s.access.Lock()
 		s.historyForLocked("a").startRecoveryGate(time.Now())
 		s.access.Unlock()
@@ -187,28 +185,30 @@ func TestRecoveryGate_SelectionAndClearing(t *testing.T) {
 
 		s.access.Lock()
 		delete(s.histories, "b")
+		b := s.members["b"]
+		delete(s.members, "b")
 		s.access.Unlock()
-		s.members.Delete("b")
 		s.selections[ledger.TCP].tag.Store("")
 		o, _, err = s.selectOutbound("tcp", "")
 		require.NoError(t, err)
 		assert.Equal(t, "a", o.Tag(), "a gated member still serves when nothing else is available")
 
-		s.members.Store("b", obs["b"])
+		s.access.Lock()
+		s.members["b"] = b
+		s.access.Unlock()
 		recordSuccess(s, "b", 200)
 		o, _, err = s.selectOutbound("tcp", "")
 		require.NoError(t, err)
 		assert.Equal(t, "b", o.Tag(), "the gated sticky yields when an ungated member returns")
 
-		h, _ := s.peekHistoryLocked("a")
 		time.Sleep(recoveryGateMinDuration - time.Second)
 		seedProbe(s, "a", true, 10)
-		assert.True(t, h.hasRecoveryGate(), "a probe success before the minimum duration does not clear the gate")
+		assert.True(t, s.hasRecoveryGate("a"), "a probe success before the minimum duration does not clear the gate")
 		time.Sleep(time.Second)
 		seedProbe(s, "a", false, 0)
-		assert.True(t, h.hasRecoveryGate(), "elapsed time and failed probes do not clear the gate")
+		assert.True(t, s.hasRecoveryGate("a"), "elapsed time and failed probes do not clear the gate")
 		seedProbe(s, "a", true, 10)
-		assert.False(t, h.hasRecoveryGate(), "a probe success after the minimum duration clears the gate")
+		assert.False(t, s.hasRecoveryGate("a"), "a probe success after the minimum duration clears the gate")
 		o, _, err = s.selectOutbound("tcp", "")
 		require.NoError(t, err)
 		assert.Equal(t, "a", o.Tag(), "a recovered member can win on delay again")
@@ -256,7 +256,7 @@ func TestSplitHealthyFor_RecoveryGate(t *testing.T) {
 				{outbound: &mockOutbound{networks: []string{"tcp"}}, tag: "a", hasRecoveryGate: true, demote: tt.aDemote},
 				{outbound: &mockOutbound{networks: []string{tt.bNetwork}}, tag: "b", hasRecoveryGate: tt.bGated, demote: tt.bDemote},
 			}
-			pool, forNetwork := s.splitHealthyForLocked(ranked, "tcp")
+			pool, forNetwork := s.splitHealthyForLocked(ranked, "tcp", time.Now())
 			require.NotEmpty(t, pool)
 			assert.Equal(t, tt.want, pool[0].tag)
 			assert.Len(t, forNetwork, tt.wantMembers)
@@ -368,13 +368,13 @@ func TestDataPlaneFailure_ConfirmsSelection(t *testing.T) {
 					wantDials = 3
 				}
 				assert.EqualValues(t, wantDials, aDials.Load(), "one user dial plus a confirmation probe, and another after a failure")
-				h, _ := s.peekHistoryLocked("a")
+
 				if tt.switched {
 					assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
-					assert.True(t, h.hasRecoveryGate())
+					assert.True(t, s.hasRecoveryGate("a"))
 				} else {
 					assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
-					assert.False(t, h.hasRecoveryGate())
+					assert.False(t, s.hasRecoveryGate("a"))
 				}
 			})
 		})
@@ -455,10 +455,10 @@ func TestTrySwitchAfterConfirmedFailure_ChoosesValidatedAlternate(t *testing.T) 
 	}
 }
 
-func (h *localHistory) hasRecoveryGate() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return !h.recoveryGateStartedAt.IsZero()
+func (s *MutableAutoSelect) hasRecoveryGate(tag string) bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return !s.histories[tag].recoveryGateStartedAt.IsZero()
 }
 
 // blackholeConn accepts writes and never replies.
@@ -510,12 +510,14 @@ func TestFindProbedReplacement_SoftMemberWaitsForEveryCleanOne(t *testing.T) {
 		}
 		probe("c")
 		s.access.Lock()
-		assert.Empty(t, s.findProbedReplacementLocked(time.Now(), "tcp", "a", since), "b hasn't been probed since")
+		now := time.Now()
+		assert.Empty(t, s.findProbedReplacementLocked(now, s.replacementPoolLocked(now, "tcp", "a"), since), "b hasn't been probed since")
 		s.access.Unlock()
 		probe("b")
 		s.access.Lock()
 		defer s.access.Unlock()
-		assert.Equal(t, "c", s.findProbedReplacementLocked(time.Now(), "tcp", "a", since), "every clean member failed")
+		now = time.Now()
+		assert.Equal(t, "c", s.findProbedReplacementLocked(now, s.replacementPoolLocked(now, "tcp", "a"), since), "every clean member failed")
 	})
 }
 

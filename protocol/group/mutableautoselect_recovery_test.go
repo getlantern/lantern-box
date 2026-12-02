@@ -29,9 +29,21 @@ import (
 	"github.com/getlantern/lantern-box/adapter"
 	lConst "github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
-	sbAdapter "github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/service"
 )
+
+func selectOutboundTag(t *testing.T, s *MutableAutoSelect, network string) string {
+	t.Helper()
+	out, _, err := s.selectOutbound(network, "")
+	require.NoError(t, err)
+	return out.Tag()
+}
+
+func suspectTestOutage(s *MutableAutoSelect) {
+	s.access.Lock()
+	s.suspectOutageLocked(time.Now())
+	s.access.Unlock()
+}
 
 func TestDialContext_ExpiredContextSkipsAlternate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -188,31 +200,40 @@ func TestDataPlaneStream_Unanswered(t *testing.T) {
 	}
 }
 
-func TestLocalHistory_FailureStreak(t *testing.T) {
-	const window = 5 * time.Minute
-	t0 := time.Now()
-	at := func(d time.Duration) time.Time { return t0.Add(d) }
-	h := newStreakLog(window)
+func TestRecordUserFailure_FailureStreak(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newTestMUR(t, "a")
+		origin := s.originAt("a", s.networkGeneration.Load())
+		at := time.Now().Add
+		count := func() uint32 { return s.streakCountOf("a", ledger.TCP, time.Now()) }
+		miss := func(opened time.Time) { s.noteUnanswered(origin, "tcp", "", opened, opened) }
 
-	h.addUnanswered(ledger.TCP, at(0), at(-time.Second), window, 0)
-	require.EqualValues(t, 1, h.streakCount(ledger.TCP, at(0), window))
-	h.addUnanswered(ledger.TCP, at(2*time.Second), at(-500*time.Millisecond), window, 0)
-	require.EqualValues(t, 1, h.streakCount(ledger.TCP, at(2*time.Second), window), "a conn opened before the latest failure is the same event")
-	h.addUnanswered(ledger.TCP, at(5*time.Second), at(time.Second), window, 0)
-	require.EqualValues(t, 2, h.streakCount(ledger.TCP, at(5*time.Second), window), "a conn opened after the latest failure extends the streak")
-	_, _, failures, _ := h.snapshot(at(5*time.Second), window)
-	require.Zero(t, failures, "unanswered conns never enter the failure window")
+		miss(at(-time.Second))
+		require.EqualValues(t, 1, count())
+		time.Sleep(2 * time.Second)
+		miss(at(-500 * time.Millisecond))
+		require.EqualValues(t, 1, count(), "a conn opened before the latest failure is the same event")
+		time.Sleep(3 * time.Second)
+		miss(at(time.Second))
+		require.EqualValues(t, 2, count(), "a conn opened after the latest failure extends the streak")
+		failures, _ := userFailures(s, "a")
+		require.Empty(t, failures, "unanswered conns never enter the failure window")
 
-	h.noteUserResponse(ledger.TCP, "", at(-2*time.Second), at(-1500*time.Millisecond))
-	require.EqualValues(t, 2, h.streakCount(ledger.TCP, at(5*time.Second), window), "an answer before the conns began waiting leaves the streak")
-	h.noteUserResponse(ledger.TCP, "", at(6*time.Second), at(6*time.Second))
-	require.Zero(t, h.streakCount(ledger.TCP, at(6*time.Second), window), "an answer on a newer conn ends the streak")
+		s.noteUserResponse(origin, "tcp", "", at(-2*time.Second), at(-1500*time.Millisecond))
+		require.EqualValues(t, 2, count(), "an answer before the conns began waiting leaves the streak")
+		time.Sleep(time.Second)
+		s.noteUserResponse(origin, "tcp", "", time.Now(), time.Now())
+		require.Zero(t, count(), "an answer on a newer conn ends the streak")
 
-	require.True(t, h.addUserFailure(adapter.UserFailure{At: at(10 * time.Second)}, ledger.TCP, at(7*time.Second), window, 45*time.Second))
-	require.False(t, h.addUserFailure(adapter.UserFailure{At: at(15 * time.Second)}, ledger.TCP, at(11*time.Second), window, 45*time.Second),
-		"the window keeps its time dedupe")
-	require.EqualValues(t, 2, h.streakCount(ledger.TCP, at(15*time.Second), window), "a deduped failure still extends the streak")
-	require.Zero(t, h.streakCount(ledger.TCP, at(15*time.Second+window), window), "a streak ends once window passes without a failure")
+		time.Sleep(4 * time.Second)
+		require.True(t, s.recordUserFailure(origin, adapter.UserFailureDial, at(7*time.Second), "tcp", nil))
+		time.Sleep(5 * time.Second)
+		require.False(t, s.recordUserFailure(origin, adapter.UserFailureDial, at(11*time.Second), "tcp", nil))
+		require.Len(t, s.history.Load("a").UserFailures, 1, "the window keeps its time dedupe")
+		require.EqualValues(t, 2, count(), "a deduped failure still extends the streak")
+		time.Sleep(s.hist.userFailureWindow)
+		require.Zero(t, count(), "a streak ends once window passes without a failure")
+	})
 }
 
 func TestSelectOutbound_ReleasesStickyAfterConsecutiveFailures(t *testing.T) {
@@ -225,14 +246,10 @@ func TestSelectOutbound_ReleasesStickyAfterConsecutiveFailures(t *testing.T) {
 
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 		time.Sleep(time.Second)
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", out.Tag(), "one unanswered conn keeps the selection")
+		require.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "one unanswered conn keeps the selection")
 
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
-		out, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "b", out.Tag(), "a second consecutive one releases it")
+		require.Equal(t, "b", selectOutboundTag(t, s, "tcp"), "a second consecutive one releases it")
 	})
 }
 
@@ -316,16 +333,14 @@ func TestDialContext_UnansweredConnsReleaseSelection(t *testing.T) {
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		require.Equal(t, "a", s.Now(), "one unanswered conn keeps the selection")
 		unansweredExchange(t, s, members, false, 3*time.Second)
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "b", out.Tag(), "a second consecutive one releases it")
+		require.Equal(t, "b", selectOutboundTag(t, s, "tcp"), "a second consecutive one releases it")
 	})
 }
 
 func TestDialContext_UnreachableReplacementKeepsSelection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, members := newStreakTestMUR(t)
-		ob, _ := s.members.Load("b")
+		ob := s.members["b"].outbound
 		ob.(*mockOutbound).dial = func(ctx context.Context) (net.Conn, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -333,14 +348,10 @@ func TestDialContext_UnreachableReplacementKeepsSelection(t *testing.T) {
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		time.Sleep(10 * time.Second)
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", out.Tag(), "nothing is released to a replacement whose probe fails")
+		require.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "nothing is released to a replacement whose probe fails")
 		// The first selection probes a before deciding; the next decides.
 		synctest.Wait()
-		out, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", out.Tag())
+		require.Equal(t, "a", selectOutboundTag(t, s, "tcp"))
 		require.Zero(t, s.streakCountOf("a", ledger.TCP, time.Now()), "with nothing reachable, the streak is not a's")
 	})
 }
@@ -368,9 +379,7 @@ func TestDialContext_ReleaseSkipsUnreachableReplacement(t *testing.T) {
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		time.Sleep(10 * time.Second)
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "c", out.Tag(), "the release goes to the best member whose probe passed")
+		require.Equal(t, "c", selectOutboundTag(t, s, "tcp"), "the release goes to the best member whose probe passed")
 	})
 }
 
@@ -380,9 +389,7 @@ func TestDialContext_AnswerEndsStreak(t *testing.T) {
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		unansweredExchange(t, s, members, true, 0)
 		unansweredExchange(t, s, members, false, 3*time.Second)
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", out.Tag(), "an answered conn in between keeps the failures from being consecutive")
+		require.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "an answered conn in between keeps the failures from being consecutive")
 	})
 }
 
@@ -409,9 +416,7 @@ func TestNoteAnswer_EarlierNetworkReplyLeavesTheNewNetworksOutage(t *testing.T) 
 		time.Sleep(time.Second)
 		s.InterfaceUpdated(context.Background())
 		time.Sleep(time.Second)
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		// Reported 2s after it was seen, well within reportLateness.
 		s.noteUserResponse(s.originAt("a", old), "tcp", "", opened, seen)
 		s.access.Lock()
@@ -871,9 +876,7 @@ func TestNoteUnanswered_IgnoredWhenMemberAnsweredMeanwhile(t *testing.T) {
 			time.Sleep(time.Second)
 			s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), waiting)
 		}
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", out.Tag(), "conns that waited while the member answered others are not evidence against it")
+		require.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "conns that waited while the member answered others are not evidence against it")
 	})
 }
 
@@ -923,7 +926,7 @@ func TestDialContext_AwaitsPendingReplacementProbe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, members := newStreakTestMUR(t)
 		var bDials atomic.Int32
-		ob, _ := s.members.Load("b")
+		ob := s.members["b"].outbound
 		ob.(*mockOutbound).dial = func(context.Context) (net.Conn, error) {
 			bDials.Add(1)
 			return slowProbeResponderConn(600 * time.Millisecond), nil
@@ -939,9 +942,9 @@ func TestDialContext_AwaitsPendingReplacementProbe(t *testing.T) {
 	})
 }
 
-// scriptedPacketConn accepts every write and returns datagrams queued on in.
 type scriptedPacketConn struct {
 	net.PacketConn
+	writeTo   func([]byte, net.Addr) (int, error)
 	in        chan []byte
 	replies   chan scriptedDatagram
 	errs      chan error
@@ -962,7 +965,13 @@ func newScriptedPacketConn() *scriptedPacketConn {
 	}
 }
 
-func (c *scriptedPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *scriptedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.writeTo != nil {
+		return c.writeTo(p, addr)
+	}
+	return len(p), nil
+}
+
 func (c *scriptedPacketConn) Close() error {
 	c.closeOnce.Do(func() { close(c.closed) })
 	return nil
@@ -1117,9 +1126,7 @@ func TestListenPacket_UnansweredHandlesReleaseSelection(t *testing.T) {
 		exchange(dns, false)
 		require.Equal(t, "a", loadString(&s.selections[ledger.UDP].tag), "one unanswered handle keeps the selection")
 		exchange(ntp, false)
-		out, _, err := s.selectOutbound("udp", "")
-		require.NoError(t, err)
-		require.Equal(t, "b", out.Tag(), "a second consecutive one releases it")
+		require.Equal(t, "b", selectOutboundTag(t, s, "udp"), "a second consecutive one releases it")
 	})
 }
 
@@ -1130,18 +1137,14 @@ func TestNoteUserResponse_KeepsStoredHistory(t *testing.T) {
 			s.history.Store("a", &adapter.TagHistory{LastSuccessDelayMs: 100, UpdatedAt: time.Now()})
 			recordSuccess(s, "b", 105)
 			s.selections[ledger.TCP].tag.Store("a")
-			out, _, err := s.selectOutbound("tcp", "")
-			require.NoError(t, err)
-			require.Equal(t, "a", out.Tag())
+			require.Equal(t, "a", selectOutboundTag(t, s, "tcp"))
 			generation := s.networkGeneration.Load()
 			if note == "response" {
 				s.noteUserResponse(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 			} else {
 				s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 			}
-			out, _, err = s.selectOutbound("tcp", "")
-			require.NoError(t, err)
-			require.Equal(t, "a", out.Tag(), "noting a stored member's traffic keeps its stored delay")
+			require.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "noting a stored member's traffic keeps its stored delay")
 		})
 	}
 }
@@ -1304,9 +1307,7 @@ func TestSelectOutbound_DelayReleaseClosesNoSessions(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		recordSuccess(s, "a", 500)
 		recordSuccess(s, "b", 100)
-		out, _, err := s.selectOutbound("udp", "")
-		require.NoError(t, err)
-		require.Equal(t, "b", out.Tag(), "b wins on delay")
+		require.Equal(t, "b", selectOutboundTag(t, s, "udp"), "b wins on delay")
 		synctest.Wait()
 		assert.False(t, isClosed(handles["a"][0]), "a switch between working members moves no session")
 		pc.Close()
@@ -1322,13 +1323,7 @@ func TestListenPacket_SessionMovedOffFailingMember(t *testing.T) {
 		obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
 		pc, err := s.ListenPacket(context.Background(), metadata.ParseSocksaddrHostPort("dns.test", 53))
 		require.NoError(t, err)
-		go func() {
-			for {
-				if _, _, err := pc.ReadFrom(make([]byte, 64)); err != nil {
-					return
-				}
-			}
-		}()
+		drain(pc)
 		pc.WriteTo([]byte("q"), &net.UDPAddr{})
 		handles["a"][0].in <- []byte("a")
 		// A second destination: misses to one alone are held for a trial.
@@ -1353,24 +1348,25 @@ func TestListenPacket_SessionMovedOffFailingMember(t *testing.T) {
 
 func TestFailureStreak_UDPRetryWindow(t *testing.T) {
 	const window = 5 * time.Minute
-	report := defaultUDPUnansweredAfter
-	// Exchanges start every period and are reported report later.
-	streak := func(period time.Duration) uint32 {
-		t0 := time.Now()
-		h := newStreakLog(window)
-		h.addUnanswered(ledger.UDP, t0.Add(report), t0, window, 0)
-		h.addUnanswered(ledger.UDP, t0.Add(period+report), t0.Add(period), window, 0)
-		return h.streakCount(ledger.UDP, t0.Add(period+report), window)
-	}
-	require.EqualValues(t, 1, streak(25*time.Second), "one-way keepalives don't add up")
-	require.EqualValues(t, 1, streak(10*time.Second), "even at a 10s period")
-	require.EqualValues(t, 2, streak(5*time.Second), "a resolver's 5s retry does")
-	require.EqualValues(t, 2, streak(2250*time.Millisecond), "and a prompt retry")
+	owner := ledger.Owner{Tag: "a"}
 	t0 := time.Now()
-	h := newStreakLog(window)
-	h.addUnanswered(ledger.TCP, t0, t0, window, 0)
-	h.addUnanswered(ledger.TCP, t0.Add(time.Minute), t0.Add(59*time.Second), window, 0)
-	require.EqualValues(t, 2, h.streakCount(ledger.TCP, t0.Add(time.Minute), window), "TCP has no retry window")
+	streak := func(period time.Duration) int {
+		book := ledger.NewBook(ledgerRules(window))
+		answered := t0.Add(-time.Hour)
+		recordAt(book, ledger.Event{Member: owner, Net: ledger.UDP, Outcome: ledger.Answered, Dest: 1, Started: answered, At: answered})
+		for _, opened := range []time.Time{t0, t0.Add(period)} {
+			recordAt(book, ledger.Event{Member: owner, Net: ledger.UDP, Outcome: ledger.Unanswered, Dest: 1, Started: opened, At: opened.Add(defaultUDPUnansweredAfter)})
+		}
+		return book.StreakOf(book.Member(owner), ledger.UDP, t0.Add(period+defaultUDPUnansweredAfter)).Count
+	}
+	require.Equal(t, 1, streak(25*time.Second), "one-way keepalives don't add up")
+	require.Equal(t, 1, streak(10*time.Second), "even at a 10s period")
+	require.Equal(t, 2, streak(5*time.Second), "a resolver's 5s retry does")
+	require.Equal(t, 2, streak(2250*time.Millisecond), "and a prompt retry")
+	book := ledger.NewBook(ledgerRules(window))
+	recordAt(book, ledger.Event{Member: owner, Net: ledger.TCP, Outcome: ledger.Unanswered, Started: t0, At: t0})
+	recordAt(book, ledger.Event{Member: owner, Net: ledger.TCP, Outcome: ledger.Unanswered, Started: t0.Add(59 * time.Second), At: t0.Add(time.Minute)})
+	require.Equal(t, 2, book.StreakOf(book.Member(owner), ledger.TCP, t0.Add(time.Minute)).Count, "TCP has no retry window")
 }
 
 func TestDataPlanePacket_CreditsReplySource(t *testing.T) {
@@ -1398,13 +1394,7 @@ func TestListenPacket_OneWayKeepaliveKeepsSession(t *testing.T) {
 		peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 3), Port: 51820}
 		pc, err := s.ListenPacket(context.Background(), metadata.ParseSocksaddrHostPort("wg.test", 51820))
 		require.NoError(t, err)
-		go func() {
-			for {
-				if _, _, err := pc.ReadFrom(make([]byte, 64)); err != nil {
-					return
-				}
-			}
-		}()
+		drain(pc)
 		pc.WriteTo([]byte("handshake"), peer)
 		handles["a"][0].replies <- scriptedDatagram{b: []byte("response"), from: peer}
 		for range 8 {
@@ -1538,30 +1528,47 @@ func TestConfirmation_SwitchWaitsForReplacementProbe(t *testing.T) {
 }
 
 func TestConfirmation_ClosesDoomedConns(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b")
-		s.cfg.dataPlaneFirstResponseTimeout = defaultFirstResponseTimeout
-		user := newScriptedConn()
-		var aProbes atomic.Int32
-		failingProbes(obs["a"], &aProbes, func(context.Context) (net.Conn, error) { return user, nil })
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
-		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
-		require.NoError(t, err)
-		conn.Write([]byte("request"))
-		closed := make(chan struct{})
-		go func() {
-			conn.Read(make([]byte, 8))
-			close(closed)
-		}()
-		time.Sleep(3 * time.Second)
-		synctest.Wait()
-		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
-		select {
-		case <-closed:
-		default:
-			t.Fatal("a conn awaiting its first response from a failed member is closed")
-		}
-	})
+	for _, tc := range []struct {
+		name     string
+		write    bool
+		explicit bool
+	}{
+		{"timed confirmation after write", true, false},
+		{"explicit confirmation after write", true, true},
+		{"explicit confirmation before write", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newConfirmationTestMUR(t, "a", "b")
+				s.cfg.dataPlaneFirstResponseTimeout = defaultFirstResponseTimeout
+				var aProbes atomic.Int32
+				failingProbes(obs["a"], &aProbes, func(context.Context) (net.Conn, error) { return newScriptedConn(), nil })
+				obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+				conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+				require.NoError(t, err)
+				if tc.write {
+					conn.Write([]byte("request"))
+				}
+				closed := make(chan struct{})
+				go func() {
+					conn.Read(make([]byte, 8))
+					close(closed)
+				}()
+				if tc.explicit {
+					s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
+				} else {
+					time.Sleep(3 * time.Second)
+				}
+				synctest.Wait()
+				require.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
+				select {
+				case <-closed:
+				default:
+					t.Fatal("read on the failed member is still blocked")
+				}
+			})
+		})
+	}
 }
 
 func TestEarlyConfirmation_SkippedRearmLeavesNoStrike(t *testing.T) {
@@ -1596,7 +1603,7 @@ func TestProbeTCPReplacements_NoneToProbeRequestsNothing(t *testing.T) {
 	s.access.Lock()
 	defer s.access.Unlock()
 	require.False(t, s.probeTCPReplacementsLocked("a", time.Now()))
-	assert.Equal(t, probeNotNeeded, s.probeMembers["a"].need, "with no replacement to probe, the selection isn't probed either")
+	assert.Equal(t, probeNotNeeded, s.members["a"].need, "with no replacement to probe, the selection isn't probed either")
 }
 
 func TestRank_LatestProbeFailedRanksLower(t *testing.T) {
@@ -1604,9 +1611,7 @@ func TestRank_LatestProbeFailedRanksLower(t *testing.T) {
 	recordSuccess(s, "fast-failing", 20)
 	recordSuccess(s, "slow-passing", 80)
 	s.historyForLocked("fast-failing").recordProbeFailure(time.Now())
-	out, _, err := s.selectOutbound("tcp", "")
-	require.NoError(t, err)
-	assert.Equal(t, "slow-passing", out.Tag(), "a member whose latest probe failed ranks after one whose latest passed")
+	assert.Equal(t, "slow-passing", selectOutboundTag(t, s, "tcp"), "a member whose latest probe failed ranks after one whose latest passed")
 }
 
 func TestConfirmation_ProbesPastFailedReplacements(t *testing.T) {
@@ -1630,9 +1635,7 @@ func TestRank_UnmeasuredStaysBehindFailedProbe(t *testing.T) {
 	recordSuccess(s, "a", 100)
 	s.historyForLocked("a").recordProbeFailure(time.Now())
 	s.selections[ledger.TCP].tag.Store("a")
-	out, _, err := s.selectOutbound("tcp", "")
-	require.NoError(t, err)
-	assert.Equal(t, "a", out.Tag(), "one failed probe doesn't hand the selection to an unmeasured member")
+	assert.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "one failed probe doesn't hand the selection to an unmeasured member")
 }
 
 // networkDownUntil is a dial over a network that silently drops everything
@@ -1664,7 +1667,7 @@ func TestConfirmation_RecheckAfterMixedPicture(t *testing.T) {
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		s.access.Lock()
-		e, a := s.probeMembers["e"].outcome, s.probeMembers["a"].outcome
+		e, a := s.members["e"].outcome, s.members["a"].outcome
 		s.access.Unlock()
 		require.NotNil(t, e)
 		require.NotNil(t, a)
@@ -1685,7 +1688,6 @@ func TestOutage_SuspicionLastsUntilAnAnswer(t *testing.T) {
 	evidence := time.Now()
 	s.historyForLocked("a").recordProbeFailure(evidence)
 	s.suspectOutageLocked(evidence)
-	s.access.Unlock()
 	h, _ := s.peekHistoryLocked("a")
 	_, consec, _, _ := h.snapshot(time.Now(), time.Hour)
 	assert.Zero(t, consec, "probe failures that led to the verdict are forgiven")
@@ -1693,7 +1695,6 @@ func TestOutage_SuspicionLastsUntilAnAnswer(t *testing.T) {
 	_, consec, _, _ = x.snapshot(time.Now(), time.Hour)
 	assert.EqualValues(t, 1, consec, "a member failing before the verdict stays failed")
 	s.outageSince = s.outageSince.Add(-time.Hour)
-	s.access.Lock()
 	assert.True(t, s.outageSuspectedLocked(), "the suspicion has no time limit")
 	assert.True(t, s.outageEvidenceLocked(time.Now()), "failures during it build no streak")
 	s.access.Unlock()
@@ -1718,38 +1719,10 @@ func TestStreak_TCPSelectionFailingProbesLeftToConfirmation(t *testing.T) {
 		time.Sleep(time.Second)
 		s.access.Lock()
 		s.recordProbeOutcomeLocked("a", &probeOutcome{success: false, generation: generation, url: s.probeURLForLocked("a")})
-		s.probeMembers["a"].firstConfirmFailedAt = time.Now()
+		s.members["a"].firstConfirmFailedAt = time.Now()
 		s.access.Unlock()
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "a", out.Tag(), "a selection whose own probe failed during the streak is the confirmations' to judge")
-	})
-}
-
-func TestConfirmation_ClosesFreshUnansweredConns(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b")
-		s.cfg.dataPlaneFirstResponseTimeout = defaultFirstResponseTimeout
-		var aProbes atomic.Int32
-		failingProbes(obs["a"], &aProbes, func(context.Context) (net.Conn, error) { return newScriptedConn(), nil })
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
-		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
-		require.NoError(t, err)
-		conn.Write([]byte("request"))
-		closed := make(chan struct{})
-		go func() {
-			conn.Read(make([]byte, 8))
-			close(closed)
-		}()
-		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
-		synctest.Wait()
-		require.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
-		select {
-		case <-closed:
-		default:
-			t.Fatal("a conn its failed member hasn't answered yet is closed, however new")
-		}
+		assert.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "a selection whose own probe failed during the streak is the confirmations' to judge")
 	})
 }
 
@@ -1789,24 +1762,6 @@ func TestDataPlanePacket_CreditsEachNewSource(t *testing.T) {
 	})
 }
 
-// sendHookPacketConn runs onSend inside WriteTo, before it returns err or
-// success.
-type sendHookPacketConn struct {
-	*scriptedPacketConn
-	onSend func()
-	err    error
-}
-
-func (c *sendHookPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	if c.onSend != nil {
-		c.onSend()
-	}
-	if c.err != nil {
-		return 0, c.err
-	}
-	return len(p), nil
-}
-
 func TestDataPlanePacket_WaitStartsBeforeTheSend(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -1820,18 +1775,22 @@ func TestDataPlanePacket_WaitStartsBeforeTheSend(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var unanswered atomic.Int32
-				c := &sendHookPacketConn{scriptedPacketConn: newScriptedPacketConn(), err: tt.err}
+				c := newScriptedPacketConn()
 				d := newDataPlanePacket(c, time.Hour, 1<<20, dataPlaneHooks{
 					onUnanswered: func(time.Time, string) { unanswered.Add(1) },
 				})
 				d.unansweredAfter = defaultUDPUnansweredAfter
 				d.unansweredWhileOpen = true
 				defer d.Close()
-				if tt.reply {
-					c.onSend = func() {
+				c.writeTo = func(p []byte, _ net.Addr) (int, error) {
+					if tt.reply {
 						c.in <- []byte("reply")
 						d.ReadFrom(make([]byte, 64))
 					}
+					if tt.err != nil {
+						return 0, tt.err
+					}
+					return len(p), nil
 				}
 				d.WriteTo([]byte("query"), &net.UDPAddr{})
 				time.Sleep(2 * defaultUDPUnansweredAfter)
@@ -1921,7 +1880,7 @@ func TestDataPlaneStream_BlockedFirstWriteAwaitsResponse(t *testing.T) {
 func TestDialContext_DeadlineDuringReplacementWaitDialsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, members := newStreakTestMUR(t)
-		ob, _ := s.members.Load("b")
+		ob := s.members["b"].outbound
 		ob.(*mockOutbound).dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(5 * time.Second), nil }
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		unansweredExchange(t, s, members, false, 3*time.Second)
@@ -2014,12 +1973,12 @@ func TestAdvanceNetwork_ClearsConfirmationStrikes(t *testing.T) {
 	s, _ := newConfirmationTestMUR(t, "a", "b")
 	s.access.Lock()
 	defer s.access.Unlock()
-	s.probeMembers["a"].firstConfirmFailedAt = time.Now()
-	s.probeMembers["a"].confirmedAt = time.Now()
+	s.members["a"].firstConfirmFailedAt = time.Now()
+	s.members["a"].confirmedAt = time.Now()
 	s.pendingConfirmedFailure.tag, s.pendingConfirmedFailure.at = "a", time.Now()
 	s.advanceNetworkLocked()
-	assert.True(t, s.probeMembers["a"].firstConfirmFailedAt.IsZero(), "an old network's strike is dropped")
-	assert.True(t, s.probeMembers["a"].confirmedAt.IsZero(), "as is its early-confirmation cooldown")
+	assert.True(t, s.members["a"].firstConfirmFailedAt.IsZero(), "an old network's strike is dropped")
+	assert.True(t, s.members["a"].confirmedAt.IsZero(), "as is its early-confirmation cooldown")
 	assert.Empty(t, s.pendingConfirmedFailure.tag, "and its pending switch")
 }
 
@@ -2035,24 +1994,20 @@ func TestStreak_FailedProbeWithoutConfirmationReleases(t *testing.T) {
 		s.access.Unlock()
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 		synctest.Wait()
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "b", out.Tag(), "with no confirmation under way, a failed probe doesn't hold off the streak's release")
+		assert.Equal(t, "b", selectOutboundTag(t, s, "tcp"), "with no confirmation under way, a failed probe doesn't hold off the streak's release")
 	})
 }
 
 func TestStreak_PassingSelectionIsNoOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, members := newStreakTestMUR(t)
-		ob, _ := s.members.Load("b")
+		ob := s.members["b"].outbound
 		ob.(*mockOutbound).dial = func(context.Context) (net.Conn, error) { return nil, errors.New("probe failed") }
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		requestTestProbes(s, []string{"a"}, probeForced)
 		synctest.Wait()
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", out.Tag(), "with no replacement reachable, the selection stays")
+		require.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "with no replacement reachable, the selection stays")
 		s.access.Lock()
 		defer s.access.Unlock()
 		assert.False(t, s.outageSuspectedLocked(), "its own passing probe shows the device's network works")
@@ -2070,9 +2025,7 @@ func TestSelectOutbound_StreakReleaseToUnmeasuredWaitsForProbe(t *testing.T) {
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 		time.Sleep(time.Second)
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "a", out.Tag(), "a streak-demoted selection waits for an unmeasured member's probe to pass")
+		assert.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "a streak-demoted selection waits for an unmeasured member's probe to pass")
 	})
 }
 
@@ -2127,39 +2080,48 @@ func TestDialContext_AbandonedDialIsCanceled(t *testing.T) {
 	})
 }
 
-// joinedSendPacketConn fails its first send after running a second, nested
-// one that succeeds, as a concurrent writer's would.
-type joinedSendPacketConn struct {
-	*scriptedPacketConn
-	d     *dataPlanePacket
-	sends int
-}
-
-func (c *joinedSendPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	c.sends++
-	if c.sends == 1 {
-		c.d.WriteTo(p, addr)
-		return 0, errors.New("send failed")
-	}
-	return len(p), nil
-}
-
-func TestDataPlanePacket_FailedSendKeepsJoinedWait(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var unanswered atomic.Int32
-		c := &joinedSendPacketConn{scriptedPacketConn: newScriptedPacketConn()}
-		d := newDataPlanePacket(c, time.Hour, 1<<20, dataPlaneHooks{
-			onUnanswered: func(time.Time, string) { unanswered.Add(1) },
+func TestDataPlanePacket_FailedSendWithJoinedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		outerErr, innerErr error
+		wantUnanswered     int32
+	}{
+		{"joined send succeeds", errors.New("send failed"), nil, 1},
+		{"both sends time out", os.ErrDeadlineExceeded, os.ErrDeadlineExceeded, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var unanswered atomic.Int32
+				c := newScriptedPacketConn()
+				d := newDataPlanePacket(c, time.Hour, 1<<20, dataPlaneHooks{
+					onUnanswered: func(time.Time, string) { unanswered.Add(1) },
+				})
+				d.unansweredAfter = defaultUDPUnansweredAfter
+				d.unansweredWhileOpen = true
+				defer d.Close()
+				sends := 0
+				c.writeTo = func(p []byte, addr net.Addr) (int, error) {
+					sends++
+					if sends == 1 {
+						d.WriteTo(p, addr)
+						return 0, tc.outerErr
+					}
+					if tc.innerErr != nil {
+						return 0, tc.innerErr
+					}
+					return len(p), nil
+				}
+				d.WriteTo([]byte("query"), &net.UDPAddr{})
+				d.ioMu.Lock()
+				waiting := !d.exchanges.awaitingSince.IsZero()
+				d.ioMu.Unlock()
+				assert.Equal(t, tc.innerErr == nil, waiting)
+				time.Sleep(2 * defaultUDPUnansweredAfter)
+				synctest.Wait()
+				assert.Equal(t, tc.wantUnanswered, unanswered.Load())
+			})
 		})
-		c.d = d
-		d.unansweredAfter = defaultUDPUnansweredAfter
-		d.unansweredWhileOpen = true
-		defer d.Close()
-		d.WriteTo([]byte("query"), &net.UDPAddr{})
-		time.Sleep(2 * defaultUDPUnansweredAfter)
-		synctest.Wait()
-		assert.EqualValues(t, 1, unanswered.Load(), "the send that succeeded is still watched")
-	})
+	}
 }
 
 func TestDialContext_DialContextLivesUntilClose(t *testing.T) {
@@ -2179,12 +2141,12 @@ func TestDialContext_DialContextLivesUntilClose(t *testing.T) {
 func TestStreak_StaleSelectionProbeIsNoOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, members := newStreakTestMUR(t)
-		ob, _ := s.members.Load("b")
+		ob := s.members["b"].outbound
 		ob.(*mockOutbound).dial = func(context.Context) (net.Conn, error) { return nil, errors.New("probe failed") }
 		requestTestProbes(s, []string{"a"}, probeForced)
 		synctest.Wait()
 		s.access.Lock()
-		stale := s.probeMembers["a"].outcome.sequence
+		stale := s.members["a"].outcome.sequence
 		s.access.Unlock()
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		unansweredExchange(t, s, members, false, 3*time.Second)
@@ -2193,13 +2155,11 @@ func TestStreak_StaleSelectionProbeIsNoOutage(t *testing.T) {
 		// The first selection probes a, whose earlier pass is stale; the
 		// next decides on that fresh pass.
 		synctest.Wait()
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", out.Tag(), "with no replacement reachable, the selection stays")
+		require.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "with no replacement reachable, the selection stays")
 		s.access.Lock()
 		defer s.access.Unlock()
-		require.Greater(t, s.probeMembers["a"].outcome.sequence, stale, "a was probed afresh")
-		require.True(t, s.probeMembers["a"].outcome.success)
+		require.Greater(t, s.members["a"].outcome.sequence, stale, "a was probed afresh")
+		require.True(t, s.members["a"].outcome.success)
 		assert.False(t, s.outageSuspectedLocked(), "its fresh pass shows the device's network works")
 	})
 }
@@ -2259,7 +2219,7 @@ func TestDialContext_DeadlineAsWaitEndsDialsNothing(t *testing.T) {
 func deadlineAsWaitEnds(t *testing.T, closeGroup bool) {
 	synctest.Test(t, func(t *testing.T) {
 		s, members := newStreakTestMUR(t)
-		ob, _ := s.members.Load("b")
+		ob := s.members["b"].outbound
 		ob.(*mockOutbound).dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(5 * time.Second), nil }
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		unansweredExchange(t, s, members, false, 3*time.Second)
@@ -2315,27 +2275,15 @@ func TestListenPacket_SessionLeftOnReleasedMemberMovesOnceStuck(t *testing.T) {
 		obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
 		dest := metadata.ParseSocksaddrHostPort("dns.test", 53)
 		var pcs []net.PacketConn
-		for i := range 2 {
-			pc, err := s.ListenPacket(context.Background(), dest)
-			require.NoError(t, err)
-			go func() {
-				for {
-					if _, _, err := pc.ReadFrom(make([]byte, 64)); err != nil {
-						return
-					}
-				}
-			}()
-			pc.WriteTo([]byte("q"), &net.UDPAddr{})
-			handles["a"][i].in <- []byte("a")
+		for range 2 {
+			pc, tag := query(t, s, handles, dest, &net.UDPAddr{}, true)
+			require.Equal(t, "a", tag)
 			pcs = append(pcs, pc)
 		}
 		// A second destination: misses to one alone are held for a trial.
-		ntp, err := s.ListenPacket(context.Background(), metadata.ParseSocksaddrHostPort("ntp.test", 123))
-		require.NoError(t, err)
+		ntp, tag := query(t, s, handles, metadata.ParseSocksaddrHostPort("ntp.test", 123), &net.UDPAddr{}, true)
+		require.Equal(t, "a", tag)
 		defer ntp.Close()
-		drain(ntp)
-		ntp.WriteTo([]byte("q"), &net.UDPAddr{})
-		handles["a"][2].in <- []byte("a")
 		time.Sleep(time.Second)
 		pcs[0].WriteTo([]byte("q"), &net.UDPAddr{})
 		time.Sleep(2250 * time.Millisecond)
@@ -2370,18 +2318,9 @@ func TestListenPacket_SessionLeftByAnyReleaseMovesOnceStuck(t *testing.T) {
 		handles := map[string][]*scriptedPacketConn{}
 		listenScripted(obs, handles, "a")
 		dest := metadata.ParseSocksaddrHostPort("dns.test", 53)
-		pc, err := s.ListenPacket(context.Background(), dest)
-		require.NoError(t, err)
+		pc, tag := query(t, s, handles, dest, &net.UDPAddr{}, true)
+		require.Equal(t, "a", tag)
 		defer pc.Close()
-		go func() {
-			for {
-				if _, _, err := pc.ReadFrom(make([]byte, 64)); err != nil {
-					return
-				}
-			}
-		}()
-		pc.WriteTo([]byte("q"), &net.UDPAddr{})
-		handles["a"][0].in <- []byte("a")
 		time.Sleep(time.Second)
 		// A trial's answer releases a, which has no failure streak.
 		s.access.Lock()
@@ -2468,7 +2407,7 @@ func TestDialContext_CanceledContextDialsNothing(t *testing.T) {
 func TestDialContext_GroupClosingDuringWaitDialsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, members := newStreakTestMUR(t)
-		ob, _ := s.members.Load("b")
+		ob := s.members["b"].outbound
 		ob.(*mockOutbound).dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(5 * time.Second), nil }
 		unansweredExchange(t, s, members, false, 3*time.Second)
 		unansweredExchange(t, s, members, false, 3*time.Second)
@@ -2542,32 +2481,6 @@ func TestDataPlaneStream_ReplyDisarmsTimersBeforeHooks(t *testing.T) {
 		assert.Zero(t, slow.Load(), "a reply whose hooks are still running is no slow response")
 		assert.Zero(t, failures.Load(), "nor a missing one")
 		close(release)
-	})
-}
-
-func TestConfirmation_ClosesUnwrittenConns(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b")
-		s.cfg.dataPlaneFirstResponseTimeout = defaultFirstResponseTimeout
-		user := newScriptedConn()
-		var aProbes atomic.Int32
-		failingProbes(obs["a"], &aProbes, func(context.Context) (net.Conn, error) { return user, nil })
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
-		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
-		require.NoError(t, err)
-		closed := make(chan struct{})
-		go func() {
-			conn.Read(make([]byte, 8))
-			close(closed)
-		}()
-		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
-		synctest.Wait()
-		require.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
-		select {
-		case <-closed:
-		default:
-			t.Fatal("a conn that hasn't written yet to a failed member is closed")
-		}
 	})
 }
 
@@ -2661,7 +2574,7 @@ func TestConfirmation_RecheckStartsAfterReplacementPass(t *testing.T) {
 				return hangUntilDone(ctx)
 			}
 			s.access.Lock()
-			state := s.probeMembers["c"]
+			state := s.members["c"]
 			cPassedFirst = append(cPassedFirst, state.outcome != nil && state.outcome.success)
 			s.access.Unlock()
 			return probeResponderConn(), nil
@@ -2696,12 +2609,12 @@ func TestConfirmation_NoRecheckBeforeReplacementPasses(t *testing.T) {
 				return hangUntilDone(ctx)
 			case 2:
 				s.access.Lock()
-				cPendingAtSecondStrike = s.probeMembers["c"].outcome == nil
+				cPendingAtSecondStrike = s.members["c"].outcome == nil
 				s.access.Unlock()
 				return nil, errors.New("probe failed")
 			}
 			s.access.Lock()
-			state := s.probeMembers["c"]
+			state := s.members["c"]
 			cPassedFirst = append(cPassedFirst, state.outcome != nil && state.outcome.success)
 			s.access.Unlock()
 			return probeResponderConn(), nil
@@ -2745,42 +2658,6 @@ func TestDialContext_CallerCancelIsNotCharged(t *testing.T) {
 	})
 }
 
-type failingSendsPacketConn struct {
-	*scriptedPacketConn
-	d     *dataPlanePacket
-	sends int
-}
-
-func (c *failingSendsPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	c.sends++
-	if c.sends == 1 {
-		c.d.WriteTo(p, addr)
-	}
-	return 0, os.ErrDeadlineExceeded
-}
-
-func TestDataPlanePacket_AllSendsFailingEndsTheWait(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var unanswered atomic.Int32
-		c := &failingSendsPacketConn{scriptedPacketConn: newScriptedPacketConn()}
-		d := newDataPlanePacket(c, time.Hour, 1<<20, dataPlaneHooks{
-			onUnanswered: func(time.Time, string) { unanswered.Add(1) },
-		})
-		c.d = d
-		d.unansweredAfter = defaultUDPUnansweredAfter
-		d.unansweredWhileOpen = true
-		defer d.Close()
-		d.WriteTo([]byte("query"), &net.UDPAddr{})
-		d.ioMu.Lock()
-		waiting := !d.exchanges.awaitingSince.IsZero()
-		d.ioMu.Unlock()
-		assert.False(t, waiting, "both sends failed, so the wait ended")
-		time.Sleep(2 * defaultUDPUnansweredAfter)
-		synctest.Wait()
-		assert.Zero(t, unanswered.Load(), "no datagram was sent, so none went unanswered")
-	})
-}
-
 func TestConfirmation_PauseDropsFirstStrike(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b")
@@ -2816,7 +2693,8 @@ func TestSplitHealthy_StreakBumpKeepsTierOrder(t *testing.T) {
 	s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now().Add(time.Second), time.Now().Add(time.Second))
 	s.access.Lock()
 	defer s.access.Unlock()
-	pool, _ := s.splitHealthyForLocked(s.rankLocked(time.Now().Add(time.Second)), "tcp")
+	now := time.Now().Add(time.Second)
+	pool, _ := s.splitHealthyForLocked(s.rankLocked(now), "tcp", now)
 	require.Len(t, pool, 3)
 	assert.Equal(t, []string{"c", "a", "b"}, []string{pool[0].tag, pool[1].tag, pool[2].tag},
 		"a member bumped by its streak ranks within its new tier as any other")
@@ -2855,7 +2733,7 @@ func TestStreak_TCPOnlyPassIsNoUDPOutage(t *testing.T) {
 		synctest.Wait()
 		s.access.Lock()
 		defer s.access.Unlock()
-		require.True(t, s.probeMembers["c"].outcome.success, "c passed")
+		require.True(t, s.members["c"].outcome.success, "c passed")
 		assert.False(t, s.outageSuspectedLocked(), "a TCP-only member passing shows the network is up")
 	})
 }
@@ -2875,39 +2753,25 @@ func TestDialContext_ClosedGroupDialsNothing(t *testing.T) {
 	assert.Zero(t, dials.Load(), "a closed group dials no member")
 }
 
-// reroutedSendPacketConn fails its first send after another send, a second
-// later and to another destination, has joined the wait and succeeded.
-type reroutedSendPacketConn struct {
-	*scriptedPacketConn
-	d        *dataPlanePacket
-	to       net.Addr
-	sends    int
-	joinedAt time.Time
-}
-
-func (c *reroutedSendPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	c.sends++
-	if c.sends == 1 {
-		time.Sleep(time.Second)
-		c.joinedAt = time.Now()
-		c.d.WriteTo(p, c.to)
-		return 0, errors.New("send failed")
-	}
-	return len(p), nil
-}
-
 func TestDataPlanePacket_WaitFollowsTheSendThatSucceeded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var reportedSince time.Time
 		var reportedDest string
-		c := &reroutedSendPacketConn{
-			scriptedPacketConn: newScriptedPacketConn(),
-			to:                 &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 53},
-		}
+		c := newScriptedPacketConn()
+		joinedDest := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 2), Port: 53}
+		var joinedAt time.Time
 		d := newDataPlanePacket(c, time.Hour, 1<<20, dataPlaneHooks{
 			onUnanswered: func(since time.Time, dest string) { reportedSince, reportedDest = since, dest },
 		})
-		c.d = d
+		c.writeTo = func(p []byte, addr net.Addr) (int, error) {
+			if addr == joinedDest {
+				return len(p), nil
+			}
+			time.Sleep(time.Second)
+			joinedAt = time.Now()
+			d.WriteTo(p, joinedDest)
+			return 0, errors.New("send failed")
+		}
 		d.unansweredAfter = defaultUDPUnansweredAfter
 		d.unansweredWhileOpen = true
 		defer d.Close()
@@ -2915,7 +2779,7 @@ func TestDataPlanePacket_WaitFollowsTheSendThatSucceeded(t *testing.T) {
 		time.Sleep(2 * defaultUDPUnansweredAfter)
 		synctest.Wait()
 		assert.Equal(t, "10.0.0.2:53", reportedDest, "the wait is for the datagram that was sent")
-		assert.Equal(t, c.joinedAt, reportedSince, "from when it was sent")
+		assert.Equal(t, joinedAt, reportedSince, "from when it was sent")
 	})
 }
 
@@ -2953,38 +2817,17 @@ func TestDialContext_ConnMissingTheSwitchSweepIsReplaced(t *testing.T) {
 	})
 }
 
-// slowFailingSendPacketConn's sends block past the unanswered timeout, then
-// fail.
-type slowFailingSendPacketConn struct {
-	*scriptedPacketConn
-}
-
-func (c *slowFailingSendPacketConn) WriteTo([]byte, net.Addr) (int, error) {
-	time.Sleep(2 * defaultUDPUnansweredAfter)
-	return 0, os.ErrDeadlineExceeded
-}
-
 func TestDataPlanePacket_SendStillUnderWayIsNotUnanswered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var unanswered atomic.Int32
-		c := &slowFailingSendPacketConn{scriptedPacketConn: newScriptedPacketConn()}
+		c := newScriptedPacketConn()
+		c.writeTo = func([]byte, net.Addr) (int, error) {
+			time.Sleep(2 * defaultUDPUnansweredAfter)
+			return 0, os.ErrDeadlineExceeded
+		}
 		d := newDataPlanePacket(c, time.Hour, 1<<20, dataPlaneHooks{
 			onUnanswered: func(time.Time, string) { unanswered.Add(1) },
 		})
-		d.unansweredAfter = defaultUDPUnansweredAfter
-		d.unansweredWhileOpen = true
-		defer d.Close()
-		d.WriteTo([]byte("query"), &net.UDPAddr{})
-		time.Sleep(2 * defaultUDPUnansweredAfter)
-		synctest.Wait()
-		assert.Zero(t, unanswered.Load(), "a datagram that was never sent went unanswered by no one")
-	})
-}
-
-func TestDataPlanePacket_SendStillUnderWayIsNotAwaitingReply(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c := &slowFailingSendPacketConn{scriptedPacketConn: newScriptedPacketConn()}
-		d := newDataPlanePacket(c, time.Hour, 1<<20, dataPlaneHooks{})
 		d.unansweredAfter = defaultUDPUnansweredAfter
 		d.unansweredWhileOpen = true
 		defer d.Close()
@@ -2997,6 +2840,9 @@ func TestDataPlanePacket_SendStillUnderWayIsNotAwaitingReply(t *testing.T) {
 		_, awaiting := d.awaitingReply(time.Now(), "", true)
 		assert.False(t, awaiting, "a release sweep leaves a handle whose send hasn't gone out")
 		<-sent
+		time.Sleep(2 * defaultUDPUnansweredAfter)
+		synctest.Wait()
+		assert.Zero(t, unanswered.Load(), "a datagram that was never sent went unanswered by no one")
 	})
 }
 
@@ -3008,17 +2854,8 @@ func TestListenPacket_SessionLeftOnConfirmedFailedMemberMovesOnceStuck(t *testin
 		handles := map[string][]*scriptedPacketConn{}
 		listenScripted(obs, handles, "a", "b")
 		dest := metadata.ParseSocksaddrHostPort("dns.test", 53)
-		pc, err := s.ListenPacket(context.Background(), dest)
-		require.NoError(t, err)
-		go func() {
-			for {
-				if _, _, err := pc.ReadFrom(make([]byte, 64)); err != nil {
-					return
-				}
-			}
-		}()
-		pc.WriteTo([]byte("q"), &net.UDPAddr{})
-		handles["a"][0].in <- []byte("a")
+		pc, tag := query(t, s, handles, dest, &net.UDPAddr{}, true)
+		require.Equal(t, "a", tag)
 		time.Sleep(time.Second)
 		synctest.Wait()
 
@@ -3073,17 +2910,8 @@ func TestListenPacket_SessionLeftOffTheSelectionMovesOnceStuck(t *testing.T) {
 				handles := map[string][]*scriptedPacketConn{}
 				listenScripted(obs, handles, "a")
 				dest := metadata.ParseSocksaddrHostPort("dns.test", 53)
-				pc, err := s.ListenPacket(context.Background(), dest)
-				require.NoError(t, err)
-				go func() {
-					for {
-						if _, _, err := pc.ReadFrom(make([]byte, 64)); err != nil {
-							return
-						}
-					}
-				}()
-				pc.WriteTo([]byte("q"), &net.UDPAddr{})
-				handles["a"][0].in <- []byte("a")
+				pc, tag := query(t, s, handles, dest, &net.UDPAddr{}, true)
+				require.Equal(t, "a", tag)
 				time.Sleep(time.Second)
 				synctest.Wait()
 				// Moved off for being slower: nothing failed.
@@ -3233,7 +3061,7 @@ func TestConfirmation_SelectionPassingDuringPendingSwitchIsNoOutage(t *testing.T
 		synctest.Wait()
 		s.access.Lock()
 		defer s.access.Unlock()
-		require.True(t, s.probeMembers["a"].outcome.success, "a passed")
+		require.True(t, s.members["a"].outcome.success, "a passed")
 		assert.False(t, s.outageSuspectedLocked(), "b failing while a answers is no outage")
 		assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
 	})
@@ -3608,8 +3436,7 @@ func TestRemove_RemovedMembersConnsStopReporting(t *testing.T) {
 		_, err := s.Remove("a")
 		require.NoError(t, err)
 		s.access.Lock()
-		s.members.Store("a", sbAdapter.Outbound(&mockOutbound{tag: "a"}))
-		s.addProbeMemberLocked("a")
+		s.addMemberLocked("a", &mockOutbound{tag: "a"})
 		s.tags = append(s.tags, "a")
 		s.suspectOutageLocked(time.Now())
 		s.access.Unlock()
@@ -3628,9 +3455,7 @@ func TestProbe_FailureStartedDuringAnOutageIsForgivenAfterItEnds(t *testing.T) {
 		recordSuccess(s, "a", 100)
 		recordSuccess(s, "b", 110)
 		generation := s.networkGeneration.Load()
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		time.Sleep(time.Second)
 		started := time.Now()
 		time.Sleep(time.Second)
@@ -3918,9 +3743,7 @@ func TestOutage_UserTrafficTriesAnotherMemberWhenProbesCantDecide(t *testing.T) 
 					s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 					time.Sleep(time.Second)
 				}
-				s.access.Lock()
-				s.suspectOutageLocked(time.Now())
-				s.access.Unlock()
+				suspectTestOutage(s)
 				time.Sleep(3 * time.Second)
 				conn, err = s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 				if err == nil {
@@ -4038,9 +3861,7 @@ func TestTrial_BacksOffAfterOneFailsAndStillFindsAWorkingMember(t *testing.T) {
 				seedProbe(s, "a", false, 0)
 				s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 				if suspected {
-					s.access.Lock()
-					s.suspectOutageLocked(time.Now())
-					s.access.Unlock()
+					suspectTestOutage(s)
 				}
 				time.Sleep(3 * time.Second)
 				dialAndRead(s) // b's trial fails
@@ -4071,9 +3892,7 @@ func TestTrial_ResultForAnEarlierSelectionIsIgnored(t *testing.T) {
 		generation := s.networkGeneration.Load()
 		dialAndRead(s)
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		time.Sleep(3 * time.Second)
 		done := make(chan struct{})
 		go func() {
@@ -4101,9 +3920,7 @@ func TestTrial_NotArmedByADiscardedReport(t *testing.T) {
 		time.Sleep(time.Second)
 		// a answered another conn meanwhile, so this wait was the conn's own.
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), waiting)
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		time.Sleep(3 * time.Second)
 		dialAndRead(s)
 		synctest.Wait()
@@ -4126,9 +3943,7 @@ func TestTrial_StateIsTheSelections(t *testing.T) {
 		dialAndRead(s)
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 		s.selections[ledger.TCP].tag.Store("c")
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		time.Sleep(3 * time.Second)
 		dialAndRead(s)
 		synctest.Wait()
@@ -4217,16 +4032,12 @@ func TestProbe_ForgivenAcrossALaterOutage(t *testing.T) {
 		recordSuccess(s, "b", 110)
 		generation := s.networkGeneration.Load()
 		outage := func() {
-			s.access.Lock()
-			s.suspectOutageLocked(time.Now())
-			s.access.Unlock()
+			suspectTestOutage(s)
 			time.Sleep(2 * time.Second)
 			s.noteUserResponse(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 			time.Sleep(time.Second)
 		}
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		time.Sleep(time.Second)
 		started := time.Now()
 		time.Sleep(time.Second)
@@ -4242,30 +4053,31 @@ func TestProbe_ForgivenAcrossALaterOutage(t *testing.T) {
 }
 
 func TestRemove_ConnSetUpAcrossARemovalDoesNotReport(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newTestMUR(t, "a", "b")
-		generation := s.networkGeneration.Load()
-		origin := s.originOf(obs["a"], primaryRoute, generation)
-		_, err := s.Remove("a")
-		require.NoError(t, err)
-		s.access.Lock()
-		s.members.Store("a", sbAdapter.Outbound(&mockOutbound{tag: "a"}))
-		s.addProbeMemberLocked("a")
-		s.tags = append(s.tags, "a")
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
-		// A dial through the removed a returns only now.
-		c := newScriptedConn()
-		conn := s.wrapStream(c, "tcp", metadata.Socksaddr{}, origin, nil)
-		defer conn.Close()
-		conn.Write([]byte("request"))
-		c.reads <- scriptedRead{data: []byte("reply")}
-		conn.Read(make([]byte, 8))
-		synctest.Wait()
-		s.access.Lock()
-		defer s.access.Unlock()
-		assert.True(t, s.outageSuspectedLocked(), "the removed a's conn says nothing about the a added since")
-	})
+	for _, reuseOutbound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reuse outbound=%t", reuseOutbound), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newTestMUR(t, "a", "b")
+				origin := s.originOf(obs["a"], primaryRoute, s.networkGeneration.Load())
+				ob := obs["a"]
+				if !reuseOutbound {
+					ob = &mockOutbound{tag: "a"}
+				}
+				readd(t, s, ob)
+				suspectTestOutage(s)
+				// A dial through the removed membership returns only now.
+				c := newScriptedConn()
+				conn := s.wrapStream(c, "tcp", metadata.Socksaddr{}, origin, nil)
+				defer conn.Close()
+				conn.Write([]byte("request"))
+				c.reads <- scriptedRead{data: []byte("reply")}
+				conn.Read(make([]byte, 8))
+				synctest.Wait()
+				s.access.Lock()
+				defer s.access.Unlock()
+				assert.True(t, s.outageSuspectedLocked(), "the reply was on the removed membership")
+			})
+		})
+	}
 }
 
 func TestTrial_StuckUDPSessionIsClosedForATrial(t *testing.T) {
@@ -4278,19 +4090,11 @@ func TestTrial_StuckUDPSessionIsClosedForATrial(t *testing.T) {
 		pc := s.wrapPacket(c, s.originOf(obs["a"], primaryRoute, generation), metadata.SocksaddrFromNet(dest), nil)
 		defer pc.Close()
 		s.noteSelectionSetup(s.originAt("a", s.networkGeneration.Load()), "udp", true)
-		go func() {
-			for {
-				if _, _, err := pc.ReadFrom(make([]byte, 64)); err != nil {
-					return
-				}
-			}
-		}()
+		drain(pc)
 		pc.WriteTo([]byte("query"), dest)
 		c.replies <- scriptedDatagram{[]byte("reply"), dest}
 		time.Sleep(time.Second)
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		// dest answered through a before; now it doesn't.
 		pc.WriteTo([]byte("query"), dest)
 		sent := time.Now()
@@ -4316,9 +4120,7 @@ func TestTrial_SelectionChangingDuringSetupKeepsItsOwner(t *testing.T) {
 		generation := s.networkGeneration.Load()
 		dialAndRead(s)
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		time.Sleep(3 * time.Second)
 		done := make(chan struct{})
 		go func() {
@@ -4391,32 +4193,6 @@ func TestHardDemotion_ReleasedToTheMemberThatPassed(t *testing.T) {
 			time.Sleep(500 * time.Millisecond)
 		}
 		assert.Equal(t, "c", loadString(&s.selections[ledger.TCP].tag), "b's delay from before isn't news while its probe runs")
-	})
-}
-
-func TestRemove_SameOutboundReaddedDuringSetupDoesNotReport(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newTestMUR(t, "a", "b")
-		generation := s.networkGeneration.Load()
-		origin := s.originOf(obs["a"], primaryRoute, generation)
-		_, err := s.Remove("a")
-		require.NoError(t, err)
-		s.access.Lock()
-		s.members.Store("a", sbAdapter.Outbound(obs["a"]))
-		s.addProbeMemberLocked("a")
-		s.tags = append(s.tags, "a")
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
-		c := newScriptedConn()
-		conn := s.wrapStream(c, "tcp", metadata.Socksaddr{}, origin, nil)
-		defer conn.Close()
-		conn.Write([]byte("request"))
-		c.reads <- scriptedRead{data: []byte("reply")}
-		conn.Read(make([]byte, 8))
-		synctest.Wait()
-		s.access.Lock()
-		defer s.access.Unlock()
-		assert.True(t, s.outageSuspectedLocked(), "the conn was set up for the membership removed")
 	})
 }
 
@@ -4520,9 +4296,7 @@ func TestTrial_UDPSweepNeedsAnAlternateAndClosesOnlyTheDestination(t *testing.T)
 				drain(opc)
 				udpExchange(c, pc, dest, true)
 				time.Sleep(time.Second)
-				s.access.Lock()
-				s.suspectOutageLocked(time.Now())
-				s.access.Unlock()
+				suspectTestOutage(s)
 				opc.WriteTo([]byte("keepalive"), other)
 				udpExchange(c, pc, dest, false)
 				time.Sleep(2 * defaultUDPUnansweredAfter)
@@ -4551,13 +4325,7 @@ func TestDialContext_SetupOutlastingItsMembershipIsNotCharged(t *testing.T) {
 			s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		}()
 		synctest.Wait()
-		_, err := s.Remove("a")
-		require.NoError(t, err)
-		s.access.Lock()
-		s.members.Store("a", sbAdapter.Outbound(obs["a"]))
-		s.addProbeMemberLocked("a")
-		s.tags = append(s.tags, "a")
-		s.access.Unlock()
+		readd(t, s, obs["a"])
 		close(release)
 		<-done
 		synctest.Wait()
@@ -4846,13 +4614,7 @@ func TestDialContext_FallbackOutlastingItsMembershipIsNotCharged(t *testing.T) {
 			s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		}()
 		synctest.Wait()
-		_, err := s.Remove("b")
-		require.NoError(t, err)
-		s.access.Lock()
-		s.members.Store("b", sbAdapter.Outbound(obs["b"]))
-		s.addProbeMemberLocked("b")
-		s.tags = append(s.tags, "b")
-		s.access.Unlock()
+		readd(t, s, obs["b"])
 		close(release)
 		<-done
 		synctest.Wait()
@@ -4880,13 +4642,7 @@ func TestDialContext_StaleSetupIsReleased(t *testing.T) {
 			s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		}()
 		synctest.Wait()
-		_, err := s.Remove("a")
-		require.NoError(t, err)
-		s.access.Lock()
-		s.members.Store("a", sbAdapter.Outbound(obs["a"]))
-		s.addProbeMemberLocked("a")
-		s.tags = append(s.tags, "a")
-		s.access.Unlock()
+		readd(t, s, obs["a"])
 		close(release)
 		<-done
 		assert.Error(t, dialCtx.Err(), "the discarded setup's context is released")
@@ -5047,12 +4803,11 @@ func TestRemove_DropsAPendingMoveToTheMember(t *testing.T) {
 		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
 		s.failTrial("tcp")
 		s.noteTrialAnswered(s.trialOriginAt("b", generation, "a"), "tcp")
-		ob, _ := s.members.Load("b")
+		ob := s.members["b"].outbound
 		_, err := s.Remove("b")
 		require.NoError(t, err)
 		s.access.Lock()
-		s.members.Store("b", ob)
-		s.addProbeMemberLocked("b")
+		s.addMemberLocked("b", ob)
 		s.tags = append(s.tags, "b")
 		s.access.Unlock()
 		time.Sleep(time.Second)
@@ -5127,7 +4882,7 @@ func TestRemove_ConfirmationAfterItsFailureStaysWithTheRemovedMembership(t *test
 	s.requestFailureConfirmation(origin, "")
 	s.access.Lock()
 	defer s.access.Unlock()
-	assert.False(t, s.probeMembers["a"].confirmationPending, "the reset was the removed a's conn's")
+	assert.False(t, s.members["a"].confirmationPending, "the reset was the removed a's conn's")
 }
 
 func TestTrial_DeadlineSpentOnAUDPTrialLeavesTheSelectionUnset(t *testing.T) {
@@ -5181,8 +4936,7 @@ func TestRemove_SetupFailureStaysWithTheRemovedMembership(t *testing.T) {
 		defer close(readded)
 		s.Remove("a")
 		s.access.Lock()
-		s.members.Store("a", sbAdapter.Outbound(obs["a"]))
-		s.addProbeMemberLocked("a")
+		s.addMemberLocked("a", obs["a"])
 		s.tags = append(s.tags, "a")
 		s.access.Unlock()
 	}()
@@ -5214,8 +4968,7 @@ func readd(t *testing.T, s *MutableAutoSelect, ob *mockOutbound) {
 	require.NoError(t, err)
 	s.access.Lock()
 	defer s.access.Unlock()
-	s.members.Store(ob.tag, sbAdapter.Outbound(ob))
-	s.addProbeMemberLocked(ob.tag)
+	s.addMemberLocked(ob.tag, ob)
 	s.tags = append(s.tags, ob.tag)
 }
 
@@ -5229,7 +4982,7 @@ func TestRemove_FailoverToAReaddedAlternateIsAbandoned(t *testing.T) {
 	assert.False(t, s.noteFailover(origin, alt, "tcp"), "the alternate's setup was the removed b's")
 	s.access.Lock()
 	defer s.access.Unlock()
-	assert.False(t, s.probeMembers["a"].confirmationPending, "no failover was served")
+	assert.False(t, s.members["a"].confirmationPending, "no failover was served")
 }
 
 func TestRemove_TrialAnswerStaysWithTheRemovedMembership(t *testing.T) {
@@ -5270,7 +5023,7 @@ func TestRemove_ReaddedSelectionStartsItsTrialsAfresh(t *testing.T) {
 	ev := s.trialEvidenceLocked("tcp", time.Now())
 	assert.Zero(t, ev.Failures(), "the failed trial was the removed a's")
 	assert.False(t, ev.Fresh, "the unanswered traffic was the removed a's")
-	assert.Equal(t, s.probeMembers["a"].membershipID, trials.owner.Membership)
+	assert.Equal(t, s.members["a"].membershipID, trials.owner.Membership)
 }
 
 func TestRemove_TrialForARemovedSelectionDoesNotHoldBackItsSuccessor(t *testing.T) {
@@ -5328,7 +5081,7 @@ func TestRemove_AlternateDoesNotConfirmAReaddedPrimary(t *testing.T) {
 		<-dialed
 		s.access.Lock()
 		defer s.access.Unlock()
-		assert.False(t, s.probeMembers["a"].confirmationPending, "the failed setup was the removed a's")
+		assert.False(t, s.members["a"].confirmationPending, "the failed setup was the removed a's")
 	})
 }
 
@@ -5353,7 +5106,7 @@ func TestRemove_PendingDialDoesNotConfirmAReaddedSelection(t *testing.T) {
 		time.Sleep(earlyConfirmAfter + time.Second)
 		synctest.Wait()
 		s.access.Lock()
-		pending := s.probeMembers["a"].confirmationPending
+		pending := s.members["a"].confirmationPending
 		s.access.Unlock()
 		close(release)
 		<-dialed
@@ -5382,8 +5135,7 @@ func TestRemove_UDPSetupFailureStaysWithTheRemovedMembership(t *testing.T) {
 		defer close(readded)
 		s.Remove("a")
 		s.access.Lock()
-		s.members.Store("a", sbAdapter.Outbound(obs["a"]))
-		s.addProbeMemberLocked("a")
+		s.addMemberLocked("a", obs["a"])
 		s.tags = append(s.tags, "a")
 		s.access.Unlock()
 	}()
@@ -5559,7 +5311,8 @@ func TestHardDemotion_ReleaseOfAnUnmeasuredSelectionClosesItsStuckConns(t *testi
 	s.selections[ledger.TCP].tag.Store("a")
 	s.access.Lock()
 	defer s.access.Unlock()
-	pool, forNetwork := s.splitHealthyForLocked(s.rankLocked(time.Now()), "tcp")
+	now := time.Now()
+	pool, forNetwork := s.splitHealthyForLocked(s.rankLocked(now), "tcp", now)
 	winner, why := s.applyStickiness("tcp", pool, forNetwork)
 	require.Equal(t, "b", winner.tag)
 	assert.True(t, why.released, "a's release for its hard demotion closes its stuck conns")
@@ -6051,9 +5804,7 @@ func TestStreak_RetriesOfOneSilentDestinationKeepAServingMember(t *testing.T) {
 				time.Sleep(time.Minute)
 				tcpExchange(t, s, members, "[2001:db8::1]:443", false)
 				tcpExchange(t, s, members, "[2001:db8::1]:443", false)
-				out, _, err := s.selectOutbound("tcp", "")
-				require.NoError(t, err)
-				assert.Equal(t, tc.want, out.Tag())
+				assert.Equal(t, tc.want, selectOutboundTag(t, s, "tcp"))
 			})
 		})
 	}
@@ -6092,9 +5843,7 @@ func TestStreak_TimeoutsOnOneSilentDestinationKeepAServingMember(t *testing.T) {
 				time.Sleep(time.Minute)
 				tcpTimeout(t, s, "[2001:db8::1]:443")
 				tcpTimeout(t, s, "[2001:db8::1]:443")
-				out, _, err := s.selectOutbound("tcp", "")
-				require.NoError(t, err)
-				assert.Equal(t, tc.want, out.Tag())
+				assert.Equal(t, tc.want, selectOutboundTag(t, s, "tcp"))
 			})
 		})
 	}
@@ -6107,9 +5856,7 @@ func TestStreak_SilentDestinationsChainAcrossHosts(t *testing.T) {
 		time.Sleep(time.Minute)
 		tcpExchange(t, s, members, "[2001:db8::1]:443", false)
 		tcpExchange(t, s, members, "[2001:db8::2]:443", false)
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "b", out.Tag(), "two hosts that never answered through a fail one after the other")
+		assert.Equal(t, "b", selectOutboundTag(t, s, "tcp"), "two hosts that never answered through a fail one after the other")
 	})
 }
 
@@ -6186,7 +5933,7 @@ func TestListenPacket_SlowRepliesThenSilenceStillRelease(t *testing.T) {
 }
 
 func TestTrial_OneSilentDestinationDoesNotMoveTheSelection(t *testing.T) {
-	silent := metadata.ParseSocksaddr("198.51.100.9:443")
+	silentDest := metadata.ParseSocksaddr("198.51.100.9:443")
 	second := metadata.ParseSocksaddr("198.51.100.10:443")
 	another := metadata.ParseSocksaddr("198.51.100.11:443")
 	for _, tc := range []struct {
@@ -6198,26 +5945,13 @@ func TestTrial_OneSilentDestinationDoesNotMoveTheSelection(t *testing.T) {
 		want    string
 	}{
 		{"a destination that never answered through it", nil, another, "a"},
-		{"a trial answering another destination", []metadata.Socksaddr{silent}, another, "a"},
-		{"a trial answering the silent destination", []metadata.Socksaddr{silent}, silent, "b"},
-		{"two destinations gone silent", []metadata.Socksaddr{silent, second}, another, "b"},
+		{"a trial answering another destination", []metadata.Socksaddr{silentDest}, another, "a"},
+		{"a trial answering the silent destination", []metadata.Socksaddr{silentDest}, silentDest, "b"},
+		{"two destinations gone silent", []metadata.Socksaddr{silentDest, second}, another, "b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				s, obs := newConfirmationTestMUR(t, "a", "b")
-				probeDown := errors.New("probe endpoint down")
-				obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
-					if dest.Fqdn == "probe.test" {
-						return nil, probeDown
-					}
-					return newScriptedConn(), nil
-				}
-				obs["b"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
-					if dest.Fqdn == "probe.test" {
-						return nil, probeDown
-					}
-					return probeResponderConn(), nil
-				}
+				s := newTrialTestMUR(t, map[string]func() (net.Conn, error){"a": silent}, "a", "b")
 				generation := s.networkGeneration.Load()
 				conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 				require.NoError(t, err)
@@ -6230,7 +5964,7 @@ func TestTrial_OneSilentDestinationDoesNotMoveTheSelection(t *testing.T) {
 				}
 				s.access.Unlock()
 				seedProbe(s, "a", false, 0)
-				s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", destKey(silent), time.Now(), time.Now())
+				s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", destKey(silentDest), time.Now(), time.Now())
 				if len(tc.known) > 1 {
 					s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", destKey(second), time.Now(), time.Now())
 				}
@@ -6348,9 +6082,7 @@ func TestPause_FailuresEitherSideDoNotAddUp(t *testing.T) {
 		time.Sleep(2 * time.Minute)
 		pm.DeviceWake()
 		unansweredExchange(t, s, members, false, 3*time.Second)
-		out, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "a", out.Tag(), "one unanswered conn before a pause and one after aren't a streak")
+		assert.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "one unanswered conn before a pause and one after aren't a streak")
 	})
 }
 
@@ -6420,20 +6152,7 @@ func TestTrial_LastResortTrialGetsItsSetupTime(t *testing.T) {
 
 func TestTrial_OldMissesDoNotAddUp(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b")
-		probeDown := errors.New("probe endpoint down")
-		obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
-			if dest.Fqdn == "probe.test" {
-				return nil, probeDown
-			}
-			return newScriptedConn(), nil
-		}
-		obs["b"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
-			if dest.Fqdn == "probe.test" {
-				return nil, probeDown
-			}
-			return probeResponderConn(), nil
-		}
+		s := newTrialTestMUR(t, map[string]func() (net.Conn, error){"a": silent}, "a", "b")
 		generation := s.networkGeneration.Load()
 		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		require.NoError(t, err)
@@ -6485,51 +6204,12 @@ func TestListenPacket_PeriodicSendsAfterASlowReplyDoNotAddUp(t *testing.T) {
 	})
 }
 
-func TestListenPacket_PromptRetriesAfterASlowReplyStillRelease(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b")
-		s.selections[ledger.UDP].tag.Store("a")
-		handles := map[string][]*scriptedPacketConn{}
-		listenScripted(obs, handles, "a", "b")
-		// a's UDP relay dies; its probes, over TCP, still pass.
-		for _, tag := range []string{"a", "b"} {
-			obs[tag].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
-		}
-		peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 3), Port: 443}
-		dest := metadata.ParseSocksaddrHostPort("app.test", 443)
-		pc, err := s.ListenPacket(context.Background(), dest)
-		require.NoError(t, err)
-		defer pc.Close()
-		drain(pc)
-		pc.WriteTo([]byte("q"), peer)
-		time.Sleep(3 * time.Second)
-		handles["a"][0].replies <- scriptedDatagram{b: []byte("slow"), from: peer}
-		// The relay dies; the app retries every 4s, which a learned wait
-		// longer than 3.5s would swallow into the wait before.
-		time.Sleep(10 * time.Millisecond)
-		for range 8 {
-			// Once the stuck session is closed for a trial, the app's next
-			// datagram sets up the session the trial takes.
-			if isClosed(handles["a"][0]) {
-				defer rebuildAnswered(t, s, handles, dest, peer).Close()
-				break
-			}
-			pc.WriteTo([]byte("q"), peer)
-			time.Sleep(4 * time.Second)
-		}
-		synctest.Wait()
-		assert.Equal(t, "b", loadString(&s.selections[ledger.UDP].tag), "prompt retries chain into a streak")
-	})
-}
-
 func TestTrial_ParallelMissesOnOneSilentDestinationAreOne(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, _ := newConfirmationTestMUR(t, "a", "b")
 		generation := s.networkGeneration.Load()
 		key := destKey(metadata.ParseSocksaddr("198.51.100.9:443"))
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		for range 2 {
 			s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", key, time.Now(), time.Now())
 		}
@@ -6544,9 +6224,7 @@ func TestTrial_RepeatMissOnASilentDestinationDoesNotCompleteTheMove(t *testing.T
 		s, _ := newConfirmationTestMUR(t, "a", "b")
 		generation := s.networkGeneration.Load()
 		key := destKey(metadata.ParseSocksaddr("198.51.100.9:443"))
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", key, time.Now(), time.Now())
 		s.access.Lock()
 		s.trialAnswerLocked("tcp", "b")
@@ -6558,6 +6236,7 @@ func TestTrial_RepeatMissOnASilentDestinationDoesNotCompleteTheMove(t *testing.T
 }
 
 func TestListenPacket_RetriesAfterASlowReplyMoveTheSelection(t *testing.T) {
+	// A learned wait longer than 3.5s would swallow each 4s retry into the previous wait.
 	for _, every := range []time.Duration{3 * time.Second, 4 * time.Second} {
 		t.Run(every.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -6722,20 +6401,20 @@ func TestLocalHistory_DeferredFailureGoesInTimeOrder(t *testing.T) {
 }
 
 func TestFailureStreak_DeferredChargeSettlingLateComesFirst(t *testing.T) {
-	const window = 5 * time.Minute
+	owner := ledger.Owner{Tag: "a"}
 	t0 := time.Now()
-	h := newStreakLog(window)
-	// A retry opened after a transport loss fails at once; the loss's
-	// charge settles after.
-	h.addUnanswered(ledger.TCP, t0.Add(time.Second), t0.Add(500*time.Millisecond), window, 0)
-	h.addUnanswered(ledger.TCP, t0, t0.Add(-time.Minute), window, 0)
-	assert.EqualValues(t, 2, h.streakCount(ledger.TCP, t0.Add(time.Second), window))
-	// A late charge for a conn the streak's first failure was already part
-	// of isn't counted.
-	h = newStreakLog(window)
-	h.addUnanswered(ledger.TCP, t0.Add(time.Second), t0.Add(-time.Second), window, 0)
-	h.addUnanswered(ledger.TCP, t0, t0.Add(-time.Minute), window, 0)
-	assert.EqualValues(t, 1, h.streakCount(ledger.TCP, t0.Add(time.Second), window))
+	for _, tc := range []struct {
+		retryOpened time.Duration
+		want        int
+	}{
+		{500 * time.Millisecond, 2},
+		{-time.Second, 1},
+	} {
+		book := ledger.NewBook(ledgerRules(5 * time.Minute))
+		recordAt(book, ledger.Event{Member: owner, Net: ledger.TCP, Outcome: ledger.Unanswered, Started: t0.Add(tc.retryOpened), At: t0.Add(time.Second)})
+		recordAt(book, ledger.Event{Member: owner, Net: ledger.TCP, Outcome: ledger.Unanswered, Started: t0.Add(-time.Minute), At: t0})
+		assert.Equal(t, tc.want, book.StreakOf(book.Member(owner), ledger.TCP, t0.Add(time.Second)).Count, "retry opened %v after the loss", tc.retryOpened)
+	}
 }
 
 func TestSettle_UDPReplyDropsTheDeferredCharge(t *testing.T) {
@@ -6864,9 +6543,7 @@ func TestTrial_StalePendingMoveStartsAfresh(t *testing.T) {
 		s, _ := newConfirmationTestMUR(t, "a", "b")
 		generation := s.networkGeneration.Load()
 		x := destKey(metadata.ParseSocksaddr("198.51.100.8:443"))
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", x, time.Now(), time.Now())
 		s.noteTrialAnswered(s.trialOriginAt("b", generation, "a"), "tcp")
 		time.Sleep(2 * probeFreshnessWindow)
@@ -6882,12 +6559,12 @@ func TestTrial_StalePendingMoveStartsAfresh(t *testing.T) {
 }
 
 func TestFailureStreak_ExpiredDeferredChargeIsNotPrepended(t *testing.T) {
-	const window = time.Second
+	owner := ledger.Owner{Tag: "a"}
 	t0 := time.Now()
-	h := newStreakLog(window)
-	h.addUnanswered(ledger.TCP, t0.Add(3*time.Second), t0.Add(2*time.Second), window, 0)
-	h.addUnanswered(ledger.TCP, t0, t0.Add(-time.Second), window, 0)
-	assert.EqualValues(t, 1, h.streakCount(ledger.TCP, t0.Add(3*time.Second), window), "a failure a window before the streak began has aged out of it")
+	book := ledger.NewBook(ledgerRules(time.Second))
+	recordAt(book, ledger.Event{Member: owner, Net: ledger.TCP, Outcome: ledger.Unanswered, Started: t0.Add(2 * time.Second), At: t0.Add(3 * time.Second)})
+	recordAt(book, ledger.Event{Member: owner, Net: ledger.TCP, Outcome: ledger.Unanswered, Started: t0.Add(-time.Second), At: t0})
+	assert.Equal(t, 1, book.StreakOf(book.Member(owner), ledger.TCP, t0.Add(3*time.Second)).Count, "a failure a window before the streak began has aged out of it")
 }
 
 func TestTrial_StalePendingTrialForgetsItsSilentHost(t *testing.T) {
@@ -6895,9 +6572,7 @@ func TestTrial_StalePendingTrialForgetsItsSilentHost(t *testing.T) {
 		s, _ := newConfirmationTestMUR(t, "a", "b")
 		generation := s.networkGeneration.Load()
 		x := destKey(metadata.ParseSocksaddr("198.51.100.8:443"))
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", x, time.Now(), time.Now())
 		s.noteTrialAnswered(s.trialOriginAt("b", generation, "a"), "tcp")
 		time.Sleep(2 * probeFreshnessWindow)
@@ -6911,14 +6586,17 @@ func TestTrial_StalePendingTrialForgetsItsSilentHost(t *testing.T) {
 
 func TestFailureStreak_ExpiredLimitIsForgotten(t *testing.T) {
 	const window = time.Minute
+	owner := ledger.Owner{Tag: "a"}
 	t0 := time.Now()
-	h := newStreakLog(window)
-	h.addUnanswered(ledger.UDP, t0, t0, window, 0)
-	h.addUnanswered(ledger.UDP, t0.Add(2*time.Second), t0.Add(time.Second), window, 0)
-	require.True(t, h.failedSinceAnswer(ledger.UDP, t0.Add(2*time.Second), window))
+	book := ledger.NewBook(ledgerRules(window))
+	answered := t0.Add(-time.Hour)
+	recordAt(book, ledger.Event{Member: owner, Net: ledger.UDP, Outcome: ledger.Answered, Dest: 1, Started: answered, At: answered})
+	recordAt(book, ledger.Event{Member: owner, Net: ledger.UDP, Outcome: ledger.Unanswered, Dest: 1, Started: t0, At: t0})
+	recordAt(book, ledger.Event{Member: owner, Net: ledger.UDP, Outcome: ledger.Unanswered, Dest: 1, Started: t0.Add(time.Second), At: t0.Add(2 * time.Second)})
+	require.True(t, book.StreakOf(book.Member(owner), ledger.UDP, t0.Add(2*time.Second)).FailedSinceAnswer)
 	later := t0.Add(window + 10*time.Second)
-	h.addUnanswered(ledger.UDP, later, later, window, 0)
-	assert.False(t, h.failedSinceAnswer(ledger.UDP, later, window), "a streak that expired is over")
+	recordAt(book, ledger.Event{Member: owner, Net: ledger.UDP, Outcome: ledger.Unanswered, Dest: 1, Started: later, At: later})
+	assert.False(t, book.StreakOf(book.Member(owner), ledger.UDP, later).FailedSinceAnswer, "a streak that expired is over")
 }
 
 func TestSettle_TransportLostDuringAPauseIsNotCharged(t *testing.T) {
@@ -6946,9 +6624,7 @@ func TestTrial_RepeatMissesDoNotKeepOldEvidenceFresh(t *testing.T) {
 		generation := s.networkGeneration.Load()
 		x := destKey(metadata.ParseSocksaddr("198.51.100.8:443"))
 		y := destKey(metadata.ParseSocksaddr("198.51.100.9:443"))
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		miss := func(key uint64) {
 			s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", key, time.Now(), time.Now())
 		}
@@ -6970,9 +6646,7 @@ func TestTrial_AnswerAfterTheEvidenceAgedDoesNotMove(t *testing.T) {
 		generation := s.networkGeneration.Load()
 		x := destKey(metadata.ParseSocksaddr("198.51.100.8:443"))
 		y := destKey(metadata.ParseSocksaddr("198.51.100.9:443"))
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", x, time.Now(), time.Now())
 		s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", y, time.Now(), time.Now())
 		time.Sleep(29 * time.Second)
@@ -7008,9 +6682,7 @@ func TestTrial_EachMissAgesOnItsOwn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, _ := newConfirmationTestMUR(t, "a", "b")
 		generation := s.networkGeneration.Load()
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", destKey(metadata.ParseSocksaddr("198.51.100.8:443")), time.Now(), time.Now())
 		time.Sleep(29 * time.Second)
 		s.noteUnansweredTo(s.originAt("a", generation), "tcp", "", destKey(metadata.ParseSocksaddr("198.51.100.9:443")), time.Now(), time.Now())
@@ -7050,9 +6722,7 @@ func TestTrial_FailuresOnOneSilentDestinationAreOneMiss(t *testing.T) {
 		s, _ := newConfirmationTestMUR(t, "a", "b")
 		generation := s.networkGeneration.Load()
 		x := destKey(metadata.ParseSocksaddr("198.51.100.9:443"))
-		s.access.Lock()
-		s.suspectOutageLocked(time.Now())
-		s.access.Unlock()
+		suspectTestOutage(s)
 		for range 2 {
 			s.recordUserFailureAt(time.Now(), s.originAt("a", generation), adapter.UserFailureReset, time.Now(), time.Now(), "tcp", x, nil)
 			time.Sleep(time.Second)
@@ -7141,11 +6811,8 @@ func TestUDPSweep_ClosesForTheDestinationThatIsStuck(t *testing.T) {
 // it if it went to b.
 func rebuildAnswered(t *testing.T, s *MutableAutoSelect, handles map[string][]*scriptedPacketConn, dest metadata.Socksaddr, peer net.Addr) net.PacketConn {
 	t.Helper()
-	pc, err := s.ListenPacket(context.Background(), dest)
-	require.NoError(t, err)
-	drain(pc)
-	pc.WriteTo([]byte("q"), peer)
-	if tag := pc.(interface{ Tag() string }).Tag(); tag == "b" {
+	pc, tag := query(t, s, handles, dest, peer, false)
+	if tag == "b" {
 		hs := handles[tag]
 		hs[len(hs)-1].replies <- scriptedDatagram{b: []byte("r"), from: peer}
 	}
@@ -7327,7 +6994,8 @@ func TestDialContext_DepartedMembersDontFlipOnStaleFailures(t *testing.T) {
 func udpDemotion(s *MutableAutoSelect, tag string) demoteLevel {
 	s.access.Lock()
 	defer s.access.Unlock()
-	_, forNetwork := s.splitHealthyForLocked(s.rankLocked(time.Now()), "udp")
+	now := time.Now()
+	_, forNetwork := s.splitHealthyForLocked(s.rankLocked(now), "udp", now)
 	for _, c := range forNetwork {
 		if c.tag == tag {
 			return c.demote
@@ -7759,31 +7427,4 @@ func TestNoResponse_ExcusedOnlyByAConnOpenedDuringTheWait(t *testing.T) {
 			})
 		}
 	}
-}
-
-// A charge checks the answers already in against its conn's wait, as
-// silentDestination does: one on a conn opened before the request was sent
-// leaves it charged.
-func TestNoResponse_ChargeChecksAnswersAgainstTheWait(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, _ := newTestMUR(t, "a", "b")
-		s.selections[ledger.TCP].tag.Store("a")
-		generation := s.networkGeneration.Load()
-		opened := time.Now()
-		time.Sleep(time.Second)
-		web := s.makeHooks(s.originAt("a", generation), "tcp")
-		web.destKey = destKey(metadata.ParseSocksaddr("web.test:443"))
-		time.Sleep(time.Second)
-		web.response(time.Now(), "")
-		time.Sleep(3 * time.Second)
-		waiting := time.Now()
-		time.Sleep(defaultFirstResponseTimeout)
-		s.chargeFailure(time.Now(), s.originAt("a", generation), adapter.UserFailureNoResponse, opened, waiting, "tcp",
-			destKey(metadata.ParseSocksaddr("198.51.100.7:6881")), nil)
-		uf, _ := userFailures(s, "a")
-		assert.Len(t, uf, 1)
-		s.access.Lock()
-		defer s.access.Unlock()
-		assert.Equal(t, uint32(1), streakCountLocked(s, "a", ledger.TCP, time.Now()))
-	})
 }

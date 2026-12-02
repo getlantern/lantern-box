@@ -3,7 +3,6 @@ package group
 import (
 	"slices"
 	"strconv"
-	"sync"
 	"time"
 
 	N "github.com/sagernet/sing/common/network"
@@ -28,21 +27,9 @@ func defaultHistoryParams() historyParams {
 	}
 }
 
-// localHistory is the in-memory selection history for one server tag.
-//
-// The probe-outcome scalars (lastSuccessDelayMs, lastOutcomeAt,
-// consecutiveFailures) and the user-traffic failure window are
-// kept on separate tracks. A probe success never clears the window,
-// so a censor that lets the probe URL through while dropping the
-// user's traffic shows up as healthy probe scalars alongside elevated
-// user failures simultaneously — the anti-laundering signal.
-//
-// Failures age out of the window naturally on the next mutation,
-// without depending on traffic being routed through the member, which
-// breaks the circular dependency where a hard-demoted candidate would
-// otherwise need a successful Read it could never get to recover.
+// localHistory is guarded by its group's access mutex. Probe successes leave
+// the user-failure window intact, and failures expire even on idle members.
 type localHistory struct {
-	mu                  sync.Mutex
 	lastSuccessDelayMs  uint32
 	lastOutcomeAt       time.Time
 	consecutiveFailures uint32
@@ -87,8 +74,6 @@ func newLocalHistory() *localHistory { return &localHistory{} }
 // delayMs has already been clamped to ≥1 ms by the caller so the
 // "no measurement" sentinel (0) stays unambiguous.
 func (h *localHistory) recordProbeSuccess(delayMs uint32, now time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.lastSuccessDelayMs = delayMs
 	h.lastOutcomeAt = now
 	h.consecutiveFailures, h.failureTimes = 0, h.failureTimes[:0]
@@ -101,8 +86,6 @@ func (h *localHistory) recordProbeSuccess(delayMs uint32, now time.Time) {
 // updates lastOutcomeAt. lastSuccessDelayMs is NOT cleared so a member
 // with one transient failure still has a real delay to rank by.
 func (h *localHistory) recordProbeFailure(now time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.failureTimes = append(h.failureTimes, now)
 	if len(h.failureTimes) > maxFailureTimes {
 		h.failureTimes = h.failureTimes[1:]
@@ -114,8 +97,6 @@ func (h *localHistory) recordProbeFailure(now time.Time) {
 // recordForgivenProbeFailure records a failed probe's time without counting
 // it, for a failure blamed on the device's own network.
 func (h *localHistory) recordForgivenProbeFailure(now time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.lastOutcomeAt = now
 }
 
@@ -127,8 +108,6 @@ const maxFailureTimes = 8
 // since its member was failing, or unlucky, before. It reports whether any
 // were uncounted.
 func (h *localHistory) forgiveProbeFailures(since time.Time) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	before := h.consecutiveFailures
 	kept := h.failureTimes[:0]
 	for _, t := range h.failureTimes {
@@ -143,8 +122,6 @@ func (h *localHistory) forgiveProbeFailures(since time.Time) bool {
 }
 
 func (h *localHistory) startRecoveryGate(now time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.recoveryGateStartedAt = now
 }
 
@@ -164,8 +141,6 @@ func (h *localHistory) startRecoveryGate(now time.Time) {
 // keeps changed: one seen less than dedupe before a kept failure is kept in
 // its place, without raising the count.
 func (h *localHistory) chargeUserFailure(failure windowFailure, window, dedupe time.Duration) (raised, changed bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.dedupe = dedupe
 	latest := failure.At
 	if n := len(h.pending); n > 0 && h.pending[n-1].At.After(latest) {
@@ -245,8 +220,6 @@ func (h *localHistory) forEachKeptLocked(now time.Time, window time.Duration, fn
 // start, on TCP, or with a silentFrom before started. It reports whether
 // any was withdrawn.
 func (h *localHistory) withdrawServed(at, started time.Time, n ledger.Net) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	before := len(h.pending)
 	served := started
 	if n == ledger.UDP {
@@ -284,8 +257,6 @@ func streakNetFor(network string) ledger.Net {
 }
 
 func (h *localHistory) snapshot(now time.Time, window time.Duration) (lastDelay uint32, consec uint32, userFails int, gated bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.forEachKeptLocked(now, window, func(adapter.UserFailure) { userFails++ })
 	return h.lastSuccessDelayMs, h.consecutiveFailures, userFails, !h.recoveryGateStartedAt.IsZero()
 }
@@ -297,8 +268,6 @@ func (h *localHistory) snapshot(now time.Time, window time.Duration) (lastDelay 
 // switch-penalty boost can't apply, classifying the member from its own
 // failure history alone.
 func (h *localHistory) toTagHistory(updatedAt time.Time, p historyParams) *adapter.TagHistory {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	kept := h.keptLocked(updatedAt, p.userFailureWindow)
 	hard, _, _ := demoted(h.consecutiveFailures, uint32(len(kept)), 0, 0, p)
 	out := &adapter.TagHistory{

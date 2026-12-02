@@ -22,7 +22,6 @@ import (
 
 	"github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/constant"
-	isync "github.com/getlantern/lantern-box/internal/sync"
 	lLog "github.com/getlantern/lantern-box/log"
 	"github.com/getlantern/lantern-box/option"
 	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
@@ -55,7 +54,7 @@ type MutableAutoSelect struct {
 
 	access       sync.Mutex
 	tags         []string
-	members      isync.TypedMap[string, A.Outbound]
+	members      map[string]*memberState
 	urlOverrides map[string]string
 	defaultURL   string
 	// probeTimeouts overrides behaviorFor's probe timeout by outbound type.
@@ -72,14 +71,12 @@ type MutableAutoSelect struct {
 	// Scratch buffers reused across calls by rankLocked and splitHealthyForLocked
 	// to avoid per-dial allocation; guarded by access, which their callers hold
 	// while consuming the returned slice before releasing it.
-	scratchPres   []preCandidate
 	scratchRanked []rankedCandidate
 	scratchSplit  []rankedCandidate
 
 	// selections holds each network's selection, indexed by ledger.Net.
 	selections [2]networkSelection
 
-	probeMembers     map[string]*memberProbeState
 	inFlightProbes   map[A.Outbound]*probeAttempt
 	probeSlotsUsed   int
 	probeSequence    uint64
@@ -164,6 +161,26 @@ type MutableAutoSelect struct {
 
 	started   bool
 	closeOnce sync.Once
+}
+
+type memberState struct {
+	outbound A.Outbound
+	// Removing and re-adding the same outbound gives it a new membershipID.
+	membershipID uint64
+	// evidence is cached on first access.
+	evidence *ledger.Member
+	need     probeNeed
+	// confirmationPending waits for an attempt sequenced after confirmSequence;
+	// two failed ones in a row may switch TCP selection to replacement.
+	confirmationPending bool
+	confirmSequence     uint64
+	replacement         string
+	// firstConfirmFailedAt is when a confirmation first failed, awaiting the
+	// next one; zero otherwise. confirmedAt is when a confirmation last
+	// concluded.
+	firstConfirmFailedAt time.Time
+	confirmedAt          time.Time
+	outcome              *probeOutcome
 }
 
 // networkSelection is one network's selected member and the state kept
@@ -330,9 +347,14 @@ func (s *MutableAutoSelect) start() error {
 // addMemberLocked makes out tag's member, with its history restored and its
 // probe state ready.
 func (s *MutableAutoSelect) addMemberLocked(tag string, out A.Outbound) {
-	s.members.Store(tag, out)
+	state := s.members[tag]
+	if state == nil {
+		s.nextMembershipID++
+		state = &memberState{membershipID: s.nextMembershipID}
+		s.members[tag] = state
+	}
+	state.outbound = out
 	s.hydrateHistoryLocked(tag)
-	s.addProbeMemberLocked(tag)
 }
 
 // PostStart is idempotent. Background probing starts on the first dial or
@@ -407,7 +429,7 @@ func (s *MutableAutoSelect) Add(tags ...string) (n int, err error) {
 	}
 	var missing, added []string
 	for _, tag := range tags {
-		if _, exists := s.members.Load(tag); exists {
+		if s.members[tag] != nil {
 			continue
 		}
 		// A tag may be in s.tags without a members entry after a partial
@@ -444,19 +466,18 @@ func (s *MutableAutoSelect) Remove(tags ...string) (n int, err error) {
 	}
 	removed := make(map[string]struct{}, len(tags))
 	for _, tag := range tags {
-		out, exists := s.members.Load(tag)
-		if !exists {
+		state := s.members[tag]
+		if state == nil {
 			continue
 		}
-		if attempt := s.inFlightProbes[out]; attempt != nil && attempt.tag == tag {
+		if attempt := s.inFlightProbes[state.outbound]; attempt != nil && attempt.tag == tag {
 			s.cancelProbeLocked(attempt)
 		}
-		s.members.Delete(tag)
 		s.untrackConnsLocked(tag)
 		// Its evidence, a pending move to it included, is about this
 		// membership only.
 		s.evidenceLocked().Forget(tag)
-		delete(s.probeMembers, tag)
+		delete(s.members, tag)
 		delete(s.urlOverrides, tag)
 		delete(s.histories, tag)
 		if s.history != nil {

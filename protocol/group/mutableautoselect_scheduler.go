@@ -13,7 +13,6 @@ import (
 	"github.com/sagernet/sing/service/pause"
 
 	"github.com/getlantern/lantern-box/internal/probe"
-	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 )
 
 // Probe scheduling, all under s.access:
@@ -57,28 +56,6 @@ type probeOutcome struct {
 	generation uint64
 	url        string
 	lastResort bool
-}
-
-type memberProbeState struct {
-	// membershipID changes when a tag is removed and re-added, so attempts and
-	// waiters from the earlier membership are rejected.
-	membershipID uint64
-	// evidence is what the group's book holds on this membership, once
-	// looked up.
-	evidence *ledger.Member
-	need     probeNeed
-	// confirmationPending waits for an attempt sequenced after confirmSequence;
-	// two failed ones in a row may switch TCP selection to replacement.
-	confirmationPending bool
-	confirmSequence     uint64
-	replacement         string
-	// firstConfirmFailedAt is when a confirmation first failed, awaiting the
-	// next one; zero otherwise. confirmedAt is when a confirmation last
-	// concluded.
-	firstConfirmFailedAt time.Time
-	confirmedAt          time.Time
-	// outcome is the latest recorded outcome.
-	outcome *probeOutcome
 }
 
 type probeAttempt struct {
@@ -133,19 +110,10 @@ type probeWaiter struct {
 }
 
 func (s *MutableAutoSelect) initProbeState() {
-	s.probeMembers = make(map[string]*memberProbeState)
+	s.members = make(map[string]*memberState)
 	s.inFlightProbes = make(map[A.Outbound]*probeAttempt)
 	s.probeChanged = make(chan struct{})
 	s.urlWaiters = make(map[*probeWaiter]struct{})
-}
-
-// addProbeMemberLocked gives tag probe state unless it already has some, which
-// it keeps from an earlier add until Remove.
-func (s *MutableAutoSelect) addProbeMemberLocked(tag string) {
-	if s.probeMembers[tag] == nil {
-		s.nextMembershipID++
-		s.probeMembers[tag] = &memberProbeState{membershipID: s.nextMembershipID}
-	}
 }
 
 func (s *MutableAutoSelect) notifyProbesLocked() {
@@ -160,15 +128,15 @@ func (s *MutableAutoSelect) requestProbesLocked(tags []string, need probeNeed, o
 		tags = s.tags
 	}
 	for _, tag := range tags {
-		out, ok := s.members.Load(tag)
-		if !ok {
+		state := s.members[tag]
+		if state == nil {
 			continue
 		}
-		beh := s.behavior(out.Type())
+		beh := s.behavior(state.outbound.Type())
 		if beh.excludeFromPool || (ordinaryOnly && beh.lastResort) {
 			continue
 		}
-		if state := s.probeMembers[tag]; state != nil && need > state.need {
+		if need > state.need {
 			state.need = need
 		}
 	}
@@ -193,7 +161,7 @@ func (s *MutableAutoSelect) outcomeCurrentLocked(tag string, outcome *probeOutco
 // currentOutcomeLocked returns tag's latest probe outcome if it is current
 // (outcomeCurrentLocked), or else nil.
 func (s *MutableAutoSelect) currentOutcomeLocked(tag string) *probeOutcome {
-	if state := s.probeMembers[tag]; state != nil && state.outcome != nil && s.outcomeCurrentLocked(tag, state.outcome) {
+	if state := s.members[tag]; state != nil && state.outcome != nil && s.outcomeCurrentLocked(tag, state.outcome) {
 		return state.outcome
 	}
 	return nil
@@ -202,12 +170,12 @@ func (s *MutableAutoSelect) currentOutcomeLocked(tag string) *probeOutcome {
 // latestProbeFailedLocked reports whether tag's latest current probe failed,
 // even when an outage suspicion forgave the failure so it doesn't demote tag.
 func (s *MutableAutoSelect) latestProbeFailedLocked(tag string) bool {
-	return s.latestProbeFailedOfLocked(tag, s.probeMembers[tag])
+	return s.latestProbeFailedOfLocked(tag, s.members[tag])
 }
 
 // latestProbeFailedOfLocked is latestProbeFailedLocked for tag's probe state
 // state.
-func (s *MutableAutoSelect) latestProbeFailedOfLocked(tag string, state *memberProbeState) bool {
+func (s *MutableAutoSelect) latestProbeFailedOfLocked(tag string, state *memberState) bool {
 	return state != nil && state.outcome != nil && !state.outcome.success && s.outcomeCurrentLocked(tag, state.outcome)
 }
 
@@ -235,12 +203,12 @@ func (s *MutableAutoSelect) probedBeforeLocked(tag string, t time.Time) bool {
 	if t.IsZero() {
 		return false
 	}
-	state := s.probeMembers[tag]
+	state := s.members[tag]
 	return state == nil || state.outcome == nil || state.outcome.started.Before(t)
 }
 
 func (s *MutableAutoSelect) sameMembershipLocked(tag string, membershipID uint64) bool {
-	state := s.probeMembers[tag]
+	state := s.members[tag]
 	return state != nil && state.membershipID == membershipID
 }
 
@@ -253,15 +221,11 @@ func (s *MutableAutoSelect) dispatchProbesLocked() {
 	s.startLadderBudgetLocked()
 	now := time.Now()
 	for _, tag := range s.tags {
-		state := s.probeMembers[tag]
+		state := s.members[tag]
 		if state == nil || state.need == probeNotNeeded {
 			continue
 		}
-		out, ok := s.members.Load(tag)
-		if !ok {
-			continue
-		}
-		beh := s.behavior(out.Type())
+		beh := s.behavior(state.outbound.Type())
 		if beh.excludeFromPool {
 			state.need = probeNotNeeded
 			continue
@@ -273,20 +237,15 @@ func (s *MutableAutoSelect) dispatchProbesLocked() {
 		// A confirmation decides whether to move traffic off a failing
 		// selection, so it doesn't wait behind background probes for a slot.
 		needsSlot := !beh.lastResort && !state.confirmationPending
-		if s.inFlightProbes[out] != nil || (needsSlot && s.probeSlotsUsed >= s.probeLimit()) {
+		if s.inFlightProbes[state.outbound] != nil || (needsSlot && s.probeSlotsUsed >= s.probeLimit()) {
 			continue
 		}
-		s.startProbeLocked(tag, out, beh, state, needsSlot)
+		s.startProbeLocked(tag, state, beh, needsSlot)
 	}
 }
 
-func (s *MutableAutoSelect) startProbeLocked(
-	tag string,
-	out A.Outbound,
-	beh protocolBehavior,
-	state *memberProbeState,
-	holdsSlot bool,
-) {
+func (s *MutableAutoSelect) startProbeLocked(tag string, state *memberState, beh protocolBehavior, holdsSlot bool) {
+	out := state.outbound
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.probeSequence++
 	attempt := &probeAttempt{
@@ -325,8 +284,8 @@ func (s *MutableAutoSelect) validProbeLocked(attempt *probeAttempt) bool {
 	if s.isClosed() || s.paused() {
 		return false
 	}
-	out, ok := s.members.Load(attempt.tag)
-	return ok && out == attempt.outbound && s.sameMembershipLocked(attempt.tag, attempt.membershipID) &&
+	state := s.members[attempt.tag]
+	return state != nil && state.outbound == attempt.outbound && state.membershipID == attempt.membershipID &&
 		s.scopeCurrentLocked(attempt.tag, attempt.url, attempt.generation, attempt.lastResort)
 }
 
@@ -372,7 +331,7 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 	if !s.validProbeLocked(attempt) {
 		return
 	}
-	state := s.probeMembers[attempt.tag]
+	state := s.members[attempt.tag]
 	success := err == nil
 	if success {
 		s.logger.Debug("probe: tag=" + attempt.tag + " ok=true delay=" + delayText(delayMs))
@@ -458,7 +417,7 @@ func (s *MutableAutoSelect) recordProbeOutcomeLocked(tag string, outcome *probeO
 	s.probeSequence++
 	outcome.sequence = s.probeSequence
 	outcome.completed = time.Now()
-	s.probeMembers[tag].outcome = outcome
+	s.members[tag].outcome = outcome
 	forgiven := !outcome.success && s.startedInOutageLocked(outcome.started)
 	s.mutateHistoryLocked(tag, func(h *localHistory, now time.Time) bool {
 		switch {
@@ -523,13 +482,12 @@ func (s *MutableAutoSelect) newProbeWaiterLocked(filtered bool) *probeWaiter {
 		members:    make(map[string]probeWaitMember),
 	}
 	for _, tag := range s.tags {
-		out, ok := s.members.Load(tag)
-		if !ok {
+		state := s.members[tag]
+		if state == nil {
 			continue
 		}
-		beh := s.behavior(out.Type())
-		state := s.probeMembers[tag]
-		if beh.excludeFromPool || beh.lastResort || state == nil {
+		beh := s.behavior(state.outbound.Type())
+		if beh.excludeFromPool || beh.lastResort {
 			continue
 		}
 		member := probeWaitMember{membershipID: state.membershipID}
@@ -541,27 +499,14 @@ func (s *MutableAutoSelect) newProbeWaiterLocked(filtered bool) *probeWaiter {
 	return waiter
 }
 
-func (s *MutableAutoSelect) waiterOutcomeLocked(waiter *probeWaiter, tag string, member probeWaitMember) *probeOutcome {
-	if !s.sameMembershipLocked(tag, member.membershipID) {
-		return nil
-	}
-	result := s.probeMembers[tag].outcome
-	if result == nil || !s.outcomeCurrentLocked(tag, result) {
-		return nil
-	}
-	if result == member.fresh || result.sequence > waiter.sequence {
-		return result
-	}
-	return nil
-}
-
 func (s *MutableAutoSelect) waiterFinishedLocked(waiter *probeWaiter) bool {
 	for tag, member := range waiter.members {
-		out, ok := s.members.Load(tag)
-		if !ok || !s.sameMembershipLocked(tag, member.membershipID) || s.stuckProbeLocked(out) {
+		state := s.members[tag]
+		if state == nil || state.membershipID != member.membershipID || s.stuckProbeLocked(state.outbound) {
 			continue
 		}
-		if s.waiterOutcomeLocked(waiter, tag, member) == nil {
+		outcome := state.outcome
+		if outcome == nil || !s.outcomeCurrentLocked(tag, outcome) || (outcome != member.fresh && outcome.sequence <= waiter.sequence) {
 			return false
 		}
 	}
@@ -625,9 +570,8 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 	// The waiter's members decide when to stop waiting, but any current
 	// member counts, so one added or re-added meanwhile isn't overlooked.
 	for _, tag := range s.tags {
-		out, ok := s.members.Load(tag)
-		state := s.probeMembers[tag]
-		if !ok || state == nil || state.outcome == nil || s.behavior(out.Type()).lastResort || s.stuckProbeLocked(out) {
+		state := s.members[tag]
+		if state == nil || state.outcome == nil || s.behavior(state.outbound.Type()).lastResort || s.stuckProbeLocked(state.outbound) {
 			continue
 		}
 		outcome := state.outcome
@@ -643,7 +587,7 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 		if c.demote != demoteLastResort {
 			continue
 		}
-		state := s.probeMembers[c.tag]
+		state := s.members[c.tag]
 		if state == nil || state.outcome == nil {
 			continue
 		}
@@ -741,7 +685,7 @@ func (s *MutableAutoSelect) CheckOutbounds() {
 func (s *MutableAutoSelect) URLTest(ctx context.Context) (map[string]uint16, error) {
 	s.access.Lock()
 	for _, tag := range s.tags {
-		if _, ok := s.members.Load(tag); ok || s.outboundMgr == nil {
+		if s.members[tag] != nil || s.outboundMgr == nil {
 			continue
 		}
 		if out, ok := s.outboundMgr.Outbound(tag); ok {
@@ -777,7 +721,7 @@ func (s *MutableAutoSelect) requestEarlyConfirmation(origin connOrigin) {
 		return
 	}
 	tag := origin.out.Tag()
-	state := s.probeMembers[tag]
+	state := s.members[tag]
 	if state.confirmationPending ||
 		(!state.firstConfirmFailedAt.IsZero() && time.Since(state.firstConfirmFailedAt) <= confirmStrikeWindow) ||
 		(!state.confirmedAt.IsZero() && time.Since(state.confirmedAt) < earlyConfirmCooldown) {
@@ -789,7 +733,7 @@ func (s *MutableAutoSelect) requestEarlyConfirmation(origin connOrigin) {
 // rearmConfirmationLocked confirms tag again after a failed confirmation,
 // while tag is still the TCP selection.
 func (s *MutableAutoSelect) rearmConfirmationLocked(tag, replacement string) {
-	state := s.probeMembers[tag]
+	state := s.members[tag]
 	if s.selected(N.NetworkTCP) != tag || s.outageSuspectedLocked() {
 		// No second confirmation will conclude to clear the strike.
 		state.firstConfirmFailedAt = time.Time{}
@@ -810,12 +754,16 @@ const maxReplacementProbes = 3
 // would move to from tag that have no probe outcome since since, and reports
 // whether there were any.
 func (s *MutableAutoSelect) probeTCPReplacementsLocked(tag string, since time.Time) bool {
+	return s.probeReplacementsLocked(s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag), since)
+}
+
+func (s *MutableAutoSelect) probeReplacementsLocked(pool []rankedCandidate, since time.Time) bool {
 	var tags []string
-	for _, c := range s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag) {
+	for _, c := range pool {
 		if len(tags) == maxReplacementProbes {
 			break
 		}
-		if state := s.probeMembers[c.tag]; state != nil && state.outcome != nil && !state.outcome.completed.Before(since) {
+		if state := s.members[c.tag]; state != nil && state.outcome != nil && !state.outcome.completed.Before(since) {
 			continue
 		}
 		tags = append(tags, c.tag)
@@ -864,12 +812,11 @@ func (s *MutableAutoSelect) requestFailureConfirmationLocked(tag, replacement st
 		s.outageSuspectedLocked() {
 		return
 	}
-	out, ok := s.members.Load(tag)
-	if !ok || s.behavior(out.Type()).excludeFromPool || probe.ValidateURL(s.probeURLForLocked(tag)) != nil {
+	state := s.members[tag]
+	if state == nil || s.behavior(state.outbound.Type()).excludeFromPool || probe.ValidateURL(s.probeURLForLocked(tag)) != nil {
 		return
 	}
 	s.requestProbesLocked([]string{tag}, probeForced, false)
-	state := s.probeMembers[tag]
 	// A repeat request keeps the pending boundary, or repeated failures could
 	// keep a running confirmation from ever satisfying it.
 	if !state.confirmationPending {
@@ -957,7 +904,7 @@ func (s *MutableAutoSelect) onProbePause(event int) {
 // resetConfirmationsLocked drops every confirmation under way, its strikes
 // and cooldowns, and a pending switch.
 func (s *MutableAutoSelect) resetConfirmationsLocked() {
-	for _, state := range s.probeMembers {
+	for _, state := range s.members {
 		state.confirmationPending, state.replacement = false, ""
 		state.firstConfirmFailedAt, state.confirmedAt = time.Time{}, time.Time{}
 	}

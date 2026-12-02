@@ -3,6 +3,7 @@ package group
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"runtime"
 	"sync"
@@ -57,16 +58,7 @@ func TestUDPStreak_OneDestinationIsHeldForATrial(t *testing.T) {
 		s, _, handles := heldGroup(t, "a", "b")
 		peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 53), Port: 53}
 		dest := metadata.SocksaddrFromNet(peer)
-		pc, _ := query(t, s, handles, dest, peer, true)
-		time.Sleep(time.Second)
-		pc.Close()
-		for range 2 {
-			pc, tag := query(t, s, handles, dest, peer, false)
-			require.Equal(t, "a", tag)
-			time.Sleep(2 * time.Second)
-			synctest.Wait()
-			pc.Close()
-		}
+		holdOnDest(t, s, handles, dest, peer, true)
 		require.Equal(t, "a", loadString(&s.selections[ledger.UDP].tag), "misses to one destination alone don't release a")
 		out, _, err := s.selectOutbound("udp", "")
 		require.NoError(t, err)
@@ -143,67 +135,41 @@ func TestListenPacket_RetriesOnNewSessionsChainPastTheRetryWindow(t *testing.T) 
 // A probe outcome that makes a trial due closes the selection's stuck
 // sessions only once their silence passes the grace a release gives them.
 func TestTrial_ProbeOutcomeClosesStuckSessionsAfterTheirGrace(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs, handles := heldGroup(t, "a", "b")
-		peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 2), Port: 443}
-		pc, _ := query(t, s, handles, metadata.SocksaddrFromNet(peer), peer, true)
-		defer pc.Close()
-		time.Sleep(time.Second)
-		pc.WriteTo([]byte("q"), peer)
-		sent := time.Now()
-		time.Sleep(2 * defaultUDPUnansweredAfter)
-		synctest.Wait()
-		require.False(t, isClosed(handles["a"][0]), "with probes passing, no trial is due")
-		for _, ob := range obs {
-			ob.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("probe endpoint down") }
-		}
-		s.access.Lock()
-		s.forceProbesLocked("a")
-		s.forceProbesLocked("b")
-		s.access.Unlock()
-		synctest.Wait()
-		s.access.Lock()
-		_, due := s.trialDueForLocked("udp", "a", time.Now())
-		s.access.Unlock()
-		require.True(t, due, "the probes can't decide")
-		assert.False(t, isClosed(handles["a"][0]), "a session that has had replies keeps its grace")
-		time.Sleep(time.Until(sent.Add(udpRepeatSilence)))
-		synctest.Wait()
-		assert.True(t, isClosed(handles["a"][0]), "once it's over the session is closed for the trial")
-	})
-}
-
-// A session's grace ending after the group has closed leaves the session
-// open: a retry would only reach the closed group.
-func TestTrial_GraceEndingAfterTheGroupClosesKeepsTheSession(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs, handles := heldGroup(t, "a", "b")
-		peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 2), Port: 443}
-		pc, _ := query(t, s, handles, metadata.SocksaddrFromNet(peer), peer, true)
-		defer pc.Close()
-		time.Sleep(time.Second)
-		pc.WriteTo([]byte("q"), peer)
-		sent := time.Now()
-		time.Sleep(2 * defaultUDPUnansweredAfter)
-		synctest.Wait()
-		for _, ob := range obs {
-			ob.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("probe endpoint down") }
-		}
-		s.access.Lock()
-		s.forceProbesLocked("a")
-		s.forceProbesLocked("b")
-		s.access.Unlock()
-		synctest.Wait()
-		s.access.Lock()
-		_, due := s.trialDueForLocked("udp", "a", time.Now())
-		s.access.Unlock()
-		require.True(t, due)
-		require.False(t, isClosed(handles["a"][0]))
-		require.NoError(t, s.Close())
-		time.Sleep(time.Until(sent.Add(udpRepeatSilence)))
-		synctest.Wait()
-		assert.False(t, isClosed(handles["a"][0]), "the group has closed, so there is nothing to retry through")
-	})
+	for _, closeGroup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("close group before grace ends=%t", closeGroup), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs, handles := heldGroup(t, "a", "b")
+				peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 2), Port: 443}
+				pc, _ := query(t, s, handles, metadata.SocksaddrFromNet(peer), peer, true)
+				defer pc.Close()
+				time.Sleep(time.Second)
+				pc.WriteTo([]byte("q"), peer)
+				sent := time.Now()
+				time.Sleep(2 * defaultUDPUnansweredAfter)
+				synctest.Wait()
+				require.False(t, isClosed(handles["a"][0]), "with probes passing, no trial is due")
+				for _, ob := range obs {
+					ob.dial = func(context.Context) (net.Conn, error) { return nil, errors.New("probe endpoint down") }
+				}
+				s.access.Lock()
+				s.forceProbesLocked("a")
+				s.forceProbesLocked("b")
+				s.access.Unlock()
+				synctest.Wait()
+				s.access.Lock()
+				_, due := s.trialDueForLocked("udp", "a", time.Now())
+				s.access.Unlock()
+				require.True(t, due, "the probes can't decide")
+				require.False(t, isClosed(handles["a"][0]), "a session that has had replies keeps its grace")
+				if closeGroup {
+					require.NoError(t, s.Close())
+				}
+				time.Sleep(time.Until(sent.Add(udpRepeatSilence)))
+				synctest.Wait()
+				assert.Equal(t, !closeGroup, isClosed(handles["a"][0]), "a retry needs an open group")
+			})
+		})
+	}
 }
 
 // Two sessions through a go unanswered to a destination whose earlier reply
@@ -535,48 +501,6 @@ func TestUDPStreak_HeldTrialsTryEachMemberThenMoveOnTheHeldDestination(t *testin
 	})
 }
 
-// A game whose server stopped replying, with other UDP traffic: the server
-// is dead everywhere, while another destination answers through every
-// member. A trial answered for that destination doesn't move the selection
-// off a.
-func TestUDPStreak_HeldTrialAnsweredForAnotherDestinationKeepsTheSelection(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, _, handles := heldGroup(t, "a", "b")
-		game := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 7), Port: 27015}
-		gameDest := metadata.SocksaddrFromNet(game)
-		pc, err := s.ListenPacket(context.Background(), gameDest)
-		require.NoError(t, err)
-		defer pc.Close()
-		drain(pc)
-		h := handles["a"][0]
-		for range 100 {
-			pc.WriteTo([]byte("x"), game)
-			h.replies <- scriptedDatagram{b: []byte("r"), from: game}
-			time.Sleep(100 * time.Millisecond)
-		}
-		// The game server stops replying; the game keeps sending.
-		heldNow := func() bool {
-			s.access.Lock()
-			defer s.access.Unlock()
-			_, held := s.heldForTrialLocked("a", "udp")
-			return held
-		}
-		start := time.Now()
-		for time.Since(start) < 30*time.Second && !heldNow() {
-			pc.WriteTo([]byte("x"), game)
-			time.Sleep(100 * time.Millisecond)
-			synctest.Wait()
-		}
-		require.True(t, heldNow())
-		resolver := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 53), Port: 53}
-		lookup, tag := query(t, s, handles, metadata.SocksaddrFromNet(resolver), resolver, true)
-		defer lookup.Close()
-		synctest.Wait()
-		require.Equal(t, "b", tag, "the lookup takes the trial")
-		assert.Equal(t, "a", loadString(&s.selections[ledger.UDP].tag), "the resolver answering through b says nothing of the game server")
-	})
-}
-
 // A held trial that a session to another destination took and that went
 // unanswered doesn't space out the held destination's own trial.
 func TestUDPStreak_HeldTrialFailedForAnotherDestinationDoesNotBackOff(t *testing.T) {
@@ -713,6 +637,7 @@ func TestUDPStreak_HeldTrialsFailingAfterAnotherDestinationsAnswerBackOff(t *tes
 		t.Cleanup(func() { lookup.Close() })
 		require.Equal(t, "b", tag)
 		synctest.Wait()
+		assert.Equal(t, "a", loadString(&s.selections[ledger.UDP].tag), "the resolver answering through b says nothing of the game server")
 		s.access.Lock()
 		answered := s.trialEvidenceLocked("udp", time.Now())
 		s.access.Unlock()

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -139,20 +138,6 @@ func TestOutage_LocalFailureOnAConnTheOutageOutlastedIsNotCounted(t *testing.T) 
 		failures, _ := userFailures(s, "a")
 		assert.Empty(t, failures, "a stall on a conn opened before the outage ended is the outage's")
 	})
-}
-
-func TestDataPlaneStream_ResetPassesItsCause(t *testing.T) {
-	var got atomic.Value
-	c := &failingConn{err: connResetErr(), firstN: 16}
-	d := newDataPlaneStream(c, time.Hour, 1<<20, dataPlaneHooks{onFailure: func(_ adapter.UserFailureKind, cause error) { got.Store(cause) }})
-	defer d.Close()
-	buf := make([]byte, 32)
-	_, err := d.Read(buf)
-	require.NoError(t, err)
-	_, err = d.Read(buf)
-	require.Error(t, err)
-	require.Eventually(t, func() bool { return got.Load() != nil }, time.Second, 5*time.Millisecond)
-	assert.True(t, peerAnswered(got.Load().(error)))
 }
 
 // Behind what resets every conn, as a captive portal or a dead server's

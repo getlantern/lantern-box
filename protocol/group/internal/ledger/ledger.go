@@ -393,7 +393,7 @@ func (b *Book) RecordTrial(e Event, now time.Time) {
 	if l.answerAt.After(e.At) {
 		return
 	}
-	l.trials = trimTrials(insertSorted(l.trials, e))
+	l.trials = insertTrial(l.trials, e)
 	b.ver++
 }
 
@@ -405,30 +405,24 @@ func boundMisses(misses []Event) []Event {
 	return misses
 }
 
-// trimTrials drops from trials, in canonical order, the oldest answers past
-// maxTrials and the oldest failed outcomes past maxTrials.
-func trimTrials(trials []Event) []Event {
-	answers := 0
-	for _, e := range trials {
-		if e.Outcome == Answered {
-			answers++
-		}
-	}
-	dropAnswers, dropFailed := max(answers-maxTrials, 0), max(len(trials)-answers-maxTrials, 0)
-	if dropAnswers == 0 && dropFailed == 0 {
+// insertTrial adds e to a bounded history, whose answers and failures have separate caps.
+func insertTrial(trials []Event, e Event) []Event {
+	trials = insertSorted(trials, e)
+	if len(trials) <= maxTrials {
 		return trials
 	}
-	return slices.DeleteFunc(trials, func(e Event) bool {
-		switch {
-		case e.Outcome == Answered && dropAnswers > 0:
-			dropAnswers--
-			return true
-		case e.Outcome != Answered && dropFailed > 0:
-			dropFailed--
-			return true
+	answered := e.Outcome == Answered
+	count := 0
+	for i, trial := range slices.Backward(trials) {
+		if (trial.Outcome == Answered) != answered {
+			continue
 		}
-		return false
-	})
+		count++
+		if count > maxTrials {
+			return slices.Delete(trials, i, i+1)
+		}
+	}
+	return trials
 }
 
 func insertSorted(events []Event, e Event) []Event {

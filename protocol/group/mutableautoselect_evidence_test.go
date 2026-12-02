@@ -7,64 +7,6 @@ import (
 	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 )
 
-// streakLog drives one member's evidence through calls shaped like the
-// streak's own, for tests of its rules.
-type streakLog struct {
-	book    *ledger.Book
-	history *localHistory
-	// known is the UDP destination misses go to, which answered through the
-	// member long before.
-	known bool
-}
-
-var streakLogMember = ledger.Owner{Tag: "m", Membership: 1}
-
-func newStreakLog(window time.Duration) *streakLog {
-	return &streakLog{
-		book:    ledger.NewBook(ledgerRules(window)),
-		history: newLocalHistory(),
-	}
-}
-
-// knowDest has the UDP destination misses go to answer through the member
-// long before at.
-func (l *streakLog) knowDest(at time.Time) {
-	if !l.known {
-		l.known = true
-		recordAt(l.book, ledger.Event{Member: streakLogMember, Net: ledger.UDP, Outcome: ledger.Answered,
-			Started: at.Add(-time.Hour), At: at.Add(-time.Hour), Dest: 1})
-	}
-}
-
-func (l *streakLog) addUnanswered(n ledger.Net, at, opened time.Time, _ time.Duration, key uint64) {
-	if n == ledger.UDP {
-		l.knowDest(opened)
-		key = 1
-	}
-	recordAt(l.book, ledger.Event{Member: streakLogMember, Net: n, Outcome: ledger.Unanswered, Started: opened, At: at, Dest: key})
-}
-
-func (l *streakLog) addUserFailure(failure adapter.UserFailure, n ledger.Net, opened time.Time, window, dedupe time.Duration) bool {
-	recordAt(l.book, ledger.Event{Member: streakLogMember, Net: n, Outcome: ledger.Failed, Started: opened, At: failure.At})
-	return l.history.addUserFailure(failure, n, window, dedupe)
-}
-
-func (l *streakLog) noteUserResponse(n ledger.Net, _ string, opened, at time.Time) {
-	recordAt(l.book, ledger.Event{Member: streakLogMember, Net: n, Outcome: ledger.Answered, Started: opened, At: at})
-}
-
-func (l *streakLog) streakCount(n ledger.Net, now time.Time, _ time.Duration) uint32 {
-	return uint32(l.book.StreakOf(l.book.Member(streakLogMember), n, now).Count)
-}
-
-func (l *streakLog) failedSinceAnswer(n ledger.Net, now time.Time, _ time.Duration) bool {
-	return l.book.StreakOf(l.book.Member(streakLogMember), n, now).FailedSinceAnswer
-}
-
-func (l *streakLog) snapshot(now time.Time, window time.Duration) (uint32, uint32, int, bool) {
-	return l.history.snapshot(now, window)
-}
-
 // streakCountOf returns tag's live failure streak on n at now.
 func (s *MutableAutoSelect) streakCountOf(tag string, n ledger.Net, now time.Time) uint32 {
 	s.access.Lock()

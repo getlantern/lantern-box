@@ -1,7 +1,6 @@
 package ledger
 
 import (
-	"fmt"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -27,30 +26,68 @@ var (
 
 func at(d time.Duration) time.Time { return t0.Add(d) }
 
-// op is one call on a book, made at its delivery time.
-type op struct {
-	kind    string // record, trial, absolve, era, outage, inherit
-	e       Event
-	owner   Owner
-	net     Net
-	t       time.Time
-	open    bool
-	deliver time.Time
+func (o *eventOracle) inheritBounded(s schedEvent) {
+	if s.net == UDP {
+		o.switches = append(o.switches, s)
+		if len(o.switches) > maxInheritances {
+			o.switches = o.switches[1:]
+		}
+	}
 }
 
-func (o op) String() string {
-	switch o.kind {
-	case "record", "trial":
-		return fmt.Sprintf("%s{%s %v out=%v start=%v wait=%v at=%v dest=%d @%v}", o.kind, o.e.Member.Tag, o.e.Net, o.e.Outcome,
-			o.e.Started.Sub(t0), o.e.Waiting.Sub(t0), o.e.At.Sub(t0), o.e.Dest, o.deliver.Sub(t0))
-	default:
-		return fmt.Sprintf("%s{%s %v t=%v open=%v @%v}", o.kind, o.owner.Tag, o.net, o.t.Sub(t0), o.open, o.deliver.Sub(t0))
+func (o *eventOracle) recordBounded(e Event) {
+	o.outcomes = append(o.outcomes, e)
+	if e.Outcome != Answered || e.Dest == 0 || len(o.outcomes) <= maxDestinations {
+		return
+	}
+	last := make(map[uint64]time.Time)
+	for _, a := range o.answers(e.Member, e.Net) {
+		if prev, seen := last[a.Dest]; a.Dest != 0 && (!seen || a.At.After(prev)) {
+			last[a.Dest] = a.At
+		}
+	}
+	if len(last) <= maxDestinations {
+		return
+	}
+	oldest := e.Dest
+	for dest, at := range last {
+		if at.Before(last[oldest]) || at.Equal(last[oldest]) && dest < oldest {
+			oldest = dest
+		}
+	}
+	// Answers to a forgotten destination still count as the member's answers.
+	for i, a := range o.outcomes {
+		if a.Member == e.Member && a.Net == e.Net && a.Outcome == Answered && a.Dest == oldest {
+			o.outcomes[i].Dest = 0
+		}
+	}
+}
+
+func (o *eventOracle) recordTrialBounded(e Event) {
+	if e.TrialFor != sel || !o.inEra(e) {
+		return
+	}
+	o.trials = append(o.trials, e)
+	if len(o.trials) <= maxTrials {
+		return
+	}
+	oldest, count := len(o.trials)-1, 0
+	for i, t := range o.trials {
+		if t.Net == e.Net && (t.Outcome == Answered) == (e.Outcome == Answered) {
+			count++
+			if eventOrder(t, o.trials[oldest]) < 0 {
+				oldest = i
+			}
+		}
+	}
+	if count > maxTrials {
+		o.trials = slices.Delete(o.trials, oldest, oldest+1)
 	}
 }
 
 // applyBoth makes o on the book at its delivery time, and, if the book took
-// it, on the oracle, with any bound floored as the Book floors it.
-func applyBoth(b *Book, or *oracle, o op) {
+// it, on the oracle, with the folding suite's retention caps and time floors.
+func applyBoth(b *Book, or *eventOracle, o schedEvent) {
 	now := o.deliver
 	floor := func(t time.Time) time.Time {
 		if b.now.IsZero() {
@@ -59,26 +96,27 @@ func applyBoth(b *Book, or *oracle, o op) {
 		return maxTime(t, b.now.Add(-rules.horizon()))
 	}
 	switch o.kind {
-	case "record":
+	case evOutcome:
 		late := b.late
 		b.Record(o.e, now)
 		if b.late == late {
-			or.Record(o.e)
+			or.recordBounded(o.e)
 		}
-	case "trial":
+	case evTrial:
 		late := b.late
 		b.RecordTrial(o.e, now)
 		if b.late == late {
-			or.RecordTrial(o.e)
+			or.recordTrialBounded(o.e)
 		}
-	case "absolve":
+	case evAbsolve:
 		b.Absolve(o.owner, o.net, o.t, now)
-		or.Absolve(o.owner, o.net, floor(o.t))
-	case "era":
+		o.t = floor(o.t)
+		or.absolutions = append(or.absolutions, o)
+	case evEra:
 		at := floor(o.t)
 		b.NewEra(o.t)
-		or.NewEra(at)
-	case "outage":
+		or.eraStart = maxTime(or.eraStart, at)
+	case evOutage:
 		end := o.t
 		switch {
 		case b.outageOpen && !o.open:
@@ -87,10 +125,11 @@ func applyBoth(b *Book, or *oracle, o op) {
 			end = floor(end)
 		}
 		b.SetOutage(o.open, o.t)
-		or.SetOutage(o.open, end)
-	case "inherit":
+		or.outageOpen, or.outageEnd = o.open, maxTime(or.outageEnd, end)
+	case evSwitch:
 		b.Switch(o.net, o.owner, sel, now, false)
-		or.Inherit(o.owner, sel, o.net, now)
+		o.t = now
+		or.inheritBounded(o)
 	}
 }
 
@@ -121,33 +160,33 @@ func randomEvent(r *rand.Rand, n Net, member Owner, span int) Event {
 // randomSchedule returns up to n ops on one network, each delivered within
 // Lateness of what it reports, in delivery order; ties in delivery are
 // shuffled.
-func randomSchedule(r *rand.Rand, n, span int) []op {
+func randomSchedule(r *rand.Rand, n, span int) []schedEvent {
 	nt := Net(r.IntN(2))
-	ops := make([]op, 1+r.IntN(n))
+	ops := make([]schedEvent, 1+r.IntN(n))
 	for i := range ops {
-		var o op
+		var o schedEvent
 		switch k := r.IntN(20); {
 		case k < 9:
-			o = op{kind: "record", e: randomEvent(r, nt, sel, span)}
+			o = schedEvent{kind: evOutcome, e: randomEvent(r, nt, sel, span)}
 		case k < 12:
-			o = op{kind: "record", e: randomEvent(r, nt, other[r.IntN(len(other))], span)}
+			o = schedEvent{kind: evOutcome, e: randomEvent(r, nt, other[r.IntN(len(other))], span)}
 		case k < 15:
 			e := randomEvent(r, nt, other[r.IntN(len(other))], span)
 			e.TrialFor = sel
-			o = op{kind: "trial", e: e}
+			o = schedEvent{kind: evTrial, e: e}
 		case k < 16:
-			o = op{kind: "absolve", owner: sel, net: nt, t: at(time.Duration(r.IntN(span)) * time.Second)}
+			o = schedEvent{kind: evAbsolve, owner: sel, net: nt, t: at(time.Duration(r.IntN(span)) * time.Second)}
 		case k < 17:
-			o = op{kind: "era", t: at(time.Duration(r.IntN(span)) * time.Second)}
+			o = schedEvent{kind: evEra, t: at(time.Duration(r.IntN(span)) * time.Second)}
 		case k < 19:
-			o = op{kind: "outage", open: r.IntN(2) == 0, t: at(time.Duration(r.IntN(span)) * time.Second)}
+			o = schedEvent{kind: evOutage, open: r.IntN(2) == 0, t: at(time.Duration(r.IntN(span)) * time.Second)}
 		default:
-			o = op{kind: "inherit", owner: other[r.IntN(len(other))], net: nt, t: at(time.Duration(r.IntN(span)) * time.Second)}
+			o = schedEvent{kind: evSwitch, owner: other[r.IntN(len(other))], net: nt, t: at(time.Duration(r.IntN(span)) * time.Second)}
 		}
 		switch o.kind {
-		case "record", "trial":
+		case evOutcome, evTrial:
 			o.deliver = o.e.At.Add(time.Duration(r.IntN(int(rules.Lateness/time.Second)+1)) * time.Second)
-		case "era", "outage":
+		case evEra, evOutage:
 			// The bound is the call time, an older time, or none.
 			o.deliver = o.t
 			switch r.IntN(3) {
@@ -162,7 +201,7 @@ func randomSchedule(r *rand.Rand, n, span int) []op {
 		ops[i] = o
 	}
 	r.Shuffle(len(ops), func(i, j int) { ops[i], ops[j] = ops[j], ops[i] })
-	slices.SortStableFunc(ops, func(a, b op) int { return a.deliver.Compare(b.deliver) })
+	slices.SortStableFunc(ops, func(a, b schedEvent) int { return a.deliver.Compare(b.deliver) })
 	return ops
 }
 
@@ -173,20 +212,22 @@ type verdicts struct {
 }
 
 type judge interface {
-	Streak(Owner, Net, time.Time) Streak
-	Trial(Owner, Net, time.Time, time.Time) Trial
-	LastAnswer(Owner, Net) (time.Time, time.Time)
+	streak(Owner, Net, time.Time) Streak
+	trial(Net, time.Time) Trial
+	lastAnswer(Owner, Net) (time.Time, time.Time)
 }
 
 // bookJudge is a Book judging by owner.
 type bookJudge struct{ *Book }
 
-func (j bookJudge) Streak(m Owner, n Net, now time.Time) Streak {
+func (j bookJudge) streak(m Owner, n Net, now time.Time) Streak {
 	return j.StreakOf(j.Member(m), n, now)
 }
 
-func (j bookJudge) Trial(sel Owner, n Net, since, now time.Time) Trial {
-	return j.TrialOf(j.Member(sel), sel.Tag, n, since, now)
+func (j bookJudge) lastAnswer(m Owner, n Net) (time.Time, time.Time) { return j.LastAnswer(m, n) }
+
+func (j bookJudge) trial(n Net, now time.Time) Trial {
+	return j.TrialOf(j.Member(sel), sel.Tag, n, time.Time{}, now)
 }
 
 var askAfter = []time.Duration{0, 3 * time.Second, 10 * time.Second, 25 * time.Second}
@@ -196,15 +237,15 @@ func verdictsOf(j judge, now time.Time) verdicts {
 	for mi, m := range owners {
 		for n := range Net(2) {
 			for _, d := range askAfter {
-				v.Streaks[mi][n] = append(v.Streaks[mi][n], j.Streak(m, n, now.Add(d)))
+				v.Streaks[mi][n] = append(v.Streaks[mi][n], j.streak(m, n, now.Add(d)))
 			}
-			a, s := j.LastAnswer(m, n)
+			a, s := j.lastAnswer(m, n)
 			v.Answers[mi][n] = [2]time.Time{a, s}
 		}
 	}
 	for n := range Net(2) {
 		for _, d := range askAfter {
-			v.Trials[n] = append(v.Trials[n], j.Trial(sel, n, time.Time{}, now.Add(d)))
+			v.Trials[n] = append(v.Trials[n], j.trial(n, now.Add(d)))
 		}
 	}
 	return v
@@ -217,7 +258,7 @@ func TestBookMatchesOracle(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 1))
 	for range 3000 {
 		ops := randomSchedule(r, 40, 120)
-		b, or := NewBook(rules), newOracle(rules)
+		b, or := NewBook(rules), &eventOracle{r: rules}
 		for i, o := range ops {
 			applyBoth(b, or, o)
 			if !assert.Equal(t, verdictsOf(or, o.deliver), verdictsOf(bookJudge{b}, o.deliver), "after %v", ops[:i+1]) {
@@ -233,7 +274,7 @@ func FuzzBookMatchesOracle(f *testing.F) {
 	f.Add(uint64(7), uint64(11))
 	f.Fuzz(func(t *testing.T, s1, s2 uint64) {
 		ops := randomSchedule(rand.New(rand.NewPCG(s1, s2)), 60, 200)
-		b, or := NewBook(rules), newOracle(rules)
+		b, or := NewBook(rules), &eventOracle{r: rules}
 		for i, o := range ops {
 			applyBoth(b, or, o)
 			require.Equal(t, verdictsOf(or, o.deliver), verdictsOf(bookJudge{b}, o.deliver), "after %v", ops[:i+1])
@@ -242,7 +283,7 @@ func FuzzBookMatchesOracle(f *testing.F) {
 }
 
 // permutations calls f with every order of ops, by Heap's algorithm.
-func permutations(ops []op, f func([]op)) {
+func permutations(ops []schedEvent, f func([]schedEvent)) {
 	p := slices.Clone(ops)
 	c := make([]int, len(p))
 	f(p)
@@ -268,11 +309,11 @@ func permutations(ops []op, f func([]op)) {
 func TestVerdictsIgnoreReportingOrder(t *testing.T) {
 	r := rand.New(rand.NewPCG(2, 2))
 	for range 500 {
-		var ops []op
+		var ops []schedEvent
 		for range 1 + r.IntN(6) {
-			o := op{kind: "record", e: randomEvent(r, Net(r.IntN(2)), owners[r.IntN(2)], 6)}
+			o := schedEvent{kind: evOutcome, e: randomEvent(r, Net(r.IntN(2)), owners[r.IntN(2)], 6)}
 			if r.IntN(4) == 0 {
-				o.kind, o.e.TrialFor = "trial", sel
+				o.kind, o.e.TrialFor = evTrial, sel
 				o.e.Member = other[r.IntN(len(other))]
 				o.e.Net = TCP
 			}
@@ -282,10 +323,10 @@ func TestVerdictsIgnoreReportingOrder(t *testing.T) {
 		for _, o := range ops {
 			now = maxTime(now, o.e.At)
 		}
-		book := func(p []op) *Book {
+		book := func(p []schedEvent) *Book {
 			b := NewBook(rules)
 			for _, o := range p {
-				if o.kind == "trial" {
+				if o.kind == evTrial {
 					b.RecordTrial(o.e, now)
 				} else {
 					b.Record(o.e, now)
@@ -294,7 +335,7 @@ func TestVerdictsIgnoreReportingOrder(t *testing.T) {
 			return b
 		}
 		want := verdictsOf(bookJudge{book(ops)}, now)
-		permutations(ops, func(p []op) {
+		permutations(ops, func(p []schedEvent) {
 			if got := verdictsOf(bookJudge{book(p)}, now); !assert.Equal(t, want, got, "ops %v", p) {
 				t.FailNow()
 			}
@@ -501,17 +542,17 @@ func TestSlowAnswerKeepsARecentRun(t *testing.T) {
 // An outage closed with no end ends after every report made during it, as
 // the oracle has it with that end.
 func TestOutageClosedWithoutAnEndVoidsWhatWasFolded(t *testing.T) {
-	b, or := NewBook(rules), newOracle(rules)
+	b, or := NewBook(rules), &eventOracle{r: rules}
 	b.SetOutage(true, time.Time{})
-	or.SetOutage(true, time.Time{})
+	or.outageOpen = true
 	for _, d := range []time.Duration{2, 4, 20} {
 		e := Event{Member: sel, Net: TCP, Outcome: Failed, Started: at((d - 1) * time.Second), At: at(d * time.Second)}
 		b.Record(e, e.At)
-		or.Record(e)
+		or.recordBounded(e)
 	}
 	b.SetOutage(false, time.Time{})
-	or.SetOutage(false, at(20*time.Second))
-	assert.Equal(t, or.Streak(sel, TCP, at(21*time.Second)), b.StreakOf(b.Member(sel), TCP, at(21*time.Second)))
+	or.outageOpen, or.outageEnd = false, at(20*time.Second)
+	assert.Equal(t, or.streak(sel, TCP, at(21*time.Second)), b.StreakOf(b.Member(sel), TCP, at(21*time.Second)))
 }
 
 // A burst past maxEvents within Lateness folds nothing early, so an older
@@ -542,15 +583,22 @@ func TestBurstThenOlderReplyIgnoresReportOrder(t *testing.T) {
 func TestTrialAnswersAndFailuresAreBoundedApart(t *testing.T) {
 	b := NewBook(rules)
 	for i := range maxTrials + 4 {
-		at := at(time.Duration(i) * time.Second)
+		at := at(time.Duration(i) * time.Millisecond)
 		b.RecordTrial(Event{Member: other[0], Net: TCP, Outcome: Failed, Started: at, At: at, TrialFor: sel}, at)
 	}
+	tiedAt := at(4 * time.Millisecond)
+	tied := Event{Member: other[0], Net: TCP, Outcome: Unanswered, Started: tiedAt, At: tiedAt, TrialFor: sel}
+	b.RecordTrial(tied, at(time.Duration(maxTrials+4)*time.Millisecond))
 	for i := range maxTrials + 4 {
 		at := at(time.Duration(maxTrials+4+i) * time.Second)
 		b.RecordTrial(Event{Member: other[1], Net: TCP, Outcome: Answered, Started: at, At: at, TrialFor: sel}, at)
 	}
+	trials := b.log(sel, TCP).trials
+	require.Len(t, trials, 2*maxTrials)
+	assert.Equal(t, tied, trials[0], "an out-of-order event keeps its canonical place when evicting a tie")
+	assert.Equal(t, at(time.Duration(maxTrials+8)*time.Second), trials[maxTrials].At, "the oldest answers were evicted")
 	var answers, failed int
-	for _, e := range b.log(sel, TCP).trials {
+	for _, e := range trials {
 		if e.Outcome == Answered {
 			answers++
 		} else {

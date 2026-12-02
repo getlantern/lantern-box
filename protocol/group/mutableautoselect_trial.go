@@ -83,7 +83,7 @@ func (s *MutableAutoSelect) takeTrial(network string) (trial connOrigin, ok bool
 	}
 	s.logger.Debug(network + " trial: tag=" + c.tag + " for=" + sticky + held)
 	trial = s.originOfLocked(c.outbound, trialRoute, s.networkGeneration.Load())
-	trial.trialFor, trial.trialForMembership = sticky, t.owner.Membership
+	trial.trialFor = t.owner
 	return trial, true
 }
 
@@ -175,7 +175,7 @@ func (s *MutableAutoSelect) trialEvidenceLocked(network string, now time.Time) l
 func (s *MutableAutoSelect) probesCantDecideLocked(network, sticky string) bool {
 	now := time.Now()
 	if s.latestProbeFailedLocked(sticky) {
-		since := s.probeMembers[sticky].outcome.started
+		since := s.members[sticky].outcome.started
 		pool := s.replacementPoolLocked(now, network, sticky)
 		return len(pool) > 0 && !slices.ContainsFunc(pool, func(c rankedCandidate) bool { return s.passedSinceLocked(c.tag, since) })
 	}
@@ -241,13 +241,14 @@ func (s *MutableAutoSelect) recordTrialOutcomeLocked(origin connOrigin, network,
 	if !s.originCurrentLocked(origin) || !s.matchesGenerationLocked(origin.generation) {
 		return false
 	}
-	sel := origin.trialOwner()
+	sel := origin.trialFor
 	if s.selected(network) != sel.Tag || s.ownerLocked(sel.Tag) != sel || s.lateLocked(origin.out.Tag(), at) {
 		return false
 	}
-	s.recordLocked(ledger.Event{Member: origin.owner(), Net: streakNetFor(network), Outcome: outcome,
-		Started: started, Waiting: waiting, At: at, Dest: destID(dest, key), TrialFor: sel})
-	s.logTrialOutcomeLocked(network, origin.out.Tag(), sel.Tag, destID(dest, key), outcome)
+	id := destID(dest, key)
+	s.evidenceLocked().RecordTrial(ledger.Event{Member: origin.owner(), Net: streakNetFor(network), Outcome: outcome,
+		Started: started, Waiting: waiting, At: at, Dest: id, TrialFor: sel}, time.Now())
+	s.logTrialOutcomeLocked(network, origin.out.Tag(), sel.Tag, id, outcome)
 	return true
 }
 
@@ -346,7 +347,7 @@ func (s *MutableAutoSelect) trialPoolLocked(now time.Time, network, sticky strin
 // answered. A move a hold's rule named (trialMoveLocked's byHold) stands in
 // for a release, so it starts the streak cooldown as one would.
 func (s *MutableAutoSelect) moveToTrialLocked(network, prev, tag string, byHold bool) {
-	if _, member := s.members.Load(tag); !member {
+	if s.members[tag] == nil {
 		return
 	}
 	if byHold {

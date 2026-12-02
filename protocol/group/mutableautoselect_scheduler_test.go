@@ -150,14 +150,14 @@ func TestSchedulerRemoveReaddSameObject(t *testing.T) {
 		}
 		s.CheckOutbounds()
 		synctest.Wait()
-		old := s.probeMembers["a"].membershipID
+		old := s.members["a"].membershipID
 		_, err := s.Remove("a")
 		require.NoError(t, err)
 		_, err = s.Add("a")
 		require.NoError(t, err)
 		synctest.Wait()
 		require.EqualValues(t, 1, dials.Load())
-		require.NotEqual(t, old, s.probeMembers["a"].membershipID)
+		require.NotEqual(t, old, s.members["a"].membershipID)
 		close(release)
 		synctest.Wait()
 		require.EqualValues(t, 2, dials.Load())
@@ -189,7 +189,7 @@ func TestSchedulerURLChangeRejectsOldOutcome(t *testing.T) {
 		require.EqualValues(t, 2, dials.Load())
 		close(second)
 		synctest.Wait()
-		require.Equal(t, "http://new.test/", s.probeMembers["a"].outcome.url)
+		require.Equal(t, "http://new.test/", s.members["a"].outcome.url)
 	})
 }
 
@@ -217,7 +217,7 @@ func TestSchedulerPauseCancelsAndWakeDispatches(t *testing.T) {
 		pm.NetworkWake()
 		synctest.Wait()
 		require.EqualValues(t, 2, dials.Load())
-		require.NotNil(t, s.probeMembers["a"].outcome)
+		require.NotNil(t, s.members["a"].outcome)
 		require.NoError(t, s.Close())
 		pm.NetworkPause()
 		pm.NetworkWake()
@@ -248,14 +248,14 @@ func TestSchedulerWatchdogReleasesSlotButKeepsObject(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "b", selected.Tag())
 		require.False(t, s.eligibleReplacementLocked(time.Now(), "a"))
-		require.NotNil(t, s.probeMembers["b"].outcome)
+		require.NotNil(t, s.members["b"].outcome)
 		s.CheckOutbounds()
 		synctest.Wait()
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need, "a fresh failure satisfies a stale-only request")
+		require.Equal(t, probeNotNeeded, s.members["a"].need, "a fresh failure satisfies a stale-only request")
 		time.Sleep(probeFreshnessWindow)
 		s.CheckOutbounds()
 		synctest.Wait()
-		require.Equal(t, probeIfStale, s.probeMembers["a"].need)
+		require.Equal(t, probeIfStale, s.members["a"].need)
 		require.EqualValues(t, 1, dials.Load())
 		close(release)
 		synctest.Wait()
@@ -311,7 +311,7 @@ func TestSchedulerURLTestPartialResultsDoNotCancelWork(t *testing.T) {
 		require.False(t, canceled.Load())
 		close(release)
 		synctest.Wait()
-		require.NotNil(t, s.probeMembers["b"].outcome)
+		require.NotNil(t, s.members["b"].outcome)
 	})
 }
 
@@ -422,7 +422,7 @@ func TestSchedulerLastResortSurvivesNetworkChange(t *testing.T) {
 		require.EqualValues(t, 1, dials.Load())
 		close(release)
 		synctest.Wait()
-		require.True(t, s.probeMembers["ub"].outcome.success)
+		require.True(t, s.members["ub"].outcome.success)
 		require.Positive(t, s.history.Load("ub").LastSuccessDelayMs)
 		s.access.Lock()
 		eligible := s.eligibleReplacementLocked(time.Now(), "ub")
@@ -519,7 +519,7 @@ func TestSchedulerChecksPauseBeforeCallback(t *testing.T) {
 		close(release)
 		synctest.Wait()
 		require.Nil(t, s.history.Load("a"))
-		require.Equal(t, probeIfStale, s.probeMembers["a"].need)
+		require.Equal(t, probeIfStale, s.members["a"].need)
 		pm.networkPaused.Store(false)
 		s.onProbePause(pause.EventNetworkWake)
 		synctest.Wait()
@@ -565,7 +565,7 @@ func TestSchedulerURLTestBeforeStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newSchedulerTest(t, "a")
 		s.outboundMgr = &mockOutboundManager{outbounds: map[string]A.Outbound{"a": obs["a"]}}
-		s.members.Delete("a")
+		delete(s.members, "a")
 		result, err := s.URLTest(t.Context())
 		require.NoError(t, err)
 		require.Contains(t, result, "a")
@@ -580,10 +580,10 @@ func TestSchedulerFilteredNeedDoesNotWeakenForcedNeed(t *testing.T) {
 		pm.NetworkPause()
 		requestTestProbes(s, nil, probeForced)
 		requestTestProbes(s, nil, probeIfStale)
-		require.Equal(t, probeForced, s.probeMembers["a"].need)
+		require.Equal(t, probeForced, s.members["a"].need)
 		pm.NetworkWake()
 		synctest.Wait()
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+		require.Equal(t, probeNotNeeded, s.members["a"].need)
 	})
 }
 
@@ -706,7 +706,7 @@ func TestSchedulerWatchdogDoesNotRetryAfterIdle(t *testing.T) {
 		require.EqualValues(t, 1, dials.Load())
 		require.EqualValues(t, 1, s.history.Load("a").ConsecutiveFailures)
 		require.Empty(t, s.inFlightProbes)
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+		require.Equal(t, probeNotNeeded, s.members["a"].need)
 	})
 }
 
@@ -728,7 +728,7 @@ func TestSchedulerWatchdogPendingRequestsCoalesce(t *testing.T) {
 		synctest.Wait()
 		time.Sleep(bound)
 		synctest.Wait()
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+		require.Equal(t, probeNotNeeded, s.members["a"].need)
 		time.Sleep(probeFreshnessWindow)
 		for range 10 {
 			s.CheckOutbounds()
@@ -770,12 +770,12 @@ func TestSchedulerWatchdogPreservesNewerConfirmation(t *testing.T) {
 		time.Sleep(probeBound(behaviorFor(obs["a"].Type())))
 		synctest.Wait()
 		require.Equal(t, "a", s.Now())
-		require.Equal(t, probeForced, s.probeMembers["a"].need)
+		require.Equal(t, probeForced, s.members["a"].need)
 		close(release)
 		synctest.Wait()
 		require.EqualValues(t, 3, dials.Load(), "the confirmation, then one more after it failed")
 		require.Equal(t, "b", s.Now())
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+		require.Equal(t, probeNotNeeded, s.members["a"].need)
 	})
 }
 
@@ -802,7 +802,7 @@ func TestSchedulerWatchdogPreservesChangedScope(t *testing.T) {
 				}
 				time.Sleep(probeBound(behaviorFor(obs["a"].Type())))
 				synctest.Wait()
-				require.Equal(t, probeForced, s.probeMembers["a"].need)
+				require.Equal(t, probeForced, s.members["a"].need)
 				require.EqualValues(t, 1, dials.Load())
 				if snapshot := s.history.Load("a"); snapshot != nil {
 					require.Zero(t, snapshot.ConsecutiveFailures)
@@ -810,8 +810,8 @@ func TestSchedulerWatchdogPreservesChangedScope(t *testing.T) {
 				close(release)
 				synctest.Wait()
 				require.EqualValues(t, 2, dials.Load())
-				require.True(t, s.probeMembers["a"].outcome.success)
-				require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+				require.True(t, s.members["a"].outcome.success)
+				require.Equal(t, probeNotNeeded, s.members["a"].need)
 			})
 		})
 	}
@@ -977,7 +977,7 @@ func TestSchedulerLastResortReachabilityNeedsFreshSuccess(t *testing.T) {
 				}
 				s.CheckOutbounds()
 				synctest.Wait()
-				require.True(t, s.probeMembers["ub"].outcome.success)
+				require.True(t, s.members["ub"].outcome.success)
 				time.Sleep(tt.age)
 				s.runProbeCycle()
 				synctest.Wait()
@@ -1018,7 +1018,7 @@ func TestSchedulerLastResortURLChangeRejectsOldOutcome(t *testing.T) {
 		require.EqualValues(t, 2, dials.Load())
 		close(second)
 		synctest.Wait()
-		require.Equal(t, "http://new.test/", s.probeMembers["ub"].outcome.url)
+		require.Equal(t, "http://new.test/", s.members["ub"].outcome.url)
 		require.Positive(t, s.history.Load("ub").LastSuccessDelayMs)
 	})
 }
@@ -1081,7 +1081,7 @@ func TestSchedulerCycleCountsFreshFailureWithoutReprobing(t *testing.T) {
 		}
 		s.CheckOutbounds()
 		synctest.Wait()
-		require.False(t, s.probeMembers["a"].outcome.success)
+		require.False(t, s.members["a"].outcome.success)
 		s.runProbeCycle()
 		synctest.Wait()
 		require.EqualValues(t, 1, dials.Load())
@@ -1097,7 +1097,7 @@ func TestSchedulerHardDemotedLastResortDoesNotSuppressExhaustion(t *testing.T) {
 		obs["ub"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
 		s.CheckOutbounds()
 		synctest.Wait()
-		require.True(t, s.probeMembers["ub"].outcome.success)
+		require.True(t, s.members["ub"].outcome.success)
 
 		s.runProbeCycle()
 		require.False(t, exhausted(s), "a fresh last-resort success keeps the group reachable")

@@ -152,35 +152,22 @@ func (s *MutableAutoSelect) probationLocked(tag, network string) time.Time {
 // ownerLocked returns tag's member as it is now.
 func (s *MutableAutoSelect) ownerLocked(tag string) ledger.Owner {
 	o := ledger.Owner{Tag: tag}
-	if state := s.probeMembers[tag]; state != nil {
+	if state := s.members[tag]; state != nil {
 		o.Membership = state.membershipID
 	}
 	return o
 }
 
-// recordLocked records e, a trial's outcome if e.TrialFor is set, in the
-// book. Caller must hold s.access, and must have checked lateLocked.
+// recordLocked requires e's membership and report time to have been validated
+// under s.access.
 func (s *MutableAutoSelect) recordLocked(e ledger.Event) {
-	if e.TrialFor != (ledger.Owner{}) {
-		s.evidenceLocked().RecordTrial(e, time.Now())
-		return
-	}
-	if state := s.probeMembers[e.Member.Tag]; state != nil && state.membershipID == e.Member.Membership {
-		s.evidenceLocked().RecordFor(s.memberEvidenceOfLocked(e.Member.Tag, state), e, time.Now())
-		return
-	}
-	s.evidenceLocked().Record(e, time.Now())
+	s.evidenceLocked().RecordFor(s.memberEvidenceLocked(e.Member.Tag), e, time.Now())
 }
 
 // memberEvidenceLocked returns what the book holds on tag's member as it is
 // now.
 func (s *MutableAutoSelect) memberEvidenceLocked(tag string) *ledger.Member {
-	return s.memberEvidenceOfLocked(tag, s.probeMembers[tag])
-}
-
-// memberEvidenceOfLocked is memberEvidenceLocked for tag's probe state
-// state.
-func (s *MutableAutoSelect) memberEvidenceOfLocked(tag string, state *memberProbeState) *ledger.Member {
+	state := s.members[tag]
 	if state == nil {
 		return s.evidenceLocked().Member(ledger.Owner{Tag: tag})
 	}

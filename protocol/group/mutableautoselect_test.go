@@ -74,8 +74,7 @@ func newTestMUR(t *testing.T, tags ...string) (*MutableAutoSelect, map[string]*m
 	for _, tag := range tags {
 		ob := &mockOutbound{tag: tag}
 		obs[tag] = ob
-		s.members.Store(tag, sbAdapter.Outbound(ob))
-		s.addProbeMemberLocked(tag)
+		s.addMemberLocked(tag, ob)
 	}
 	return s, obs
 }
@@ -404,18 +403,13 @@ func TestRank_SwitchPenaltyOnlyAppliesToMeasured(t *testing.T) {
 		"unknown-mid must not be rescued — its 0ms self-delay is a sentinel, not a measurement")
 }
 
-// userFailures copies a member's user-failure window under the history's
-// lock. Tests avoid direct localHistory reads because probe goroutines mutate
-// entries through locked methods.
 func userFailures(s *MutableAutoSelect, tag string) ([]adapter.UserFailure, bool) {
 	s.access.Lock()
+	defer s.access.Unlock()
 	h, ok := s.peekHistoryLocked(tag)
-	s.access.Unlock()
 	if !ok {
 		return nil, false
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.settleLocked(time.Now(), s.hist.userFailureWindow)
 	var uf []adapter.UserFailure
 	for _, f := range slices.Concat(h.settled, pruneWindow(slices.Clone(h.pending), time.Now(), s.hist.userFailureWindow)) {
@@ -576,7 +570,7 @@ func TestAdd_DoesNotDuplicateAlreadyListedTag(t *testing.T) {
 		"a": &mockOutbound{tag: "a"},
 	}}
 	s.outboundMgr = mgr
-	s.members.Delete("a")
+	delete(s.members, "a")
 	n, err := s.Add("a")
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
@@ -808,17 +802,14 @@ func TestRecordUserFailure_AppendsAndBoundedByMembership(t *testing.T) {
 	s, _ := newTestMUR(t, "a")
 	assert.True(t, s.recordUserFailure(s.originAt("a", s.networkGeneration.Load()), adapter.UserFailureDial, time.Time{}, "tcp", nil), "first call must persist")
 	assert.False(t, s.recordUserFailure(s.originAt("a", s.networkGeneration.Load()), adapter.UserFailureStall, time.Time{}, "tcp", nil), "immediate burst must return false (deduped)")
+	assert.False(t, s.recordUserFailure(s.originAt("nonexistent", s.networkGeneration.Load()), adapter.UserFailureDial, time.Time{}, "tcp", nil), "non-member must return false")
 	s.access.Lock()
+	defer s.access.Unlock()
 	h, ok := s.peekHistoryLocked("a")
-	s.access.Unlock()
 	require.True(t, ok)
 	assert.Equal(t, uint32(1), h.userFailureCount(time.Now(), s.hist.userFailureWindow),
 		"successive calls within dedupe window must collapse")
-
-	assert.False(t, s.recordUserFailure(s.originAt("nonexistent", s.networkGeneration.Load()), adapter.UserFailureDial, time.Time{}, "tcp", nil), "non-member must return false")
-	s.access.Lock()
 	_, exists := s.peekHistoryLocked("nonexistent")
-	s.access.Unlock()
 	assert.False(t, exists)
 }
 
@@ -954,16 +945,17 @@ func TestSplitHealthyFor_PrefersCleanOverSoftOverHard(t *testing.T) {
 
 	s := &MutableAutoSelect{}
 	// ranked must be demote-sorted (clean < soft < hard), as rankLocked returns it.
-	pool, forNetwork := s.splitHealthyForLocked([]rankedCandidate{mk("clean", demoteClean), mk("soft", demoteSoft), mk("hard", demoteHard)}, "tcp")
+	now := time.Now()
+	pool, forNetwork := s.splitHealthyForLocked([]rankedCandidate{mk("clean", demoteClean), mk("soft", demoteSoft), mk("hard", demoteHard)}, "tcp", now)
 	require.Len(t, pool, 1)
 	assert.Equal(t, "clean", pool[0].tag)
 	assert.Len(t, forNetwork, 3, "forNetwork keeps every tier so applyStickiness can find a demoted sticky")
 
-	pool, _ = s.splitHealthyForLocked([]rankedCandidate{mk("soft", demoteSoft), mk("hard", demoteHard)}, "tcp")
+	pool, _ = s.splitHealthyForLocked([]rankedCandidate{mk("soft", demoteSoft), mk("hard", demoteHard)}, "tcp", now)
 	require.Len(t, pool, 1)
 	assert.Equal(t, "soft", pool[0].tag)
 
-	pool, _ = s.splitHealthyForLocked([]rankedCandidate{mk("hard", demoteHard)}, "tcp")
+	pool, _ = s.splitHealthyForLocked([]rankedCandidate{mk("hard", demoteHard)}, "tcp", now)
 	assert.Len(t, pool, 1)
 }
 
@@ -975,11 +967,12 @@ func TestSplitHealthyFor_KeepsSoftWhenCleanIsOtherNetwork(t *testing.T) {
 		{outbound: bothSoft, tag: "both-soft", demote: demoteSoft, delayMs: 50},
 	}
 	s := &MutableAutoSelect{}
-	tcpPool, _ := s.splitHealthyForLocked(ranked, "tcp")
+	now := time.Now()
+	tcpPool, _ := s.splitHealthyForLocked(ranked, "tcp", now)
 	require.Len(t, tcpPool, 1, "tcp pool should be clean-only")
 	assert.Equal(t, "tcp-only", tcpPool[0].tag)
 
-	udpPool, _ := s.splitHealthyForLocked(ranked, "udp")
+	udpPool, _ := s.splitHealthyForLocked(ranked, "udp", now)
 	require.Len(t, udpPool, 1, "udp pool should fall through to soft when no clean udp candidate exists")
 	assert.Equal(t, "both-soft", udpPool[0].tag)
 }
@@ -988,8 +981,8 @@ func TestSelectOutbound_PerNetworkPool(t *testing.T) {
 	s, _ := newTestMUR(t, "tcp-only", "both-soft")
 	tcpOnly := &mockOutbound{tag: "tcp-only", networks: []string{"tcp"}}
 	bothSoft := &mockOutbound{tag: "both-soft", networks: []string{"tcp", "udp"}}
-	s.members.Store("tcp-only", sbAdapter.Outbound(tcpOnly))
-	s.members.Store("both-soft", sbAdapter.Outbound(bothSoft))
+	s.members["tcp-only"].outbound = tcpOnly
+	s.members["both-soft"].outbound = bothSoft
 	recordSuccess(s, "tcp-only", 10)
 	recordSuccess(s, "both-soft", 50)
 	addUserFailureN(s, "both-soft", int(s.hist.softFailLimit))
@@ -1213,64 +1206,34 @@ func (timeoutErr) Temporary() bool { return false }
 // poll and non-failure assertions let that goroutine settle before checking.
 const attributeSettle = 50 * time.Millisecond
 
-func TestDataPlaneStream_MidStreamReset_ConnReset_AttributesFailure(t *testing.T) {
-	// A conn reset mid-stream before it delivered enough to be proven must
-	// still attribute a failure — the reset-on-first-data DPI case that the
-	// proven-gated stall path cannot catch.
-	var calls atomic.Uint32
-	const provedReadBytes = 1 << 20 // never reached by the 16-byte read below
-	c := &failingConn{err: connResetErr(), firstN: 16}
-	d := newDataPlaneStream(c, time.Hour, provedReadBytes, dataPlaneHooks{onFailure: func(adapter.UserFailureKind, error) { calls.Add(1) }})
-	defer d.Close()
+func TestDataPlaneStream_MidStreamReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reset := connResetErr()
+		var noted atomic.Bool
+		var failures atomic.Int32
+		d := newDataPlaneStream(&failingConn{err: reset, firstN: 16}, time.Hour, 1<<20, dataPlaneHooks{
+			onReset: func() { noted.Store(true) },
+			onFailure: func(kind adapter.UserFailureKind, cause error) {
+				assert.Equal(t, adapter.UserFailureReset, kind)
+				assert.Same(t, reset, cause)
+				failures.Add(1)
+			},
+		})
+		defer d.Close()
 
-	buf := make([]byte, 32)
-	n, err := d.Read(buf)
-	require.NoError(t, err, "first Read should succeed")
-	require.Equal(t, 16, n, "first Read should return the firstN bytes")
+		buf := make([]byte, 32)
+		n, err := d.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, 16, n)
+		require.False(t, d.proven.Load())
+		require.False(t, noted.Load())
 
-	require.False(t, d.proven.Load(), "conn must be unproven for this case")
-
-	_, err = d.Read(buf)
-	require.Error(t, err, "second Read should have returned the reset error")
-
-	require.Eventually(t, func() bool { return calls.Load() == 1 },
-		time.Second, 5*time.Millisecond,
-		"mid-stream reset on an unproven conn must attribute exactly one failure")
-}
-
-// onReset runs before the reset's error reaches the reader, unlike
-// onFailure, which runs on its own goroutine.
-func TestDataPlaneStream_ResetNotedSynchronously(t *testing.T) {
-	var noted atomic.Bool
-	c := &failingConn{err: connResetErr(), firstN: 16}
-	d := newDataPlaneStream(c, time.Hour, 1<<20, dataPlaneHooks{onReset: func() { noted.Store(true) }})
-	defer d.Close()
-	buf := make([]byte, 32)
-	_, err := d.Read(buf)
-	require.NoError(t, err)
-	_, err = d.Read(buf)
-	require.Error(t, err)
-	require.True(t, noted.Load(), "the reset is noted by the time Read returns it")
-}
-
-func TestDataPlaneStream_MidStreamReset_AttributesResetKind(t *testing.T) {
-	// fireResetFailure must report the failure as a reset, not a stall, so the two
-	// mid-stream failure modes stay separable downstream.
-	var got atomic.Value // adapter.UserFailureKind
-	c := &failingConn{err: connResetErr(), firstN: 16}
-	d := newDataPlaneStream(c, time.Hour, 1<<20, dataPlaneHooks{onFailure: func(kind adapter.UserFailureKind, _ error) { got.Store(kind) }})
-	defer d.Close()
-
-	buf := make([]byte, 32)
-	_, err := d.Read(buf)
-	require.NoError(t, err)
-	_, err = d.Read(buf)
-	require.Error(t, err)
-
-	require.Eventually(t, func() bool { return got.Load() != nil },
-		time.Second, 5*time.Millisecond, "a mid-stream reset must attribute a failure")
-	assert.Equal(t, adapter.UserFailureReset, got.Load().(adapter.UserFailureKind),
-		"a mid-stream reset must be recorded as a reset")
+		_, err = d.Read(buf)
+		require.ErrorIs(t, err, reset)
+		require.True(t, noted.Load(), "the reset is noted before Read returns")
+		synctest.Wait()
+		require.EqualValues(t, 1, failures.Load())
+	})
 }
 
 func TestDataPlaneStream_Stall_AttributesStallKind(t *testing.T) {
@@ -2091,8 +2054,8 @@ func TestMakeHooks_FailureDoesNotRunLadder(t *testing.T) {
 func seedProbe(s *MutableAutoSelect, tag string, success bool, delayMs uint32) {
 	s.access.Lock()
 	defer s.access.Unlock()
-	out, ok := s.members.Load(tag)
-	if !ok {
+	state := s.members[tag]
+	if state == nil {
 		return
 	}
 	s.recordProbeOutcomeLocked(tag, &probeOutcome{
@@ -2101,7 +2064,7 @@ func seedProbe(s *MutableAutoSelect, tag string, success bool, delayMs uint32) {
 		started:    time.Now(),
 		generation: s.networkGeneration.Load(),
 		url:        s.probeURLForLocked(tag),
-		lastResort: behaviorFor(out.Type()).lastResort,
+		lastResort: behaviorFor(state.outbound.Type()).lastResort,
 	})
 }
 
@@ -2153,7 +2116,7 @@ func TestSetURLOverrides_MarksChangedMembersStale(t *testing.T) {
 			assert.False(t, s.hasFreshProbeOutcomeLocked("a", time.Now()), "the probe outcome is stale")
 			assert.True(t, s.hasFreshProbeOutcomeLocked("b", time.Now()), "an unchanged URL keeps its outcome")
 
-			require.Equal(t, probeForced, s.probeMembers["a"].need)
+			require.Equal(t, probeForced, s.members["a"].need)
 
 		})
 	}
@@ -2172,7 +2135,7 @@ func TestSetURLOverrides_KeepsPersistedOnlyEntry(t *testing.T) {
 	assert.Equal(t, uint32(100), persisted.LastSuccessDelayMs)
 	assert.Equal(t, now, persisted.UpdatedAt, "the entry keeps its original age")
 
-	require.Equal(t, probeForced, s.probeMembers["a"].need)
+	require.Equal(t, probeForced, s.members["a"].need)
 }
 
 func TestStartFailureUnregistersPauseCallback(t *testing.T) {
@@ -2367,8 +2330,10 @@ func (s *MutableAutoSelect) originOf(o sbAdapter.Outbound, route routeKind, gene
 // set up through tag's member, or through an outbound that never was one if
 // tag isn't a member.
 func (s *MutableAutoSelect) originAt(tag string, generation uint64) connOrigin {
-	if out, ok := s.members.Load(tag); ok {
-		return s.originOf(out, primaryRoute, generation)
+	s.access.Lock()
+	defer s.access.Unlock()
+	if state := s.members[tag]; state != nil {
+		return s.originOfLocked(state.outbound, primaryRoute, generation)
 	}
 	return connOrigin{out: &mockOutbound{tag: tag}, generation: generation}
 }
@@ -2383,12 +2348,9 @@ func (o connOrigin) on(route routeKind) connOrigin {
 // trial conn through tag's member made for trialFor, the selection now.
 func (s *MutableAutoSelect) trialOriginAt(tag string, generation uint64, trialFor string) connOrigin {
 	o := s.originAt(tag, generation).on(trialRoute)
-	o.trialFor = trialFor
 	s.access.Lock()
 	defer s.access.Unlock()
-	if state := s.probeMembers[trialFor]; state != nil {
-		o.trialForMembership = state.membershipID
-	}
+	o.trialFor = s.ownerLocked(trialFor)
 	return o
 }
 

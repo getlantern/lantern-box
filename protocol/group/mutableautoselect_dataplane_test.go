@@ -719,10 +719,8 @@ type dataPlaneHooks struct {
 	onActivity     func(time.Time)
 	onResponse     func(at time.Time, dest string)
 	onUnanswered   func(waitingSince time.Time, dest string)
-	onClose        func()
 	onSlowResponse func()
 	onReset        func()
-	onGraceEnded   func(dest string)
 }
 
 func (h dataPlaneHooks) failure(kind adapter.UserFailureKind, cause error, _ time.Time) {
@@ -755,11 +753,7 @@ func (h dataPlaneHooks) unanswered(waitingSince time.Time, dest string, _ time.T
 	}
 }
 
-func (h dataPlaneHooks) closed() {
-	if h.onClose != nil {
-		h.onClose()
-	}
-}
+func (dataPlaneHooks) closed() {}
 
 func (h dataPlaneHooks) slowResponse() {
 	if h.onSlowResponse != nil {
@@ -767,11 +761,7 @@ func (h dataPlaneHooks) slowResponse() {
 	}
 }
 
-func (h dataPlaneHooks) graceEnded(dest string) {
-	if h.onGraceEnded != nil {
-		h.onGraceEnded(dest)
-	}
-}
+func (dataPlaneHooks) graceEnded(string) {}
 
 func (h dataPlaneHooks) reset() {
 	if h.onReset != nil {

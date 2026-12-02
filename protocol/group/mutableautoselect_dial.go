@@ -330,7 +330,8 @@ func (s *MutableAutoSelect) selectOrigin(network, excludeTag string, route route
 	if excludeTag == "" {
 		s.keepAliveLocked()
 	}
-	ranked := s.rankLocked(time.Now())
+	now := time.Now()
+	ranked := s.rankLocked(now)
 	generation := s.networkGeneration.Load()
 	if excludeTag != "" {
 		// A regular member still clean or soft-demoted, the excluded one
@@ -343,7 +344,7 @@ func (s *MutableAutoSelect) selectOrigin(network, excludeTag string, route route
 			return c.tag == excludeTag || (regularHealthy && c.lastResort)
 		})
 	}
-	pool, forNetwork := s.splitHealthyForLocked(ranked, network)
+	pool, forNetwork := s.splitHealthyForLocked(ranked, network, now)
 	if len(pool) == 0 {
 		if excludeTag == "" {
 			// No-pool on the primary path: probe so the next attempt has data.
@@ -455,10 +456,8 @@ type connOrigin struct {
 	generation uint64
 	// membership is out's tag's membership then, or 0 if out wasn't a member.
 	membership uint64
-	// trialFor is, for a trial, the selection it was made for, and
-	// trialForMembership that selection's membership then.
-	trialFor           string
-	trialForMembership uint64
+	// trialFor identifies the selection's membership when the trial was made.
+	trialFor ledger.Owner
 	// setupStarted is, for a trial, when its setup began: its conn's
 	// outcomes count as of then, so one set up across a pause counts for
 	// neither era, as a setup that fails across one doesn't.
@@ -470,11 +469,6 @@ type connOrigin struct {
 // owner returns the member origin's conn was set up through.
 func (o connOrigin) owner() ledger.Owner {
 	return ledger.Owner{Tag: o.out.Tag(), Membership: o.membership}
-}
-
-// trialOwner returns the selection origin's trial was made for.
-func (o connOrigin) trialOwner() ledger.Owner {
-	return ledger.Owner{Tag: o.trialFor, Membership: o.trialForMembership}
 }
 
 func (s *MutableAutoSelect) originOfLocked(o A.Outbound, route routeKind, generation uint64) connOrigin {
@@ -489,9 +483,8 @@ func (s *MutableAutoSelect) originCurrent(origin connOrigin) bool {
 }
 
 func (s *MutableAutoSelect) originCurrentLocked(origin connOrigin) bool {
-	tag := origin.out.Tag()
-	out, member := s.members.Load(tag)
-	return member && out == origin.out && s.sameMembershipLocked(tag, origin.membership)
+	state := s.members[origin.out.Tag()]
+	return state != nil && state.outbound == origin.out && state.membershipID == origin.membership
 }
 
 // wrapStream enables response tracking for TCP only; a conn from

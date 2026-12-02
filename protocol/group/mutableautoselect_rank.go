@@ -68,12 +68,12 @@ func (s *MutableAutoSelect) applyStickiness(
 	if c.demote == demoteHard && best.demote < demoteHard {
 		passed, hold := s.hardDemotionReleaseLocked(sticky, pool)
 		if hold {
-			s.logHoldLocked(network, sticky, holdHardDemotion, s.probeMembers[sticky].outcome.started, "")
+			s.logHoldLocked(network, sticky, holdHardDemotion, s.members[sticky].outcome.started, "")
 			return c, switchReason{}
 		}
 		if passed.tag != "" {
 			best = passed
-			s.selectionFor(network).releasedSince = s.probeMembers[sticky].outcome.started
+			s.selectionFor(network).releasedSince = s.members[sticky].outcome.started
 		}
 	}
 	var path string
@@ -261,14 +261,13 @@ const (
 )
 
 type rankedCandidate struct {
-	outbound  A.Outbound
-	tag       string
-	delayMs   uint32
-	demote    demoteLevel
-	userFails uint32
-	streaks   [2]uint32
-	// streak is streaks for the network splitHealthyForLocked filtered on.
-	streak uint32
+	outbound            A.Outbound
+	tag                 string
+	delayMs             uint32
+	consecutiveFailures uint32
+	demote              demoteLevel
+	userFails           uint32
+	streak              uint32
 	// probeFailed is set when the member's latest probe failed.
 	probeFailed     bool
 	lastResort      bool
@@ -284,15 +283,26 @@ type rankedCandidate struct {
 //
 // ranked must be sorted by demote level, as rankLocked returns it. Requires
 // s.access; both returned slices alias s.scratchSplit.
-func (s *MutableAutoSelect) splitHealthyForLocked(ranked []rankedCandidate, network string) (pool, forNetwork []rankedCandidate) {
+func (s *MutableAutoSelect) splitHealthyForLocked(ranked []rankedCandidate, network string, now time.Time) (pool, forNetwork []rankedCandidate) {
 	clear(s.scratchSplit)
 	out := s.scratchSplit[:0]
 	bumped := false
+	n := streakNetFor(network)
+	sticky := s.selected(network)
 	for _, c := range ranked {
 		if !slices.Contains(c.outbound.Network(), network) {
 			continue
 		}
-		c.streak = c.streaks[streakNetFor(network)]
+		st := s.evidenceLocked().StreakOf(s.memberEvidenceLocked(c.tag), n, now)
+		c.streak = uint32(st.Count)
+		if n == ledger.UDP {
+			// A held selection or misses to one destination may be a silent
+			// far end; a member capped for the latter still leaves
+			// (leavingUDPLocked), so its stuck sessions move.
+			if _, held := s.heldForTrialLocked(c.tag, network); held || c.tag != sticky && st.OneDestination {
+				c.streak = min(c.streak, consecutiveUserFailureLimit-1)
+			}
+		}
 		if c.demote == demoteClean && c.streak >= consecutiveUserFailureLimit {
 			c.demote, bumped = demoteSoft, true
 		}
@@ -314,143 +324,76 @@ func (s *MutableAutoSelect) splitHealthyForLocked(ranked []rankedCandidate, netw
 	if ungatedUsable || (ungated && !gatedUsable) {
 		out = slices.DeleteFunc(out, func(c rankedCandidate) bool { return c.hasRecoveryGate })
 	}
-	var nClean, nSoft, nLast int
-	for _, c := range out {
-		switch c.demote {
-		case demoteClean:
-			nClean++
-		case demoteSoft:
-			nSoft++
-		case demoteLastResort:
-			nLast++
+	s.scratchSplit = out
+	for i := 1; i < len(out); i++ {
+		if out[i].demote != out[0].demote {
+			return out[:i], out
 		}
 	}
-	s.scratchSplit = out
-	switch {
-	case nClean > 0:
-		return out[:nClean], out
-	case nSoft > 0:
-		return out[nClean : nClean+nSoft], out
-	case nLast > 0:
-		return out[nClean+nSoft : nClean+nSoft+nLast], out
-	default:
-		return out, out
-	}
-}
-
-// preCandidate holds a member's pre-demotion state while rankLocked assembles
-// the candidate set.
-type preCandidate struct {
-	o               A.Outbound
-	tag             string
-	state           *memberProbeState
-	delayMs         uint32
-	consec          uint32
-	userFails       uint32
-	streaks         [2]uint32
-	lastResort      bool
-	hasRecoveryGate bool
+	return out, out
 }
 
 // rankLocked requires s.access to be held.
 func (s *MutableAutoSelect) rankLocked(now time.Time) []rankedCandidate {
-	clear(s.scratchPres)
-	pres := s.scratchPres[:0]
+	clear(s.scratchRanked)
+	out := s.scratchRanked[:0]
+	// The two fastest measured regular members give each candidate its best alternative.
+	var min1, min2 uint32
 	for _, tag := range s.tags {
-		o, ok := s.members.Load(tag)
-		if !ok {
+		state := s.members[tag]
+		if state == nil {
 			continue
 		}
-		beh := s.behavior(o.Type())
+		beh := s.behavior(state.outbound.Type())
 		if beh.excludeFromPool {
 			continue
 		}
-		var (
-			rawDelay        uint32
-			consec          uint32
-			userFails       uint32
-			streaks         [2]uint32
-			hasRecoveryGate bool
-		)
-		state := s.probeMembers[tag]
-		book, evidence := s.evidenceLocked(), s.memberEvidenceOfLocked(tag, state)
-		for n := range streaks {
-			st := book.StreakOf(evidence, ledger.Net(n), now)
-			streaks[n] = uint32(st.Count)
-			// A UDP selection held for a trial isn't released for its
-			// streak meanwhile, and another member isn't ranked down for
-			// one destination's misses: either may be that far end gone
-			// silent. The latter still leaves the member, so its sessions
-			// stuck there move (leavingUDPLocked).
-			if ledger.Net(n) == ledger.UDP {
-				if _, held := s.heldForTrialLocked(tag, N.NetworkUDP); held || s.selected(N.NetworkUDP) != tag && st.OneDestination {
-					streaks[n] = min(streaks[n], consecutiveUserFailureLimit-1)
-				}
-			}
-		}
+		c := rankedCandidate{outbound: state.outbound, tag: tag, lastResort: beh.lastResort}
 		if h, ok := s.peekHistoryLocked(tag); ok {
-			lastDelay, c, uf, gated := h.snapshot(now, s.hist.userFailureWindow)
-			rawDelay = lastDelay
-			consec = c
-			userFails = uint32(uf)
-			hasRecoveryGate = gated
+			var failures int
+			c.delayMs, c.consecutiveFailures, failures, c.hasRecoveryGate = h.snapshot(now, s.hist.userFailureWindow)
+			c.userFails = uint32(failures)
 		} else if s.history != nil {
 			if seed := s.history.Load(tag); seed != nil && !seedExpired(seed, now, s.cfg.maxPersistedAge) {
-				rawDelay = seed.LastSuccessDelayMs
-				consec = seed.ConsecutiveFailures
-				userFails = countUserFailuresInWindow(seed.UserFailures, now, s.hist.userFailureWindow)
+				c.delayMs = seed.LastSuccessDelayMs
+				c.consecutiveFailures = seed.ConsecutiveFailures
+				c.userFails = countUserFailuresInWindow(seed.UserFailures, now, s.hist.userFailureWindow)
 			}
 		}
-		pres = append(pres, preCandidate{o: o, tag: tag, state: state, delayMs: rawDelay, consec: consec, userFails: userFails, streaks: streaks, lastResort: beh.lastResort, hasRecoveryGate: hasRecoveryGate})
-	}
-	s.scratchPres = pres
-
-	// Switch-penalty awareness: when deciding whether to hard-demote a
-	// candidate, demoted() needs to see the best alternative's delay so
-	// the rule can soften when the only fallback is much slower. A 0 delay
-	// means never measured, so it doesn't participate. lastResort members
-	// don't either: they are not an alternative a regular member competes
-	// with.
-	var min1, min2 uint32
-	for _, p := range pres {
-		if p.delayMs == 0 || p.lastResort {
+		c.probeFailed = c.consecutiveFailures > 0 || s.latestProbeFailedOfLocked(tag, state)
+		out = append(out, c)
+		if c.delayMs == 0 || c.lastResort {
 			continue
 		}
 		switch {
-		case min1 == 0 || p.delayMs < min1:
-			min2 = min1
-			min1 = p.delayMs
-		case min2 == 0 || p.delayMs < min2:
-			min2 = p.delayMs
+		case min1 == 0 || c.delayMs < min1:
+			min1, min2 = c.delayMs, min1
+		case min2 == 0 || c.delayMs < min2:
+			min2 = c.delayMs
 		}
 	}
 
-	clear(s.scratchRanked)
-	out := s.scratchRanked[:0]
-	for _, p := range pres {
-		// selfMs stays 0 for an unmeasured candidate, which demoted reads as
-		// no boost.
+	for i := range out {
+		c := &out[i]
 		var selfMs, bestAlt uint32
 		// A last resort isn't rescued by the switch-penalty boost: the normal
 		// hard threshold always applies to it.
-		if p.delayMs > 0 && !p.lastResort {
-			selfMs = p.delayMs
+		if c.delayMs > 0 && !c.lastResort {
+			selfMs = c.delayMs
 			bestAlt = min1
-			if p.delayMs == min1 {
+			if c.delayMs == min1 {
 				bestAlt = min2
 			}
 		}
-		hard, soft, _ := demoted(p.consec, p.userFails, selfMs, bestAlt, s.hist)
-		level := demoteClean
+		hard, soft, _ := demoted(c.consecutiveFailures, c.userFails, selfMs, bestAlt, s.hist)
 		switch {
-		case hard || s.stuckProbeLocked(p.o):
-			level = demoteHard
-		case p.lastResort:
-			level = demoteLastResort
+		case hard || s.stuckProbeLocked(c.outbound):
+			c.demote = demoteHard
+		case c.lastResort:
+			c.demote = demoteLastResort
 		case soft:
-			level = demoteSoft
+			c.demote = demoteSoft
 		}
-		out = append(out, rankedCandidate{outbound: p.o, tag: p.tag, delayMs: p.delayMs, demote: level, userFails: p.userFails, streaks: p.streaks, probeFailed: p.consec > 0 || s.latestProbeFailedOfLocked(p.tag, p.state), lastResort: p.lastResort, hasRecoveryGate: p.hasRecoveryGate})
 	}
 	s.scratchRanked = out
 	slices.SortStableFunc(out, compareRanked)
@@ -492,19 +435,17 @@ func rankedBefore(a, b rankedCandidate) bool {
 
 // probePendingLocked reports whether tag has a probe requested or running.
 func (s *MutableAutoSelect) probePendingLocked(tag string) bool {
-	if state := s.probeMembers[tag]; state != nil && state.need != probeNotNeeded {
-		return true
+	state := s.members[tag]
+	if state == nil {
+		return false
 	}
-	out, member := s.members.Load(tag)
 	// The attempt being accepted is still in flight but finalized.
-	attempt := s.inFlightProbes[out]
-	return member && attempt != nil && !attempt.finalized
+	attempt := s.inFlightProbes[state.outbound]
+	return state.need != probeNotNeeded || attempt != nil && !attempt.finalized
 }
 
-// replacementProbesPendingLocked reports whether a member TCP selection could
-// move to from tag has a probe requested or running.
-func (s *MutableAutoSelect) replacementProbesPendingLocked(tag string) bool {
-	for _, c := range s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag) {
+func (s *MutableAutoSelect) replacementProbesPendingLocked(pool []rankedCandidate) bool {
+	for _, c := range pool {
 		if s.probePendingLocked(c.tag) {
 			return true
 		}
@@ -515,7 +456,7 @@ func (s *MutableAutoSelect) replacementProbesPendingLocked(tag string) bool {
 // eligibleReplacementLocked requires membership, no recovery gate, and a
 // passing latest probe, regardless of age.
 func (s *MutableAutoSelect) eligibleReplacementLocked(now time.Time, tag string) bool {
-	if out, member := s.members.Load(tag); !member || s.stuckProbeLocked(out) {
+	if state := s.members[tag]; state == nil || s.stuckProbeLocked(state.outbound) {
 		return false
 	}
 	h, ok := s.peekHistoryLocked(tag)
@@ -527,14 +468,14 @@ func (s *MutableAutoSelect) eligibleReplacementLocked(now time.Time, tag string)
 }
 
 // findProbedReplacementLocked returns the highest-ranked member of
-// replacementPoolLocked whose latest probe passed no earlier than since and
+// pool whose latest probe passed no earlier than since and
 // that has no recovery gate, or "" if there is none. A soft-demoted member is
 // returned only once every clean one has a probe outcome since since.
-func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, network, excludeTag string, since time.Time) string {
+func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, pool []rankedCandidate, since time.Time) string {
 	cleanUndecided := false
-	for _, c := range s.replacementPoolLocked(now, network, excludeTag) {
+	for _, c := range pool {
 		if c.demote == demoteClean {
-			state := s.probeMembers[c.tag]
+			state := s.members[c.tag]
 			cleanUndecided = cleanUndecided || state == nil || state.outcome == nil || state.outcome.completed.Before(since)
 		} else if cleanUndecided {
 			break
@@ -558,7 +499,7 @@ func (s *MutableAutoSelect) replacementPoolLocked(now time.Time, network, tag st
 	ranked := slices.DeleteFunc(s.rankLocked(now), func(c rankedCandidate) bool {
 		return c.tag == tag
 	})
-	pool, forNetwork := s.splitHealthyForLocked(ranked, network)
+	pool, forNetwork := s.splitHealthyForLocked(ranked, network, now)
 	if len(pool) == 0 || pool[0].demote != demoteClean {
 		return pool
 	}
