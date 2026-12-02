@@ -6059,6 +6059,47 @@ func TestStreak_RetriesOfOneSilentDestinationKeepAServingMember(t *testing.T) {
 	}
 }
 
+// tcpTimeout dials dest through s and sends a request that gets no response
+// before the first-response timeout.
+func tcpTimeout(t *testing.T, s *MutableAutoSelect, dest string) {
+	t.Helper()
+	time.Sleep(250 * time.Millisecond)
+	conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr(dest))
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("request"))
+	require.NoError(t, err)
+	time.Sleep(defaultFirstResponseTimeout + time.Second)
+	conn.Close()
+	synctest.Wait()
+}
+
+func TestStreak_TimeoutsOnOneSilentDestinationKeepAServingMember(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		answeredFirst bool
+		want          string
+	}{
+		{"a member that serves other destinations stays", true, "a"},
+		{"a member that answered nothing lately is released", false, "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, members := newStreakTestMUR(t)
+				if tc.answeredFirst {
+					tcpExchange(t, s, members, "1.1.1.1:443", true)
+				}
+				time.Sleep(time.Minute)
+				tcpTimeout(t, s, "[2001:db8::1]:443")
+				tcpTimeout(t, s, "[2001:db8::1]:443")
+				out, _, err := s.selectOutbound("tcp", "")
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, out.Tag())
+			})
+		})
+	}
+}
+
 func TestStreak_SilentDestinationsChainAcrossHosts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, members := newStreakTestMUR(t)

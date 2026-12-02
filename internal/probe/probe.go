@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"regexp"
 	"sync"
 	"time"
 
@@ -132,15 +133,34 @@ func probeDestination(probeURL string) (M.Socksaddr, error) {
 	return M.ParseSocksaddrHostPortStr(hostname, port), nil
 }
 
-// withoutURL returns the error a *url.Error in err's chain wraps, or else
-// err: a *url.Error's text holds the whole probe URL, whose query can carry
-// credentials.
+// withoutURL returns err, or the error a *url.Error in its chain wraps, with
+// any URL query or userinfo cut from its text: a *url.Error's text holds the
+// whole probe URL, and the error it wraps can quote a response's Location,
+// either of which can carry credentials.
 func withoutURL(err error) error {
 	if ue, ok := errors.AsType[*url.Error](err); ok {
-		return ue.Err
+		err = ue.Err
 	}
-	return err
+	return redactedError{err}
 }
+
+// urlSecrets matches a URL's query, up to the unescaped double quote that
+// ends a Go-quoted string, and its userinfo.
+var urlSecrets = regexp.MustCompile(`\?(?:\\.|[^"\\])*|//(?:\\.|[^/"\\@])*@`)
+
+// redactedError is an error whose text has any URL query or userinfo cut.
+type redactedError struct{ err error }
+
+func (e redactedError) Error() string {
+	return urlSecrets.ReplaceAllStringFunc(e.err.Error(), func(m string) string {
+		if m[0] == '?' {
+			return "?REDACTED"
+		}
+		return "//REDACTED@"
+	})
+}
+
+func (e redactedError) Unwrap() error { return e.err }
 
 // writeTimedConn records when its most recent Write returned, counting only
 // writes that started before the first response byte. For a bodyless GET the

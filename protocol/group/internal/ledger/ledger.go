@@ -939,6 +939,11 @@ func (b *Book) apply(r *run, l *netLog, n Net, e Event) {
 	}
 }
 
+// isMiss reports whether e went unanswered: left so, or a Silent failure.
+func isMiss(e Event) bool {
+	return e.Outcome == Unanswered || e.Silent
+}
+
 // retriesOnNewHandle reports whether e and last, UDP misses, came on two
 // known handles: an app that sets up a new session is retrying, and only a
 // one-way keepalive repeats on one handle.
@@ -951,7 +956,7 @@ func retriesOnNewHandle(last, e Event) bool {
 // the member before neither attempt, while the member answered within Window.
 // A member that answered nothing lately gets no such benefit of the doubt.
 func (b *Book) repeatsSilentDestination(l *netLog, last, e Event) bool {
-	return e.Outcome == Unanswered && last.Outcome == Unanswered && e.Dest != 0 && e.Dest == last.Dest &&
+	return isMiss(e) && isMiss(last) && e.Dest != 0 && e.Dest == last.Dest &&
 		!l.known(e.Dest, e.Started) && !l.known(last.Dest, last.Started) &&
 		!l.answerAt.IsZero() && e.At.Sub(l.answerAt) < b.rules.Window
 }

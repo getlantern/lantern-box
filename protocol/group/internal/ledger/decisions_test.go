@@ -218,7 +218,7 @@ func (o *eventOracle) streak(m Owner, n Net, now time.Time) oracleStreak {
 		switch {
 		case count == 0:
 			restart()
-		case n == TCP && e.Outcome == Unanswered && last.Outcome == Unanswered && e.Dest != 0 && e.Dest == last.Dest &&
+		case n == TCP && (e.Outcome == Unanswered || e.Silent) && (last.Outcome == Unanswered || last.Silent) && e.Dest != 0 && e.Dest == last.Dest &&
 			!o.known(m, n, e.Dest, e.Started) && !o.known(m, n, last.Dest, last.Started) && !at.IsZero() && e.At.Sub(at) < o.r.Window:
 			continue
 		case !e.Started.After(last.At):

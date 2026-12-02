@@ -180,7 +180,7 @@ func (o *oracle) Streak(m Owner, n Net, now time.Time) Streak {
 }
 
 func (o *oracle) repeatsSilentDestination(l *netLog, last, e Event) bool {
-	return e.Outcome == Unanswered && last.Outcome == Unanswered && e.Dest != 0 && e.Dest == last.Dest &&
+	return (e.Outcome == Unanswered || e.Silent) && (last.Outcome == Unanswered || last.Silent) && e.Dest != 0 && e.Dest == last.Dest &&
 		!l.known(e.Dest, e.Started) && !l.known(last.Dest, last.Started) &&
 		!l.answerAt.IsZero() && e.At.Sub(l.answerAt) < o.rules.Window
 }
