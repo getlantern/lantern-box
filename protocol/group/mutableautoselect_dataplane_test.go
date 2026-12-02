@@ -711,3 +711,70 @@ func TestDataPlane_StreamTheServerClosedInOrderIsNoFailure(t *testing.T) {
 		})
 	}
 }
+
+// dataPlaneHooks is a connHooks of functions; a nil one does nothing.
+type dataPlaneHooks struct {
+	onFailure      func(kind adapter.UserFailureKind, cause error)
+	onError        func(err error, state dataPlaneIO, excused bool)
+	onActivity     func(time.Time)
+	onResponse     func(at time.Time, dest string)
+	onUnanswered   func(waitingSince time.Time, dest string)
+	onClose        func()
+	onSlowResponse func()
+	onReset        func()
+	onGraceEnded   func(dest string)
+}
+
+func (h dataPlaneHooks) failure(kind adapter.UserFailureKind, cause error, _ time.Time) {
+	if h.onFailure != nil {
+		h.onFailure(kind, cause)
+	}
+}
+
+func (h dataPlaneHooks) ioError(err error, state dataPlaneIO, excused bool) {
+	if h.onError != nil {
+		h.onError(err, state, excused)
+	}
+}
+
+func (h dataPlaneHooks) activity(at time.Time) {
+	if h.onActivity != nil {
+		h.onActivity(at)
+	}
+}
+
+func (h dataPlaneHooks) response(at time.Time, dest string) {
+	if h.onResponse != nil {
+		h.onResponse(at, dest)
+	}
+}
+
+func (h dataPlaneHooks) unanswered(waitingSince time.Time, dest string, _ time.Time) {
+	if h.onUnanswered != nil {
+		h.onUnanswered(waitingSince, dest)
+	}
+}
+
+func (h dataPlaneHooks) closed() {
+	if h.onClose != nil {
+		h.onClose()
+	}
+}
+
+func (h dataPlaneHooks) slowResponse() {
+	if h.onSlowResponse != nil {
+		h.onSlowResponse()
+	}
+}
+
+func (h dataPlaneHooks) graceEnded(dest string) {
+	if h.onGraceEnded != nil {
+		h.onGraceEnded(dest)
+	}
+}
+
+func (h dataPlaneHooks) reset() {
+	if h.onReset != nil {
+		h.onReset()
+	}
+}

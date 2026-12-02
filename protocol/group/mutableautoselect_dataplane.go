@@ -3,10 +3,12 @@ package group
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,42 +20,12 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/getlantern/lantern-box/adapter"
+	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 )
 
-// Five seconds is a provisional margin below the default 10s DNS/NTP/STUN idle
-// timeout. Delayed resets after partial replies can also be excused.
-const defaultDataPlaneResetQuiet = 5 * time.Second
-
-const defaultFirstResponseTimeout = 10 * time.Second
-
-// earlyConfirmAfter is how long a TCP conn waits for its first response
-// before its member is probed. Long before a caller gives up, it is long
-// enough that a healthy member has usually answered.
-const earlyConfirmAfter = 1500 * time.Millisecond
-
-// defaultUDPUnansweredAfter is how long a UDP handle may wait for its first
-// datagram before it counts as unanswered. A UDP exchange is answered within
-// a round trip or two, and a handle often stays open long after its caller
-// gave up, so the wait is judged while the handle is open.
-const defaultUDPUnansweredAfter = 1500 * time.Millisecond
-
-// A UDP handle that has had replies, once reported unanswered, is reported
-// again only once it has had no reply for udpRepeatSilence since the send it
-// first waited on: longer than RTCP's 5s report interval, randomized up to
-// 7.5s, so a held call whose only replies are RTCP reports isn't taken for a
-// dead relay. A handle whose replies have been slower waits twice the longest
-// delay one took, up to udpUnansweredMax. Its first report isn't delayed, so
-// an app's retry still starts an exchange of its own, which chains with it.
-const (
-	udpRepeatSilence = 8 * time.Second
-	udpUnansweredMax = 15 * time.Second
-)
-
-// defaultUnansweredAfter is how long a conn must have waited, for its first
-// response or for more data, before a local close counts as the caller giving
-// up on it. Shorter waits are as likely to be a caller abandoning a request
-// for its own reasons.
-const defaultUnansweredAfter = 2 * time.Second
+// maxNotifiedSources bounds the sources a UDP handle passes each answer from
+// on at once, as many destinations as the evidence remembers per member.
+const maxNotifiedSources = 64
 
 // dataPlaneStallMinUnanswered is how many bytes a connection must have
 // written since its last read for going quiet to count as a stall. An idle
@@ -69,24 +41,28 @@ const dataPlaneStallMinUnanswered = 256
 // connHooks receives a watched conn's events.
 type connHooks interface {
 	// failure gets the error that caused a reset; a stall or a missing
-	// response has none.
-	failure(kind adapter.UserFailureKind, cause error)
+	// response has none. at is when the conn's IO saw it.
+	failure(kind adapter.UserFailureKind, cause error, at time.Time)
 	// ioError runs on the IO goroutine, outside the watchdog's lock.
 	ioError(err error, state dataPlaneIO, excused bool)
 	activity(at time.Time)
 	// response runs on the IO path when the conn reads data at at, from dest
-	// when known: for a TCP conn on its first read, for a UDP handle at most
-	// once a second.
+	// when known: for a TCP conn on its first read, for a UDP handle as
+	// noteDatagramReceived passes replies on.
 	response(at time.Time, dest string)
 	// unanswered runs on its own goroutine when the conn, or for UDP one of
-	// its exchanges, went unanswered while its caller had been waiting for
-	// data from dest since waitingSince.
-	unanswered(waitingSince time.Time, dest string)
+	// its exchanges, went unanswered, as seen at at, while its caller had
+	// been waiting for data from dest since waitingSince.
+	unanswered(waitingSince time.Time, dest string, at time.Time)
 	// closed runs once, on the conn's first Close.
 	closed()
 	// slowResponse runs once, on its own goroutine, if the conn still has no
 	// first response slowResponseAfter after its first write.
 	slowResponse()
+	// graceEnded runs on its own goroutine once a UDP handle that has had
+	// replies, reported unanswered on dest, has been silent as long as a
+	// repeat report waits, unless it closed first.
+	graceEnded(dest string)
 	// reset runs synchronously when a reset is charged, before failure is
 	// dispatched on its own goroutine, so a caller can note the reset before
 	// the IO error reaches the client. It runs on the IO path, so it must not
@@ -95,65 +71,26 @@ type connHooks interface {
 	reset()
 }
 
-// dataPlaneHooks is a connHooks of functions; a nil one does nothing.
-type dataPlaneHooks struct {
-	onFailure      func(kind adapter.UserFailureKind, cause error)
-	onError        func(err error, state dataPlaneIO, excused bool)
-	onActivity     func(time.Time)
-	onResponse     func(at time.Time, dest string)
-	onUnanswered   func(waitingSince time.Time, dest string)
-	onClose        func()
-	onSlowResponse func()
-	onReset        func()
+// failureHooks is a connHooks for a conn whose failures and resets alone
+// are acted on; its other events do nothing. Both funcs must be set.
+type failureHooks struct {
+	onFailure func(kind adapter.UserFailureKind, cause error)
+	onReset   func()
 }
 
-func (h dataPlaneHooks) failure(kind adapter.UserFailureKind, cause error) {
-	if h.onFailure != nil {
-		h.onFailure(kind, cause)
-	}
+func (h failureHooks) failure(kind adapter.UserFailureKind, cause error, _ time.Time) {
+	h.onFailure(kind, cause)
 }
 
-func (h dataPlaneHooks) ioError(err error, state dataPlaneIO, excused bool) {
-	if h.onError != nil {
-		h.onError(err, state, excused)
-	}
-}
+func (h failureHooks) reset() { h.onReset() }
 
-func (h dataPlaneHooks) activity(at time.Time) {
-	if h.onActivity != nil {
-		h.onActivity(at)
-	}
-}
-
-func (h dataPlaneHooks) response(at time.Time, dest string) {
-	if h.onResponse != nil {
-		h.onResponse(at, dest)
-	}
-}
-
-func (h dataPlaneHooks) unanswered(waitingSince time.Time, dest string) {
-	if h.onUnanswered != nil {
-		h.onUnanswered(waitingSince, dest)
-	}
-}
-
-func (h dataPlaneHooks) closed() {
-	if h.onClose != nil {
-		h.onClose()
-	}
-}
-
-func (h dataPlaneHooks) slowResponse() {
-	if h.onSlowResponse != nil {
-		h.onSlowResponse()
-	}
-}
-
-func (h dataPlaneHooks) reset() {
-	if h.onReset != nil {
-		h.onReset()
-	}
-}
+func (failureHooks) ioError(error, dataPlaneIO, bool)        {}
+func (failureHooks) activity(time.Time)                      {}
+func (failureHooks) response(time.Time, string)              {}
+func (failureHooks) unanswered(time.Time, string, time.Time) {}
+func (failureHooks) closed()                                 {}
+func (failureHooks) slowResponse()                           {}
+func (failureHooks) graceEnded(string)                       {}
 
 // connReport reports a conn's events to the group: one on network through
 // origin, set up at opened. It records chargeable failures and starts
@@ -170,8 +107,6 @@ type connReport struct {
 	// trialFailed is set once a trial's conn reported failing, until it
 	// answers again, so it reports a failure once however many ways it fails.
 	trialFailed atomic.Bool
-	// answered is set once a trial's UDP handle answered.
-	answered atomic.Bool
 	// stream or packet is the conn, untracked when it closes; a non-nil
 	// release then runs too. A trial's packet that never answered is closed
 	// once it goes unanswered.
@@ -181,7 +116,11 @@ type connReport struct {
 }
 
 func (s *MutableAutoSelect) makeHooks(origin connOrigin, network string) *connReport {
-	return &connReport{s: s, origin: origin, network: network, opened: time.Now()}
+	opened := origin.setupStarted
+	if opened.IsZero() {
+		opened = time.Now()
+	}
+	return &connReport{s: s, origin: origin, network: network, opened: opened}
 }
 
 func (r *connReport) confirms() bool { return confirms(r.origin, r.network) }
@@ -192,40 +131,63 @@ func confirms(origin connOrigin, network string) bool {
 	return network == N.NetworkTCP && origin.route == primaryRoute
 }
 
-func (r *connReport) noteTrialFailed() {
+// noteTrialFailed records, once until the conn answers again, that a trial's
+// conn failed at at.
+func (r *connReport) noteTrialFailed(at time.Time) {
 	if r.origin.route == trialRoute && r.trialFailed.CompareAndSwap(false, true) {
-		r.s.noteTrialFailed(r.origin, r.network)
+		r.s.noteTrialOutcomeTo(r.origin, r.network, "", 0, ledger.Failed, r.opened, time.Time{}, at)
 	}
 }
 
-func (r *connReport) unanswered(waitingSince time.Time, dest string) {
-	if r.origin.route == trialRoute {
-		r.s.noteTrialUnanswered(r.origin, r.network, waitingSince, &r.trialFailed)
-	}
+func (r *connReport) unanswered(waitingSince time.Time, dest string, at time.Time) {
 	// A UDP handle carries many exchanges; each counts as a conn opened when
 	// its wait began.
 	exchangeOpened := r.opened
 	if r.network == N.NetworkUDP {
 		exchangeOpened = waitingSince
 	}
+	// A trial whose member answered since the wait began didn't fail, and
+	// one on a handle from before the era says nothing, as its replies
+	// don't.
+	if r.origin.route == trialRoute && (r.network != N.NetworkUDP || r.s.inEra(r.opened)) &&
+		r.s.claimTrialUnanswered(r.origin, r.network, waitingSince, &r.trialFailed) {
+		r.s.noteTrialOutcomeTo(r.origin, r.network, dest, r.destKey, ledger.Unanswered, exchangeOpened, waitingSince, at)
+	}
 	switch {
-	case r.network == N.NetworkUDP && r.s.pausedBefore(r.opened):
+	case r.network == N.NetworkUDP && r.s.heldThroughPause(r.opened):
 		// An exchange on a handle that predates a pause says nothing about
 		// the member, though the exchange began during it.
 	case r.s.chargeable(r.origin.out.Tag(), r.origin.route):
-		r.s.noteUnansweredTo(r.origin, r.network, dest, r.destKey, exchangeOpened, waitingSince)
+		r.s.noteUnansweredAt(r.origin, r.network, dest, r.destKey, exchangeOpened, waitingSince, at)
 	case r.network == N.NetworkUDP:
-		r.s.noteUnansweredOffSelection(r.origin, dest, exchangeOpened, waitingSince)
+		r.s.noteUnansweredOffSelection(r.origin, dest, exchangeOpened, waitingSince, at)
 	}
 	// A trial that never answered closes, so an app holding its socket sets
 	// up again rather than staying on a member that failed; one that
-	// answered serves its app.
-	if r.packet != nil && r.origin.route == trialRoute && !r.answered.Load() {
+	// answered serves its app. So does a handle left on a member the group
+	// is leaving, once its own wait shows it stuck there past its grace.
+	switch {
+	case r.packet == nil:
+	// The handle's own receive state, set before any hook runs, so a reply
+	// arriving meanwhile keeps it.
+	case r.origin.route == trialRoute && !r.packet.answered.Load():
 		r.packet.Close()
+	default:
+		r.s.closeIfLeft(r.origin, r.packet, dest)
 	}
 }
 
-func (r *connReport) failure(kind adapter.UserFailureKind, cause error) {
+// graceEnded runs when r's handle, reported unanswered on dest after having
+// had replies, has been silent for as long as its grace: a handle left on a
+// member the group is leaving may wait on one exchange without sending again.
+func (r *connReport) graceEnded(dest string) {
+	// A trial's handle that answered serves its app as any other does.
+	if r.packet != nil && (r.origin.route != trialRoute || r.packet.answered.Load()) {
+		r.s.closeIfLeft(r.origin, r.packet, dest)
+	}
+}
+
+func (r *connReport) failure(kind adapter.UserFailureKind, cause error, at time.Time) {
 	if destinationFailed(cause) {
 		if r.confirms() {
 			r.s.confirmDestinationFailure(r.origin)
@@ -234,20 +196,34 @@ func (r *connReport) failure(kind adapter.UserFailureKind, cause error) {
 	}
 	if lostTransport(cause) {
 		// The deferred charge holds only what it needs, not the dead conn.
-		r.noteTrialFailed()
-		s, origin, opened, network := r.s, r.origin, r.opened, r.network
-		s.afterSettle(func(settled func() bool) { s.chargeFailure(settled, origin, kind, opened, network, cause) })
+		r.noteTrialFailed(at)
+		s, origin, opened, network, dest := r.s, r.origin, r.opened, r.network, r.destKey
+		time.AfterFunc(failureSettle, func() { s.chargeFailure(at, origin, kind, opened, opened, network, dest, cause) })
 		return
 	}
+	waiting := r.opened
 	if kind == adapter.UserFailureNoResponse {
-		silent := r.s.silentDestination(r.origin, r.opened, r.destKey)
-		r.s.logger.Debug("no response: tag=", r.origin.out.Tag(), " opened=",
-			time.Since(r.opened).Round(time.Millisecond), " ago, destination's=", silent)
+		waiting = r.waitingSince()
+		silent := r.s.silentDestination(r.origin, r.opened, waiting, r.destKey)
+		r.s.logger.Debug("no response: tag=" + r.origin.out.Tag() + " opened=" +
+			time.Since(r.opened).Round(time.Millisecond).String() + " ago, destination's=" + strconv.FormatBool(silent))
 		if silent {
 			return
 		}
 	}
-	r.charge(kind, cause)
+	r.noteTrialFailed(at)
+	r.s.chargeFailure(at, r.origin, kind, r.opened, waiting, r.network, r.destKey, cause)
+}
+
+// waitingSince returns when r's conn began waiting for its first response:
+// its first write, or when it opened if that isn't known.
+func (r *connReport) waitingSince() time.Time {
+	if r.stream != nil {
+		if w := r.stream.firstWrite(); !w.IsZero() {
+			return w
+		}
+	}
+	return r.opened
 }
 
 // lostTransport reports whether err is a conn closed under it, as when its
@@ -257,16 +233,12 @@ func lostTransport(err error) bool {
 	return errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || stackAborted(err)
 }
 
-func (r *connReport) charge(kind adapter.UserFailureKind, cause error) {
-	r.noteTrialFailed()
-	r.s.chargeFailure(nil, r.origin, kind, r.opened, r.network, cause)
-}
-
-// chargeFailure charges a failure of a conn through origin's member, if it is
-// chargeable and current allows as recordUserFailureIf does, and confirms a
-// TCP selection that reset or went unanswered.
-func (s *MutableAutoSelect) chargeFailure(current func() bool, origin connOrigin, kind adapter.UserFailureKind, opened time.Time, network string, cause error) {
-	if !s.chargeable(origin.out.Tag(), origin.route) || !s.recordUserFailureIf(current, origin, kind, opened, network, cause) {
+// chargeFailure charges a failure of a conn through origin's member to the
+// destination dest identifies, or zero, seen at at, if it is chargeable, and
+// confirms a TCP selection that reset or went unanswered. waiting is when the
+// conn began waiting for its first response.
+func (s *MutableAutoSelect) chargeFailure(at time.Time, origin connOrigin, kind adapter.UserFailureKind, opened, waiting time.Time, network string, dest uint64, cause error) {
+	if !s.chargeable(origin.out.Tag(), origin.route) || !s.recordUserFailureAt(at, origin, kind, opened, waiting, network, dest, cause) {
 		return
 	}
 	if confirms(origin, network) && (kind == adapter.UserFailureReset || kind == adapter.UserFailureNoResponse) {
@@ -277,7 +249,7 @@ func (s *MutableAutoSelect) chargeFailure(current func() bool, origin connOrigin
 func (r *connReport) ioError(err error, state dataPlaneIO, excused bool) {
 	if failedLocally(err) {
 		if r.origin.route == trialRoute {
-			r.noteTrialFailed()
+			r.noteTrialFailed(time.Now())
 		} else {
 			r.s.noteSelectionSetup(r.origin, r.network, false)
 		}
@@ -296,20 +268,22 @@ func (r *connReport) ioError(err error, state dataPlaneIO, excused bool) {
 			last = "write"
 		}
 	}
-	r.s.logger.Debug("data-plane error: tag=", r.origin.out.Tag(), " decision=", decision,
-		" err=", err, " quiet=", state.quiet, " last=", last, " proven=", state.proven,
-		" unanswered=", state.unanswered)
+	r.s.logger.Debug("data-plane error: tag=" + r.origin.out.Tag() + " decision=" + decision +
+		" err=" + fmt.Sprint(err) + " quiet=" + state.quiet.String() + " last=" + last +
+		" proven=" + strconv.FormatBool(state.proven) + " unanswered=" + strconv.FormatUint(state.unanswered, 10))
 }
 
 func (r *connReport) activity(at time.Time) { r.s.noteDataActivity(at) }
 
 func (r *connReport) response(at time.Time, dest string) {
-	if r.origin.route == trialRoute {
-		r.answered.Store(true)
-		r.trialFailed.Store(false)
-		r.s.noteTrialAnswered(r.origin, r.network)
+	if r.origin.route != trialRoute {
+		r.s.noteAnswer(r.origin, r.network, dest, r.destKey, r.opened, at)
+		return
 	}
-	r.s.noteAnswer(r.origin, r.network, dest, r.destKey, r.opened, at)
+	r.s.noteTrialAnswer(r.origin, r.network, dest, r.destKey, r.opened, at)
+	// After noteTrialAnswer releases s.access: an unanswered whose wait began
+	// before this answer either sees it, if it counted, or set the flag first.
+	r.trialFailed.Store(false)
 }
 
 func (r *connReport) closed() {
@@ -342,27 +316,24 @@ type dataPlaneIO struct {
 	proven       bool
 }
 
-// dataPlaneWatchdog detects unanswered writes and mid-stream stalls.
-// Idle expiry counts only after provedReadBytes have arrived and at least
+// dataPlaneWatchdog detects unanswered writes and mid-stream stalls. Its
+// fields are set before the first IO.
+//
+// Idle expiry counts only once provedReadBytes have arrived and at least
 // dataPlaneStallMinUnanswered bytes were written since the last read, so
-// keep-alive connections are not charged, whether unused or idle after a
-// small final write.
+// keep-alive conns, unused or idle after a small final write, aren't charged.
+// A non-zero firstResponseTimeout runs from the first non-empty write,
+// whatever provedReadBytes; read bytes or a read error other than a timeout,
+// EOF included, disarm it.
 //
-// A non-zero firstResponseTimeout starts when the first non-empty write begins,
-// independently of provedReadBytes. Read bytes or a non-timeout read error
-// (including EOF) disarm it. Set firstResponseTimeout before the first IO.
-//
-// With a non-zero unansweredAfter as well, a conn is reported unanswered when
-// the far end closes it in order, by EOF or as closedByServer reports, after
-// writing but before its first response, or when it is closed locally, before
-// the far end closed it, after waiting at least unansweredAfter
-// since its first write began for a first response, or at least
-// unansweredAfter after the last IO once data has arrived. With
-// unansweredWhileOpen, for UDP, each exchange is
-// watched: a datagram sent with no reply since the previous one starts a
-// wait, reported if nothing is read within unansweredAfter, and the next
-// datagram sent after a report starts another. Set these before the first
-// IO.
+// With unansweredAfter set as well, a conn is reported unanswered when the
+// far end closes it in order, by EOF or as closedByServer reports, after a
+// write and before its first response, or when it is closed locally first,
+// at least unansweredAfter after its first write began with no response yet,
+// or after its last IO once data has arrived. With unansweredWhileOpen, for
+// UDP, a datagram sent with no reply since the previous one starts a wait,
+// reported if nothing is read within unansweredAfter; the next datagram sent
+// after a report starts another.
 type dataPlaneWatchdog struct {
 	idle                 time.Duration
 	firstResponseTimeout time.Duration
@@ -448,6 +419,8 @@ type datagramExchanges struct {
 	// timer operation per datagram.
 	unansweredTimer *time.Timer
 	unansweredDue   time.Time
+	// graceTimer runs graceEnded once a reported handle's grace is over.
+	graceTimer *time.Timer
 }
 
 func (w *dataPlaneWatchdog) init(idle time.Duration, provedReadBytes uint64, hooks connHooks) {
@@ -627,6 +600,9 @@ func (w *dataPlaneWatchdog) closeWatchdog() (firstClose bool) {
 		w.stopResponseTimerLocked()
 		if w.udp != nil && w.udp.unansweredTimer != nil {
 			w.udp.unansweredTimer.Stop()
+		}
+		if w.udp != nil && w.udp.graceTimer != nil {
+			w.udp.graceTimer.Stop()
 		}
 		w.ioMu.Unlock()
 		w.hooks.closed()
@@ -825,8 +801,8 @@ func (w *dataPlaneWatchdog) endDatagramSend(wait datagramWait, sent bool) {
 // A reply credits its destination only if it comes back addressed as it was
 // sent, as sing-box's NAT-wrapped conns are; otherwise detection for that
 // destination stays quiet rather than misfiring. The first reply from each of
-// up to maxAnsweredDestinations sources is passed on; others at most once
-// a second.
+// up to maxNotifiedSources sources is passed on; others at most once per
+// answerNotifyInterval.
 func (w *dataPlaneWatchdog) noteDatagramReceived(at time.Time, source M.Socksaddr) (dest string, notify bool) {
 	w.ioMu.Lock()
 	defer w.ioMu.Unlock()
@@ -836,12 +812,12 @@ func (w *dataPlaneWatchdog) noteDatagramReceived(at time.Time, source M.Socksadd
 	} else if dest = x.lastDest; !x.awaitingSince.IsZero() {
 		dest = x.awaitingDest
 	}
-	// unansweredAfter exceeds this limit, so a reply after an unanswered
-	// report is always passed on, ending the streak it fed.
-	notify = x.lastAnswerNotify.IsZero() || at.Sub(x.lastAnswerNotify) >= time.Second
+	// A reply after an unanswered report is always passed on, ending the
+	// streak it fed (answerNotifyInterval).
+	notify = x.lastAnswerNotify.IsZero() || at.Sub(x.lastAnswerNotify) >= answerNotifyInterval
 	// Past the limit, as on a peer-to-peer socket, new sources share the
-	// once-a-second pass, which bounds the group lock taken per handle.
-	if dest != "" && !x.notifiedSources.has(dest) && x.notifiedSources.len() < maxAnsweredDestinations {
+	// answerNotifyInterval pass, which bounds the group lock taken per handle.
+	if dest != "" && !x.notifiedSources.has(dest) && x.notifiedSources.len() < maxNotifiedSources {
 		x.notifiedSources.add(dest)
 		notify = true
 	}
@@ -922,29 +898,64 @@ func (w *dataPlaneWatchdog) fireUnansweredWhileOpen() {
 	// that does re-arms the timer.
 	waiting := !since.IsZero() && x.waitSentSeq >= 0 && !w.closed.Load()
 	due := w.unansweredDueLocked(since)
-	report := waiting && !time.Now().Before(due)
+	// Read under ioMu, so a wait begun after this report starts no earlier.
+	now := time.Now()
+	report := waiting && !now.Before(due)
 	switch {
 	case report:
 		x.awaitingSince, x.reportedSinceAnswer, x.reportedDest = time.Time{}, true, dest
+		if x.replied && !x.silentSince.IsZero() {
+			w.armGraceLocked(x.silentSince.Add(x.repeatSilenceLocked()), dest)
+		}
 	case waiting:
 		w.armUnansweredLocked(due)
 	}
 	w.ioMu.Unlock()
 	if report {
-		go w.hooks.unanswered(since, dest)
+		go w.hooks.unanswered(since, dest, now)
 	}
 }
 
+// armGraceLocked runs graceEnded with dest at end, the reported handle's
+// grace end. Caller must hold ioMu.
+func (w *dataPlaneWatchdog) armGraceLocked(end time.Time, dest string) {
+	x := w.udp
+	if x.graceTimer != nil {
+		x.graceTimer.Stop()
+	}
+	x.graceTimer = time.AfterFunc(time.Until(end), func() { w.hooks.graceEnded(dest) })
+}
+
 // awaitingReply reports whether the handle's latest exchange (with dest,
-// unless dest is "") went unanswered: reported with no reply since, or
-// waiting past when it is reported, as unansweredDueLocked has it.
-func (w *dataPlaneWatchdog) awaitingReply(now time.Time, dest string) bool {
+// unless dest is "") went unanswered, and the destination it awaits: it was
+// reported with no reply since, or has waited past when it is reported, as
+// unansweredDueLocked has it. With grace, a handle that has had replies must
+// also have been silent, since the first send its latest reply didn't answer,
+// for as long as a repeat report waits: a call whose only replies are slow
+// reports is reported once early, but isn't stuck.
+func (w *dataPlaneWatchdog) awaitingReply(now time.Time, dest string, grace bool) (string, bool) {
 	w.ioMu.Lock()
 	defer w.ioMu.Unlock()
+	return w.awaitingReplyLocked(now, dest, grace)
+}
+
+// awaitingReplyLocked is awaitingReply. Caller must hold ioMu.
+func (w *dataPlaneWatchdog) awaitingReplyLocked(now time.Time, dest string, grace bool) (string, bool) {
 	x := w.udp
-	return (x.reportedSinceAnswer && (dest == "" || x.reportedDest == dest)) ||
-		(!x.awaitingSince.IsZero() && x.waitSentSeq >= 0 && (dest == "" || x.awaitingDest == dest) &&
-			!now.Before(w.unansweredDueLocked(x.awaitingSince)))
+	waiting := !x.awaitingSince.IsZero() && x.waitSentSeq >= 0 && (dest == "" || x.awaitingDest == dest)
+	reported := x.reportedSinceAnswer && (dest == "" || x.reportedDest == dest)
+	overdue := waiting && !now.Before(w.unansweredDueLocked(x.awaitingSince))
+	awaited := x.awaitingDest
+	if reported && !overdue {
+		awaited = x.reportedDest
+	}
+	switch {
+	case !reported && !overdue:
+		return awaited, false
+	case grace && x.replied && !x.silentSince.IsZero():
+		return awaited, !now.Before(x.silentSince.Add(x.repeatSilenceLocked()))
+	}
+	return awaited, true
 }
 
 func (w *dataPlaneWatchdog) firstWrite() time.Time {
@@ -959,13 +970,14 @@ func (w *dataPlaneWatchdog) reportUnanswered(waitingSince time.Time, dest string
 	if !w.fired.CompareAndSwap(false, true) {
 		return
 	}
-	go w.hooks.unanswered(waitingSince, dest)
+	go w.hooks.unanswered(waitingSince, dest, time.Now())
 }
 
 // closeUnanswered reports a local close after waiting at least
-// unansweredAfter for data: for a first response since the first write, or
-// for more data since the last IO once some has arrived. An idle keep-alive
-// conn closing looks the same; see noteUnanswered.
+// unansweredAfter for data: for a first response since the first write, or,
+// once some has arrived, for more since the last IO. One whose last IO was a
+// read is a miss only if it was quiet for less than idle, the stall
+// boundary: an idle keep-alive conn waited for nothing.
 func (w *dataPlaneWatchdog) closeUnanswered() {
 	if w.unansweredAfter <= 0 || w.peerClosed.Load() {
 		return
@@ -981,7 +993,7 @@ func (w *dataPlaneWatchdog) closeUnanswered() {
 		}
 	case !w.answered.Load():
 		since = w.firstWriteAt
-	default:
+	case w.lastWasWrite || time.Since(w.lastIO) < w.idle:
 		since = w.lastIO
 	}
 	due := since.Add(w.unansweredAfter)
@@ -1021,13 +1033,10 @@ func (w *dataPlaneWatchdog) fireNoResponse() {
 	w.ioMu.Lock()
 	charge := !w.responded.Load() && w.stalled.CompareAndSwap(false, true)
 	w.ioMu.Unlock()
-	if !charge {
+	if !charge || !w.fired.CompareAndSwap(false, true) {
 		return
 	}
-	if !w.fired.CompareAndSwap(false, true) {
-		return
-	}
-	w.hooks.failure(adapter.UserFailureNoResponse, nil)
+	w.hooks.failure(adapter.UserFailureNoResponse, nil, time.Now())
 }
 
 // fireStall is the stall timer's callback: it demotes a proven conn that went
@@ -1048,23 +1057,21 @@ func (w *dataPlaneWatchdog) fireStall() {
 		w.fired.CompareAndSwap(false, true)
 	w.ioMu.Unlock()
 	if charge {
-		w.hooks.failure(adapter.UserFailureStall, nil)
+		w.hooks.failure(adapter.UserFailureStall, nil, time.Now())
 	}
 }
 
 // fireResetFailure attributes a non-excused error once, even on an unproven conn.
 func (w *dataPlaneWatchdog) fireResetFailure(cause error) {
-	if !w.stalled.CompareAndSwap(false, true) {
+	if !w.stalled.CompareAndSwap(false, true) || !w.fired.CompareAndSwap(false, true) {
 		return
 	}
-	if !w.fired.CompareAndSwap(false, true) {
-		return
-	}
+	at := time.Now()
 	w.hooks.reset()
 	// failure runs on its own goroutine to avoid deadlocks: it may call back
 	// into the selector, which may hold locks that the data-plane IO path
 	// also needs.
-	go w.hooks.failure(adapter.UserFailureReset, cause)
+	go w.hooks.failure(adapter.UserFailureReset, cause, at)
 }
 
 // dataPlaneStream monitors stream IO for transport failures and unanswered writes.
@@ -1179,6 +1186,22 @@ func (d *dataPlanePacket) Close() error {
 		return nil
 	}
 	return d.PacketConn.Close()
+}
+
+// closeIfAwaiting closes d if awaitingReply(time.Now(), dest, grace) holds,
+// and reports whether it did. It decides and marks d closed under ioMu, so a
+// reply noted before the decision keeps d open.
+func (d *dataPlanePacket) closeIfAwaiting(dest string, grace bool) bool {
+	d.ioMu.Lock()
+	_, stuck := d.awaitingReplyLocked(time.Now(), dest, grace)
+	if stuck {
+		d.closed.Store(true)
+	}
+	d.ioMu.Unlock()
+	if stuck {
+		d.Close()
+	}
+	return stuck
 }
 
 func (d *dataPlanePacket) Upstream() any { return d.PacketConn }

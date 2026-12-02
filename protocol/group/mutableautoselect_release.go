@@ -1,0 +1,621 @@
+package group
+
+import (
+	"context"
+	"net"
+	"slices"
+	"strconv"
+	"time"
+
+	N "github.com/sagernet/sing/common/network"
+
+	"github.com/getlantern/lantern-box/internal/probe"
+	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
+)
+
+// holdKind is a hold on releasing a selection, as logged.
+type holdKind int
+
+const (
+	holdCooldown holdKind = iota
+	holdOwnProbe
+	holdNoReplacement
+	holdStreakOnly
+	holdHardDemotion
+	holdKinds
+)
+
+var holdNames = [holdKinds]string{
+	holdCooldown:      "cooldown",
+	holdOwnProbe:      "awaiting its probe",
+	holdNoReplacement: "no replacement passed",
+	holdStreakOnly:    "streak-only demotion",
+	holdHardDemotion:  "hard-demoted, awaiting a replacement",
+}
+
+// heldLog is the run, for each hold, that a hold of owner's release was
+// last logged for since it became the selection.
+type heldLog struct {
+	owner ledger.Owner
+	runs  [holdKinds]time.Time
+}
+
+// logHoldLocked logs that kind holds the release of tag, network's
+// selection, once per run, the failure run or failed probe it holds.
+func (s *MutableAutoSelect) logHoldLocked(network, tag string, kind holdKind, run time.Time, detail string) {
+	l := &s.selectionFor(network).heldLogged
+	if owner := s.ownerLocked(tag); l.owner != owner {
+		*l = heldLog{owner: owner}
+	}
+	if l.runs[kind].Equal(run) {
+		return
+	}
+	l.runs[kind] = run
+	s.logger.Debug(network + " release held: tag=" + tag + " hold=" + holdNames[kind] + detail)
+}
+
+// afterUDPFailureLocked acts on a UDP failure of tag. If the group is leaving
+// tag, its sessions stuck past their grace are closed: those left on it at
+// its release were idle or within it then. Otherwise a release it allows is
+// applied.
+func (s *MutableAutoSelect) afterUDPFailureLocked(tag string) {
+	if s.leavingUDPLocked(tag) {
+		s.closeStuckUDPLocked(tag, "", 0, true)
+	}
+	s.reselectUDPLocked()
+}
+
+// leavingUDPLocked reports whether the group is leaving tag on UDP, so its
+// sessions stuck past their grace belong elsewhere: tag isn't the UDP
+// selection, and since it last answered on UDP it was released as the
+// selection for failing, or its failure streak reached the limit.
+func (s *MutableAutoSelect) leavingUDPLocked(tag string) bool {
+	return s.selected(N.NetworkUDP) != tag &&
+		(s.evidenceLocked().Departed(s.memberEvidenceLocked(tag), ledger.UDP) || s.udpFailedSinceAnswerLocked(tag))
+}
+
+// udpFailedSinceAnswerLocked reports whether tag's UDP failure streak
+// reached the limit with no UDP answer since, as ledger.Streak's
+// FailedSinceAnswer has it.
+func (s *MutableAutoSelect) udpFailedSinceAnswerLocked(tag string) bool {
+	return !s.streakSinceLocked(tag, N.NetworkUDP).IsZero() || s.streakLocked(tag, N.NetworkUDP).FailedSinceAnswer
+}
+
+// reselectUDPLocked applies a pending release of the UDP selection for
+// consecutive failures without waiting for the next ListenPacket, which an
+// app holding one socket never makes.
+func (s *MutableAutoSelect) reselectUDPLocked() {
+	sticky := s.selected(N.NetworkUDP)
+	if sticky == "" {
+		return
+	}
+	since := s.streakSinceLocked(sticky, N.NetworkUDP)
+	if since.IsZero() {
+		return
+	}
+	if !s.streakReleaseAllowedLocked(N.NetworkUDP, sticky, since) {
+		s.probeHeldStreakLocked(N.NetworkUDP, sticky, since)
+	}
+	pool, forNetwork := s.splitHealthyForLocked(s.rankLocked(time.Now()), N.NetworkUDP)
+	if len(pool) == 0 {
+		return
+	}
+	s.stickLocked(N.NetworkUDP, pool, forNetwork)
+}
+
+// hardDemotionReleaseLocked decides the release of sticky, the selection,
+// hard-demoted by a probe that failed: it holds until a member of pool
+// passes a probe started since that one, requesting the probes, and
+// returns that member to release to. A device that lost its own network
+// fails every probe, so releasing sticky then only walks the selection off
+// a member that may still work, and a pass from before says nothing of now;
+// failures it gathers meanwhile are forgiven once the outage is suspected.
+// A member that can't be probed counts as passing.
+func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool []rankedCandidate) (passed rankedCandidate, hold bool) {
+	if !s.latestProbeFailedLocked(sticky) {
+		return rankedCandidate{}, false
+	}
+	since := s.probeMembers[sticky].outcome.started
+	var requested []string
+	found := false
+	for _, c := range pool {
+		if s.passedStartedSinceLocked(c.tag, since) || probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
+			passed, found = c, true
+			break
+		}
+		// One ranked above the member passing is probed too, so its delay
+		// from before isn't taken at face value on the next dial.
+		state := s.probeMembers[c.tag]
+		if state == nil || state.outcome == nil || state.outcome.started.Before(since) {
+			requested = append(requested, c.tag)
+		}
+	}
+	if !found && len(requested) > maxReplacementProbes {
+		requested = requested[:maxReplacementProbes]
+	}
+	s.forceProbesLocked(requested...)
+	return passed, !found
+}
+
+// streakReleaseDueLocked returns why c, network's selection, may be released
+// for its failure streak, as streakReleasePathLocked has it, if it is at the
+// streak's limit, or on probation (probationLocked) with a failure since it
+// came back; or "" if it may not be released for it.
+func (s *MutableAutoSelect) streakReleaseDueLocked(network string, c rankedCandidate) string {
+	if c.streak < consecutiveUserFailureLimit && s.probationLocked(c.tag, network).IsZero() {
+		return ""
+	}
+	since := s.streakSinceLocked(c.tag, network)
+	if since.IsZero() {
+		return ""
+	}
+	path := s.streakReleasePathLocked(network, c.tag, since)
+	if path == "" {
+		left := streakSwitchCooldown - time.Since(s.selectionFor(network).lastStreakSwitch)
+		s.logHoldLocked(network, c.tag, holdCooldown, s.streakLocked(c.tag, network).FirstAt, " left="+left.Round(time.Second).String())
+	}
+	return path
+}
+
+// releaseForStreakLocked releases network's selection, sticky, for
+// consecutive failures to the member streakReplacementLocked finds, if any,
+// for the caller to switch to.
+func (s *MutableAutoSelect) releaseForStreakLocked(network string, pool, forNetwork []rankedCandidate, sticky string) (rankedCandidate, bool) {
+	replacement, ok, pending := s.streakReplacementLocked(pool, forNetwork, network, sticky, s.streakSinceLocked(sticky, network))
+	if !ok {
+		s.logHoldLocked(network, sticky, holdNoReplacement, s.streakLocked(sticky, network).FirstAt, " probing="+strconv.FormatBool(pending))
+		return rankedCandidate{}, false
+	}
+	// replacement's streak from before the probe that chose it would
+	// release it again at once; one that went on failing after the probe
+	// stands.
+	if state := s.probeMembers[replacement.tag]; replacement.streak >= consecutiveUserFailureLimit &&
+		state != nil && state.outcome != nil && state.outcome.success &&
+		s.streakLocked(replacement.tag, network).LastAt.Before(state.outcome.completed) {
+		s.evidenceLocked().Absolve(s.ownerLocked(replacement.tag), streakNetFor(network), state.outcome.completed, time.Now())
+	}
+	s.selectionFor(network).lastStreakSwitch = time.Now()
+	return replacement, true
+}
+
+// streakReleaseAllowedLocked reports whether network's selection, sticky,
+// may be released for its failure streak, at the limit, or failing on
+// probation, since since: once streakSwitchCooldown has passed since the
+// last such release, at once if sticky hasn't answered since then or its
+// streak is at least longStreak with no answer since it began, and otherwise
+// once a probe of sticky started since since has failed, which a chance pair
+// of failures on a member that works doesn't bring. A block that passes
+// probes never fails one. For a run held for a trial (heldForTrialLocked),
+// longStreak only brings the trial forward, at its own pacing.
+func (s *MutableAutoSelect) streakReleaseAllowedLocked(network, sticky string, since time.Time) bool {
+	return s.streakReleasePathLocked(network, sticky, since) != ""
+}
+
+// streakReleasePathLocked returns which of streakReleaseAllowedLocked's
+// conditions allows the release, or "" if none does.
+func (s *MutableAutoSelect) streakReleasePathLocked(network, sticky string, since time.Time) string {
+	last := s.selectionFor(network).lastStreakSwitch
+	if last.IsZero() {
+		return "no prior release"
+	}
+	if time.Since(last) >= streakSwitchCooldown {
+		return "cooldown elapsed"
+	}
+	if !s.answeredSinceOnLocked(sticky, network, last) {
+		return "no answer since last release"
+	}
+	if st := s.streakLocked(sticky, network); st.Count >= longStreak && !s.answeredSinceOnLocked(sticky, network, st.FirstAt) {
+		return "long streak"
+	}
+	if o := s.streakProbeLocked(sticky, since); o != nil && !o.success {
+		return "probe failed"
+	}
+	return ""
+}
+
+// streakProbeLocked returns sticky's latest current probe outcome if that
+// probe started no earlier than since, when its failure streak reached the
+// limit, or else nil.
+func (s *MutableAutoSelect) streakProbeLocked(sticky string, since time.Time) *probeOutcome {
+	if o := s.currentOutcomeLocked(sticky); o != nil && !o.started.Before(since) {
+		return o
+	}
+	return nil
+}
+
+// probeHeldStreakLocked probes sticky, a selection whose release for its
+// failure streak, at the limit since since, streakSwitchCooldown holds back,
+// unless a probe of it started since then has completed. It reports whether
+// that probe is still to complete.
+func (s *MutableAutoSelect) probeHeldStreakLocked(network, sticky string, since time.Time) bool {
+	if s.probeMembers[sticky] == nil || s.streakProbeLocked(sticky, since) != nil ||
+		probe.ValidateURL(s.probeURLForLocked(sticky)) != nil {
+		return false
+	}
+	// A probe started before since completing drops this request, so
+	// each later failure, dial and UDP reselection requests it again.
+	s.forceProbesLocked(sticky)
+	s.logHoldLocked(network, sticky, holdOwnProbe, s.streakLocked(sticky, network).FirstAt, "")
+	return true
+}
+
+// streakReplacementLocked returns the member to release network's selection,
+// sticky, to for consecutive failures since since: the highest-ranked member
+// in pool that passed a probe since sticky's streak's first failure or, when
+// pool is the clean tier and each of its members failed a probe completed
+// since since, such a member of forNetwork's soft tier; one held off
+// (heldOffLocked) comes last. It requests probes of the others, and counts a
+// member that can't be probed as passing. When every fresh probe failed,
+// sticky is probed unless its own result is fresh, and the release waits on
+// that; its streak is then cleared instead of walking the pool, and an outage
+// of the device's network is suspected if sticky's probe failed too, unless
+// the far end answered since since, as behind a captive portal that resets
+// every conn.
+func (s *MutableAutoSelect) streakReplacementLocked(pool, forNetwork []rankedCandidate, network, sticky string, since time.Time) (replacement rankedCandidate, ok, pending bool) {
+	var requested []string
+	failed := 0
+	now := time.Now()
+	// A member that passed while sticky was failing is as current as one
+	// probed once the streak reached its limit; one that failed then is
+	// probed again, as its failure may have been the same trouble.
+	passedSince := since
+	if st := s.streakLocked(sticky, network); st.Count > 0 && st.FirstAt.Before(since) {
+		passedSince = st.FirstAt
+	}
+	// consider reports whether c, if usable, is the replacement, counting it
+	// as failed or to be probed otherwise.
+	consider := func(c rankedCandidate, usable bool) bool {
+		if probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
+			return usable
+		}
+		// A pass counts from passedSince, a failure from since.
+		if o := s.currentOutcomeLocked(c.tag); o != nil &&
+			(o.success && !o.completed.Before(passedSince) || !o.success && !o.completed.Before(since)) {
+			if !o.success {
+				failed++
+				return false
+			}
+			return usable
+		}
+		requested = append(requested, c.tag)
+		return false
+	}
+	var heldOff []rankedCandidate
+	for i, tier := range [2][]rankedCandidate{pool, forNetwork} {
+		if i == 1 && (len(pool) == 0 || pool[0].demote != demoteClean) {
+			break
+		}
+		// The soft tier's members are probed alongside pool's, but one is
+		// returned only once none of pool's is still being probed.
+		usable := i == 0 || len(requested) == 0
+		for _, c := range tier {
+			if c.tag == sticky || (i == 1 && (c.demote != demoteSoft || s.pastRetention(c))) {
+				continue
+			}
+			if s.heldOffLocked(c.tag, network, now) {
+				heldOff = append(heldOff, c)
+				continue
+			}
+			if consider(c, usable) {
+				return c, true, false
+			}
+		}
+	}
+	if len(requested) == 0 {
+		for _, c := range heldOff {
+			if consider(c, true) {
+				return c, true, false
+			}
+		}
+	}
+	if len(requested) > 0 {
+		s.forceProbesLocked(requested...)
+	} else if failed > 0 {
+		own := s.probeMembers[sticky]
+		// sticky's own probe must start since since, as within
+		// streakSwitchCooldown only such a probe decides its release.
+		ownOutcome := s.currentOutcomeLocked(sticky)
+		fresh := ownOutcome != nil && !ownOutcome.started.Before(since)
+		if !fresh && own != nil && probe.ValidateURL(s.probeURLForLocked(sticky)) == nil {
+			s.forceProbesLocked(sticky)
+			return rankedCandidate{}, false, true
+		}
+		now := time.Now()
+		s.evidenceLocked().Absolve(s.ownerLocked(sticky), streakNetFor(network), now, now)
+		s.logger.Info(network, " consecutive failures on ", sticky, " kept: no other member reachable")
+		// A member outside network's pool, such as one without it, passing,
+		// or the far end answering shows the device's network is up.
+		if fresh && !ownOutcome.success && !s.otherMemberPassedSinceLocked(sticky, since) && s.peerAnsweredAt.Before(since) {
+			s.suspectOutageLocked(since)
+		}
+	}
+	return rankedCandidate{}, false, len(requested) > 0
+}
+
+// probeStreakReplacementLocked starts the probes a release of tag as
+// network's selection for consecutive failures waits on, as soon as the
+// streak reaches its limit, so they are likely done by the next dial: with
+// them, within streakSwitchCooldown, a probe of tag that decides whether it
+// is released.
+func (s *MutableAutoSelect) probeStreakReplacementLocked(tag, network string) {
+	// A hold lasts only while the selection passes probes.
+	if _, held := s.heldForTrialLocked(tag, network); held {
+		s.probeHeldStreakLocked(network, tag, s.streakLocked(tag, network).LimitAt)
+		return
+	}
+	since := s.streakSinceLocked(tag, network)
+	if since.IsZero() || s.selected(network) != tag {
+		return
+	}
+	if !s.streakReleaseAllowedLocked(network, tag, since) && !s.probeHeldStreakLocked(network, tag, since) {
+		return
+	}
+	pool, forNetwork := s.splitHealthyForLocked(s.rankLocked(time.Now()), network)
+	s.streakReplacementLocked(pool, forNetwork, network, tag, since)
+}
+
+// streakSinceLocked returns when tag's live failure streak on network reached
+// consecutiveUserFailureLimit, or began if tag is on probation
+// (probationLocked); or zero without such a streak, when it is left to
+// confirmations, or when it is held for a trial (heldForTrialLocked). Probes
+// from then on decide its replacement; failures that extend the streak don't
+// make them stale.
+func (s *MutableAutoSelect) streakSinceLocked(tag, network string) time.Time {
+	st := s.streakLocked(tag, network)
+	if _, held := s.heldForTrialLocked(tag, network); held {
+		return time.Time{}
+	}
+	limitAt := st.LimitAt
+	if p := s.probationLocked(tag, network); !p.IsZero() {
+		limitAt = p
+	}
+	if limitAt.IsZero() || network != N.NetworkTCP {
+		return limitAt
+	}
+	// A TCP selection whose own probe failed during the streak is left to
+	// confirmations under way, which recheck it when its replacements failed
+	// too, as in an outage of the device's own network; the streak is for a
+	// selection that passes probes while its traffic fails.
+	if state := s.probeMembers[tag]; state != nil && state.outcome != nil && !state.outcome.success && s.confirmingLocked(tag) &&
+		!st.FirstStarted.IsZero() && !state.outcome.completed.Before(st.FirstStarted) {
+		return time.Time{}
+	}
+	return limitAt
+}
+
+// confirmingLocked reports whether confirmations of tag are under way: one
+// is pending, one failed awaiting the next, or a switch off tag awaits a
+// replacement.
+func (s *MutableAutoSelect) confirmingLocked(tag string) bool {
+	state := s.probeMembers[tag]
+	return state != nil && (state.confirmationPending || !state.firstConfirmFailedAt.IsZero()) ||
+		s.pendingConfirmedFailure.tag == tag
+}
+
+// awaitStreakReplacement delays a dial while network's selection is at the
+// consecutive-failure limit and the probes deciding its replacement are still
+// running, for at most streakProbeWait. A dial sent to the failing selection
+// meanwhile would most likely fail too. It returns ctx's error if ctx has
+// ended, or else net.ErrClosed if the group has closed.
+func (s *MutableAutoSelect) awaitStreakReplacement(ctx context.Context, network string) error {
+	done := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.isClosed() {
+			return net.ErrClosed
+		}
+		return nil
+	}
+	var timeout <-chan time.Time
+	for {
+		s.access.Lock()
+		pending, changed := s.startStreakReplacementLocked(network), s.probeChanged
+		s.access.Unlock()
+		if !pending {
+			return done()
+		}
+		if timeout == nil {
+			timer := time.NewTimer(streakProbeWait)
+			defer timer.Stop()
+			timeout = timer.C
+		}
+		select {
+		case <-changed:
+		case <-timeout:
+			return done()
+		case <-ctx.Done():
+			return done()
+		case <-s.ctx.Done():
+			return done()
+		}
+	}
+}
+
+// startStreakReplacementLocked does what streakReplacementLocked does for
+// network's selection when applyStickiness would release it for consecutive
+// failures: it requests the probes that decide the replacement, or clears the
+// selection's streak if every fresh probe failed and no failure since the
+// streak began showed the far end answered. Within streakSwitchCooldown, it
+// also probes the selection, as probeHeldStreakLocked does. It reports
+// whether the release is still waiting on probes.
+func (s *MutableAutoSelect) startStreakReplacementLocked(network string) bool {
+	sticky := s.selected(network)
+	if sticky == "" {
+		return false
+	}
+	since := s.streakSinceLocked(sticky, network)
+	if since.IsZero() {
+		return false
+	}
+	held := !s.streakReleaseAllowedLocked(network, sticky, since)
+	if held && !s.probeHeldStreakLocked(network, sticky, since) {
+		return false
+	}
+	pool, forNetwork := s.splitHealthyForLocked(s.rankLocked(time.Now()), network)
+	idx := slices.IndexFunc(forNetwork, func(c rankedCandidate) bool { return c.tag == sticky })
+	if idx < 0 || len(pool) == 0 || forNetwork[idx].demote < pool[0].demote {
+		return false
+	}
+	_, _, pending := s.streakReplacementLocked(pool, forNetwork, network, sticky, since)
+	// A held release holds dials too, when there is a member to release to:
+	// one that comes once the selection's probe has failed goes to it
+	// instead of failing on the selection. No probe runs while paused, so
+	// nothing is waited on then.
+	return (pending || held && hasStreakReplacement(pool, forNetwork, sticky, s.pastRetention)) && !s.paused()
+}
+
+// hasStreakReplacement reports whether pool, or, when pool is the clean tier,
+// forNetwork's soft tier, holds a member other than sticky that
+// streakReplacementLocked could release sticky to.
+func hasStreakReplacement(pool, forNetwork []rankedCandidate, sticky string, pastRetention func(rankedCandidate) bool) bool {
+	if slices.ContainsFunc(pool, func(c rankedCandidate) bool { return c.tag != sticky }) {
+		return true
+	}
+	return len(pool) > 0 && pool[0].demote == demoteClean && slices.ContainsFunc(forNetwork, func(c rankedCandidate) bool {
+		return c.tag != sticky && c.demote == demoteSoft && !pastRetention(c)
+	})
+}
+
+// trySwitchAfterConfirmedFailureLocked moves TCP selection off failedTag,
+// whose confirmations failed twice in a row from since, to replacementTag if
+// it answered a conn after since, or else a member whose probe passed after
+// since. With none, as in an outage of the device's own network, the
+// selection stays.
+func (s *MutableAutoSelect) trySwitchAfterConfirmedFailureLocked(failedTag, replacementTag string, since time.Time) (switched bool) {
+	if s.selected(N.NetworkTCP) != failedTag {
+		return false
+	}
+	if _, member := s.members.Load(failedTag); !member {
+		return false
+	}
+	h, ok := s.peekHistoryLocked(failedTag)
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	if _, consec, _, _ := h.snapshot(now, s.hist.userFailureWindow); consec == 0 {
+		return false
+	}
+	if replacementTag == "" || !s.eligibleReplacementLocked(now, replacementTag) || !s.answeredSinceOnLocked(replacementTag, N.NetworkTCP, since) {
+		replacementTag = s.findProbedReplacementLocked(now, N.NetworkTCP, failedTag, since)
+	}
+	if replacementTag == "" {
+		return false
+	}
+	last := s.lastConfirmedFailureSwitch
+	if !last.at.IsZero() && now.Sub(last.at) < s.cfg.confirmedFailureSwitchCooldown && last.selectedTag != failedTag {
+		// A pending switch retries on every probe completion; log it once.
+		if s.pendingConfirmedFailure.tag != failedTag {
+			s.logger.Info("tcp switch deferred: ", failedTag, " -> ", replacementTag, " (confirmed-failure switch cooldown)")
+		}
+		return false
+	}
+	s.switchSelectionLocked(N.NetworkTCP, failedTag, replacementTag, switchReason{text: "failed confirmation"})
+	h.startRecoveryGate(now)
+	s.lastConfirmedFailureSwitch.at, s.lastConfirmedFailureSwitch.selectedTag = now, replacementTag
+	// Its probes failed, so every conn it hasn't answered yet is doomed.
+	s.closeDoomedTCPLocked(failedTag, 0)
+	return true
+}
+
+// tryPendingConfirmedSwitchLocked retries the switch off a TCP selection
+// whose confirmations failed twice, as replacement probes complete, probing
+// further members while those probed fail. It gives up once the selection
+// has moved, confirmStrikeWindow has passed with no probe left that could
+// decide it, or every member it could move to failed.
+func (s *MutableAutoSelect) tryPendingConfirmedSwitchLocked() {
+	p := &s.pendingConfirmedFailure
+	if p.tag == "" {
+		return
+	}
+	if s.selected(N.NetworkTCP) != p.tag || (time.Since(p.at) > confirmStrikeWindow && !p.awaitingProbes) {
+		p.tag = ""
+		return
+	}
+	defer func() {
+		if p.tag != "" {
+			p.awaitingProbes = s.probePendingLocked(p.tag) || s.replacementProbesPendingLocked(p.tag)
+		}
+	}()
+	if recheck, abort := s.recheckFailedSelectionLocked(p.tag, p.since, p.replacementFailed); abort {
+		p.tag = ""
+		return
+	} else if recheck {
+		return
+	}
+	switch {
+	case s.trySwitchAfterConfirmedFailureLocked(p.tag, "", p.since):
+		p.tag = ""
+	case s.replacementProbesPendingLocked(p.tag):
+	case s.probeTCPReplacementsLocked(p.tag, p.since):
+	case s.findProbedReplacementLocked(time.Now(), N.NetworkTCP, p.tag, p.since) != "":
+		// The switch cooldown held it back; a probe completing within
+		// confirmStrikeWindow retries it.
+	default:
+		tag, since := p.tag, p.since
+		p.tag = ""
+		// A member that passed, the selection itself or one that may not take
+		// the selection yet, as in its recovery gate, shows the network is up.
+		if !s.passedSinceLocked(tag, since) && !s.otherMemberPassedSinceLocked(tag, since) {
+			s.suspectOutageLocked(since)
+		}
+	}
+}
+
+// recheckFailedSelectionLocked decides whether tag, whose confirmations
+// failed twice from since, still needs probing before a switch. If some
+// member tag could move to also failed its probe since, as failed may
+// already report, the failures may have been the device's own network, now
+// back: a switch then waits for a probe of tag completed after the passing
+// replacement's. It reports recheck while that probe is outstanding, and
+// abort if it passed.
+func (s *MutableAutoSelect) recheckFailedSelectionLocked(tag string, since time.Time, failed bool) (recheck, abort bool) {
+	var passed time.Time
+	for _, c := range s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag) {
+		state := s.probeMembers[c.tag]
+		if state == nil || state.outcome == nil || state.outcome.completed.Before(since) {
+			continue
+		}
+		if !state.outcome.success {
+			failed = true
+		} else if passed.IsZero() || state.outcome.completed.Before(passed) {
+			passed = state.outcome.completed
+		}
+	}
+	if !failed || passed.IsZero() {
+		return false, false
+	}
+	// A probe of tag that started before the pass may have run while the
+	// network was still down.
+	own := s.probeMembers[tag]
+	if own != nil && own.outcome != nil && !own.outcome.started.Before(passed) {
+		return false, own.outcome.success
+	}
+	s.forceProbesLocked(tag)
+	return true, false
+}
+
+// replacementFailedSinceLocked reports whether a member TCP selection could
+// move to from tag has a latest probe that failed no earlier than since.
+func (s *MutableAutoSelect) replacementFailedSinceLocked(tag string, since time.Time) bool {
+	for _, c := range s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag) {
+		state := s.probeMembers[c.tag]
+		if state != nil && state.outcome != nil && !state.outcome.success && !state.outcome.completed.Before(since) {
+			return true
+		}
+	}
+	return false
+}
+
+// otherMemberPassedSinceLocked reports whether a member other than tag has a
+// latest probe that passed no earlier than since, whether or not the
+// selection could move to it.
+func (s *MutableAutoSelect) otherMemberPassedSinceLocked(tag string, since time.Time) bool {
+	for _, other := range s.tags {
+		if _, member := s.members.Load(other); member && other != tag && s.passedSinceLocked(other, since) {
+			return true
+		}
+	}
+	return false
+}

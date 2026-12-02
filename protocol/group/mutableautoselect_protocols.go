@@ -43,5 +43,3 @@ func behaviorFor(outboundType string) protocolBehavior {
 		return protocolBehavior{probeTimeout: defaultProbeTimeout}
 	}
 }
-
-const defaultProbeTimeout = 3000 * time.Millisecond

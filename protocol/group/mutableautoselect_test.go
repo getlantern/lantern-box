@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,7 @@ import (
 	"github.com/getlantern/lantern-box/adapter"
 	lConst "github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 )
 
 // Type returns m.typeName so tests can drive behaviorFor branches
@@ -88,7 +90,7 @@ func recordSuccess(s *MutableAutoSelect, tag string, delay uint32) time.Time {
 	return now
 }
 
-func TestPruneUserFailures(t *testing.T) {
+func TestPruneWindow(t *testing.T) {
 	now := time.Now()
 	tests := []struct {
 		name   string
@@ -100,15 +102,15 @@ func TestPruneUserFailures(t *testing.T) {
 		{"all in window", []time.Time{now.Add(-2 * time.Minute), now.Add(-1 * time.Minute)}, 5 * time.Minute, 2},
 		{"some aged out", []time.Time{now.Add(-10 * time.Minute), now.Add(-1 * time.Minute)}, 5 * time.Minute, 1},
 		{"future-stamped clamps age to 0", []time.Time{now.Add(time.Hour)}, 5 * time.Minute, 1},
-		{"all aged out returns nil", []time.Time{now.Add(-10 * time.Minute)}, 5 * time.Minute, 0},
+		{"all aged out", []time.Time{now.Add(-10 * time.Minute)}, 5 * time.Minute, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			in := make([]adapter.UserFailure, len(tt.in))
+			in := make([]windowFailure, len(tt.in))
 			for i, at := range tt.in {
-				in[i] = adapter.UserFailure{At: at, Kind: adapter.UserFailureStall}
+				in[i] = windowFailure{UserFailure: adapter.UserFailure{At: at, Kind: adapter.UserFailureStall}, net: noNet}
 			}
-			got := pruneUserFailures(in, now, tt.window)
+			got := pruneWindow(in, now, tt.window)
 			assert.Len(t, got, tt.want)
 		})
 	}
@@ -228,14 +230,14 @@ func TestToTagHistory_HardDemoted(t *testing.T) {
 	// are not hard demoted.
 	soft := newLocalHistory()
 	for i := uint32(0); i < p.softFailLimit; i++ {
-		soft.addUserFailure(adapter.UserFailure{At: now.Add(-time.Duration(i) * time.Second), Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, p.userFailureWindow, 0)
+		soft.addUserFailure(adapter.UserFailure{At: now.Add(-time.Duration(i) * time.Second), Kind: adapter.UserFailureStall}, ledger.TCP, p.userFailureWindow, 0)
 	}
 	assert.False(t, soft.toTagHistory(now, p).HardDemoted,
 		"user failures below the hard limit are not hard demoted")
 
 	userHard := newLocalHistory()
 	for i := uint32(0); i < p.consecutiveFailLimit; i++ {
-		userHard.addUserFailure(adapter.UserFailure{At: now.Add(-time.Duration(i) * time.Second), Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, p.userFailureWindow, 0)
+		userHard.addUserFailure(adapter.UserFailure{At: now.Add(-time.Duration(i) * time.Second), Kind: adapter.UserFailureStall}, ledger.TCP, p.userFailureWindow, 0)
 	}
 	assert.True(t, userHard.toTagHistory(now, p).HardDemoted,
 		"user failures at the hard limit are hard demoted")
@@ -248,8 +250,8 @@ func TestLocalHistory_UserFailuresIndependentOfProbeOutcomes(t *testing.T) {
 	// laundered to clean by a passing probe.
 	h := newLocalHistory()
 	now := time.Now()
-	h.addUserFailure(adapter.UserFailure{At: now, Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, 5*time.Minute, 0)
-	h.addUserFailure(adapter.UserFailure{At: now.Add(time.Second), Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, 5*time.Minute, 0)
+	h.addUserFailure(adapter.UserFailure{At: now, Kind: adapter.UserFailureStall}, ledger.TCP, 5*time.Minute, 0)
+	h.addUserFailure(adapter.UserFailure{At: now.Add(time.Second), Kind: adapter.UserFailureStall}, ledger.TCP, 5*time.Minute, 0)
 	assert.Equal(t, uint32(2), h.userFailureCount(now.Add(2*time.Second), 5*time.Minute))
 	h.recordProbeSuccess(100, now.Add(3*time.Second))
 	assert.Equal(t, uint32(2), h.userFailureCount(now.Add(4*time.Second), 5*time.Minute),
@@ -262,12 +264,19 @@ func TestLocalHistory_UserFailuresAgeOut(t *testing.T) {
 	// regardless of whether traffic gets routed through it.
 	h := newLocalHistory()
 	now := time.Now()
-	h.addUserFailure(adapter.UserFailure{At: now, Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, 5*time.Minute, 0)
-	h.addUserFailure(adapter.UserFailure{At: now.Add(time.Minute), Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, 5*time.Minute, 0)
+	h.addUserFailure(adapter.UserFailure{At: now, Kind: adapter.UserFailureStall}, ledger.TCP, 5*time.Minute, 0)
+	h.addUserFailure(adapter.UserFailure{At: now.Add(time.Minute), Kind: adapter.UserFailureStall}, ledger.TCP, 5*time.Minute, 0)
 	assert.Equal(t, uint32(2), h.userFailureCount(now.Add(time.Minute), 5*time.Minute))
 	// Six minutes later, both are stale.
 	assert.Equal(t, uint32(0), h.userFailureCount(now.Add(6*time.Minute), 5*time.Minute),
 		"failures must age out of the window without an explicit reset")
+}
+
+// addUserFailure is chargeUserFailure reporting only whether the count went
+// up.
+func (h *localHistory) addUserFailure(f adapter.UserFailure, n ledger.Net, window, dedupe time.Duration) bool {
+	raised, _ := h.chargeUserFailure(windowFailure{UserFailure: f, net: int8(n)}, window, dedupe)
+	return raised
 }
 
 func TestLocalHistory_AddUserFailureDedupesBurst(t *testing.T) {
@@ -279,12 +288,12 @@ func TestLocalHistory_AddUserFailureDedupesBurst(t *testing.T) {
 	now := time.Now()
 	dedupe := 30 * time.Second
 
-	require.True(t, h.addUserFailure(adapter.UserFailure{At: now, Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, 5*time.Minute, dedupe), "first failure must record")
-	require.False(t, h.addUserFailure(adapter.UserFailure{At: now.Add(time.Second), Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, 5*time.Minute, dedupe), "burst within dedupe must drop")
-	require.False(t, h.addUserFailure(adapter.UserFailure{At: now.Add(29 * time.Second), Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, 5*time.Minute, dedupe), "still within dedupe must drop")
+	require.True(t, h.addUserFailure(adapter.UserFailure{At: now, Kind: adapter.UserFailureStall}, ledger.TCP, 5*time.Minute, dedupe), "first failure must record")
+	require.False(t, h.addUserFailure(adapter.UserFailure{At: now.Add(time.Second), Kind: adapter.UserFailureStall}, ledger.TCP, 5*time.Minute, dedupe), "burst within dedupe must drop")
+	require.False(t, h.addUserFailure(adapter.UserFailure{At: now.Add(29 * time.Second), Kind: adapter.UserFailureStall}, ledger.TCP, 5*time.Minute, dedupe), "still within dedupe must drop")
 	assert.Equal(t, uint32(1), h.userFailureCount(now.Add(30*time.Second), 5*time.Minute), "burst collapsed to one")
 
-	require.True(t, h.addUserFailure(adapter.UserFailure{At: now.Add(30 * time.Second), Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, 5*time.Minute, dedupe), "at-or-past dedupe must record")
+	require.True(t, h.addUserFailure(adapter.UserFailure{At: now.Add(30 * time.Second), Kind: adapter.UserFailureStall}, ledger.TCP, 5*time.Minute, dedupe), "at-or-past dedupe must record")
 	assert.Equal(t, uint32(2), h.userFailureCount(now.Add(30*time.Second), 5*time.Minute))
 }
 
@@ -303,6 +312,32 @@ func TestHydrateLocalHistory_DropsAgedUserFailures(t *testing.T) {
 	lastDelay, _, userFails, _ := h.snapshot(now, 5*time.Minute)
 	assert.Equal(t, uint32(120), lastDelay)
 	assert.Equal(t, 1, userFails, "stale user-failure timestamp must be dropped on hydrate")
+}
+
+// A member with no live history ranks by its stored seed: the seed's failures
+// within the user-failure window demote it, as a live window's would.
+func TestRank_MemberWithoutHistoryRanksByItsStoredFailures(t *testing.T) {
+	for _, tc := range []struct {
+		inWindow int
+		want     demoteLevel
+	}{
+		{2, demoteSoft},
+		{3, demoteHard},
+	} {
+		t.Run(fmt.Sprint(tc.inWindow, " in the window"), func(t *testing.T) {
+			s, _ := newTestMUR(t, "a", "b")
+			now := time.Now()
+			// Each a dedupe window apart, and one aged out of the window.
+			failures := []adapter.UserFailure{{At: now.Add(-s.hist.userFailureWindow - time.Minute), Kind: adapter.UserFailureReset}}
+			for i := range tc.inWindow {
+				failures = append(failures, adapter.UserFailure{
+					At: now.Add(-time.Duration(tc.inWindow-i) * s.hist.userFailureDedupeWindow), Kind: adapter.UserFailureReset})
+			}
+			s.history.Store("a", &adapter.TagHistory{LastSuccessDelayMs: 100, UserFailures: failures, UpdatedAt: now})
+			recordSuccess(s, "b", 105)
+			assert.Equal(t, tc.want, rankOf(s, "a"))
+		})
+	}
 }
 
 func TestBehaviorFor_Timeouts(t *testing.T) {
@@ -381,10 +416,10 @@ func userFailures(s *MutableAutoSelect, tag string) ([]adapter.UserFailure, bool
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.userFailures = pruneUserFailures(h.userFailures, time.Now(), s.hist.userFailureWindow)
+	h.settleLocked(time.Now(), s.hist.userFailureWindow)
 	var uf []adapter.UserFailure
-	if len(h.userFailures) > 0 {
-		uf = slices.Clone(h.userFailures)
+	for _, f := range slices.Concat(h.settled, pruneWindow(slices.Clone(h.pending), time.Now(), s.hist.userFailureWindow)) {
+		uf = append(uf, f.UserFailure)
 	}
 	return uf, true
 }
@@ -396,7 +431,7 @@ func addUserFailureN(s *MutableAutoSelect, tag string, n int) {
 	h := s.historyForLocked(tag)
 	now := time.Now()
 	for i := 0; i < n; i++ {
-		h.addUserFailure(adapter.UserFailure{At: now.Add(time.Duration(i) * time.Millisecond), Kind: adapter.UserFailureStall}, streakTCP, time.Time{}, s.hist.userFailureWindow, 0)
+		h.addUserFailure(adapter.UserFailure{At: now.Add(time.Duration(i) * time.Millisecond), Kind: adapter.UserFailureStall}, ledger.TCP, s.hist.userFailureWindow, 0)
 	}
 }
 
@@ -467,7 +502,7 @@ func TestSelectOutbound_SwitchTolerance(t *testing.T) {
 			s.cfg.switchTolerancePercent = tt.percent
 			recordSuccess(s, "alpha", tt.alphaDelay)
 			recordSuccess(s, "beta", tt.betaDelay)
-			s.selections[streakTCP].tag.Store("alpha")
+			s.selections[ledger.TCP].tag.Store("alpha")
 			got, _, err := s.selectOutbound("tcp", "")
 			require.NoError(t, err)
 			require.NotNil(t, got)
@@ -480,7 +515,7 @@ func TestSelectOutbound_ForcedSwitchWhenStickyNotInPool(t *testing.T) {
 	s, _ := newTestMUR(t, "alpha", "beta")
 	recordSuccess(s, "beta", 120)
 	addUserFailureN(s, "alpha", int(s.hist.consecutiveFailLimit))
-	s.selections[streakTCP].tag.Store("alpha")
+	s.selections[ledger.TCP].tag.Store("alpha")
 
 	got, _, err := s.selectOutbound("tcp", "")
 	require.NoError(t, err)
@@ -494,20 +529,20 @@ func TestSelectOutbound_RecordsStickyAfterPick(t *testing.T) {
 	recordSuccess(s, "a", 50)
 	_, _, err := s.selectOutbound("tcp", "")
 	require.NoError(t, err)
-	assert.Equal(t, "a", loadString(&s.selections[streakTCP].tag))
+	assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
 }
 
 func TestSelectOutboundExcluding_SkipsTargetAndDoesNotMutateSticky(t *testing.T) {
 	s, _ := newTestMUR(t, "a", "b")
 	recordSuccess(s, "a", 30)
 	recordSuccess(s, "b", 50)
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 
 	got, _, err := s.selectOutbound("tcp", "a")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "b", got.Tag(), "fast-failover must skip the excluded tag")
-	assert.Equal(t, "a", loadString(&s.selections[streakTCP].tag),
+	assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag),
 		"a fast-failover pick must not poison the sticky tag")
 }
 
@@ -792,8 +827,8 @@ func TestMakeHooks_StallAppendsSingleUserFailure(t *testing.T) {
 	// error. The demote rule hits hard at three failures in window, not
 	// one. (Spec change from earlier "one-shot hard demote.")
 	s, _ := newTestMUR(t, "a")
-	s.selections[streakTCP].tag.Store("a")
-	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureStall, nil)
+	s.selections[ledger.TCP].tag.Store("a")
+	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureStall, nil, time.Now())
 	uf, ok := userFailures(s, "a")
 	require.True(t, ok)
 	require.Len(t, uf, 1,
@@ -804,8 +839,8 @@ func TestMakeHooks_StallAppendsSingleUserFailure(t *testing.T) {
 
 func TestMakeHooks_PropagatesFailureKind(t *testing.T) {
 	s, _ := newTestMUR(t, "a")
-	s.selections[streakTCP].tag.Store("a")
-	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureReset, nil)
+	s.selections[ledger.TCP].tag.Store("a")
+	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureReset, nil, time.Now())
 	uf, ok := userFailures(s, "a")
 	require.True(t, ok)
 	require.Len(t, uf, 1)
@@ -829,7 +864,7 @@ func TestRecordUserFailure_SoftDemotedStickyStillLosesOnDelay(t *testing.T) {
 	s, _ := newTestMUR(t, "a", "b")
 	recordSuccess(s, "a", 200)
 	recordSuccess(s, "b", 100)
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 
 	// addUserFailureN bypasses the dedupe window, so the soft-limit
 	// failures land deterministically without depending on wall time.
@@ -848,7 +883,7 @@ func TestRecordUserFailure_SoftDemotedStickyKeptOverSlowerPeer(t *testing.T) {
 	s, _ := newTestMUR(t, "a", "b")
 	recordSuccess(s, "a", 50)
 	recordSuccess(s, "b", 100)
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 
 	addUserFailureN(s, "a", int(s.hist.softFailLimit))
 
@@ -867,7 +902,7 @@ func TestRecordUserFailure_HardDemotedStickyDropsRegardlessOfDelay(t *testing.T)
 	// hard-demote limit is not doubled; see the boost case below.
 	recordSuccess(s, "a", 100)
 	recordSuccess(s, "b", 200)
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 
 	addUserFailureN(s, "a", int(s.hist.consecutiveFailLimit))
 
@@ -884,7 +919,7 @@ func TestRecordUserFailure_RetentionBoundedBySoftLimit(t *testing.T) {
 	s, _ := newTestMUR(t, "a", "b")
 	recordSuccess(s, "a", 10)
 	recordSuccess(s, "b", 900)
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 
 	addUserFailureN(s, "a", int(s.hist.softFailLimit))
 	got, _, err := s.selectOutbound("tcp", "")
@@ -902,7 +937,7 @@ func TestRecordUserFailure_RetentionBoundedBySoftLimit(t *testing.T) {
 func TestApplyStickiness_DepartedStickyFallsToBest(t *testing.T) {
 	s, _ := newTestMUR(t, "b")
 	recordSuccess(s, "b", 100)
-	s.selections[streakTCP].tag.Store("gone")
+	s.selections[ledger.TCP].tag.Store("gone")
 
 	got, _, err := s.selectOutbound("tcp", "")
 	require.NoError(t, err)
@@ -975,7 +1010,7 @@ func TestSelectOutbound_PreservesStickyAfterUnrelatedRemove(t *testing.T) {
 	recordSuccess(s, "a", 200)
 	recordSuccess(s, "b", 150)
 	recordSuccess(s, "c", 50)
-	s.selections[streakTCP].tag.Store("c")
+	s.selections[ledger.TCP].tag.Store("c")
 	_, err := s.Remove("b")
 	require.NoError(t, err)
 
@@ -990,7 +1025,7 @@ func TestSelectOutbound_RepicksWhenStickyGone(t *testing.T) {
 	recordSuccess(s, "a", 100)
 	recordSuccess(s, "b", 50)
 	recordSuccess(s, "c", 200)
-	s.selections[streakTCP].tag.Store("b")
+	s.selections[ledger.TCP].tag.Store("b")
 	_, err := s.Remove("b")
 	require.NoError(t, err)
 
@@ -998,7 +1033,7 @@ func TestSelectOutbound_RepicksWhenStickyGone(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Contains(t, []string{"a", "c"}, got.Tag())
-	assert.NotEqual(t, "b", loadString(&s.selections[streakTCP].tag))
+	assert.NotEqual(t, "b", loadString(&s.selections[ledger.TCP].tag))
 }
 
 func TestSelectOutbound_PrefersLowestSeededDelay(t *testing.T) {
@@ -1897,10 +1932,10 @@ func TestMakeHooks_IgnoresFailureFromUnselectedTag(t *testing.T) {
 	// Stale conns from a tag that is no longer selected should not keep that
 	// tag demoted after traffic has moved elsewhere.
 	s, _ := newTestMUR(t, "a", "b")
-	s.selections[streakTCP].tag.Store("b")
-	s.selections[streakUDP].tag.Store("b")
+	s.selections[ledger.TCP].tag.Store("b")
+	s.selections[ledger.UDP].tag.Store("b")
 
-	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureStall, nil)
+	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureStall, nil, time.Now())
 
 	s.access.Lock()
 	_, ok := s.peekHistoryLocked("a")
@@ -1913,10 +1948,10 @@ func TestMakeHooks_RecordsFailureFromUDPSelectionOnly(t *testing.T) {
 	// The gate spans both networks: a member carrying UDP is still
 	// selected even when TCP has moved elsewhere.
 	s, _ := newTestMUR(t, "a", "b")
-	s.selections[streakTCP].tag.Store("b")
-	s.selections[streakUDP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("b")
+	s.selections[ledger.UDP].tag.Store("a")
 
-	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureStall, nil)
+	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureStall, nil, time.Now())
 
 	uf, ok := userFailures(s, "a")
 	require.True(t, ok, "the udp selection must still be chargeable")
@@ -1926,9 +1961,9 @@ func TestMakeHooks_RecordsFailureFromUDPSelectionOnly(t *testing.T) {
 func TestMakeHooks_UnselectedGateDisabledByConfig(t *testing.T) {
 	s, _ := newTestMUR(t, "a", "b")
 	s.cfg.demoteOnlySelected = false
-	s.selections[streakTCP].tag.Store("b")
+	s.selections[ledger.TCP].tag.Store("b")
 
-	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureStall, nil)
+	s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureStall, nil, time.Now())
 
 	uf, ok := userFailures(s, "a")
 	require.True(t, ok, "the gate must be defeatable for rollback")
@@ -1939,9 +1974,9 @@ func TestMakeHooks_ChargesFallbackRouteEvenWhenUnselected(t *testing.T) {
 	// Fast-failover conns are fresh traffic and remain chargeable even though
 	// selecting an alternate does not make it sticky.
 	s, _ := newTestMUR(t, "a", "b")
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 
-	s.makeHooks(s.originAt("b", s.networkGeneration.Load()).on(fallbackRoute), "tcp").failure(adapter.UserFailureReset, nil)
+	s.makeHooks(s.originAt("b", s.networkGeneration.Load()).on(fallbackRoute), "tcp").failure(adapter.UserFailureReset, nil, time.Now())
 
 	uf, ok := userFailures(s, "b")
 	require.True(t, ok, "a fallback-route conn must stay chargeable")
@@ -1964,7 +1999,7 @@ func TestDialContext_FastFailoverConnStaysChargeable(t *testing.T) {
 
 	conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 	require.NoError(t, err, "fast failover should have produced b's conn")
-	require.Equal(t, "a", loadString(&s.selections[streakTCP].tag),
+	require.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag),
 		"fast failover must not move the sticky tag")
 
 	_, err = conn.Write([]byte("x"))
@@ -1982,7 +2017,7 @@ func TestApplyStickiness_UnmeasuredStickyLosesToMeasuredPeer(t *testing.T) {
 	// peer should outrank an unmeasured soft-demoted sticky.
 	s, _ := newTestMUR(t, "a", "b")
 	recordSuccess(s, "b", 300)
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 	addUserFailureN(s, "a", int(s.hist.softFailLimit))
 
 	got, _, err := s.selectOutbound("tcp", "")
@@ -1994,7 +2029,7 @@ func TestApplyStickiness_UnmeasuredStickyLosesToMeasuredPeer(t *testing.T) {
 
 func TestChargeable_Policy(t *testing.T) {
 	s, _ := newTestMUR(t, "a", "b")
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 
 	assert.True(t, s.chargeable("a", primaryRoute), "the selection is chargeable")
 	assert.False(t, s.chargeable("b", primaryRoute), "an unselected primary conn is not")
@@ -2044,8 +2079,8 @@ func TestMakeHooks_FailureDoesNotRunLadder(t *testing.T) {
 		s.defaultURL = "http://probe.test/"
 		obs["a"].dial = denyDial
 		obs["b"].dial = denyDial
-		s.selections[streakTCP].tag.Store("a")
-		s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureReset, nil)
+		s.selections[ledger.TCP].tag.Store("a")
+		s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp").failure(adapter.UserFailureReset, nil, time.Now())
 		synctest.Wait()
 		assert.Zero(t, s.lastLadderAt.Load(), "a data-plane failure must not re-probe every member")
 	})
@@ -2355,4 +2390,160 @@ func (s *MutableAutoSelect) trialOriginAt(tag string, generation uint64, trialFo
 		o.trialForMembership = state.membershipID
 	}
 	return o
+}
+
+// userFailureCount returns how many user-traffic failures h's window counts
+// at now.
+func (h *localHistory) userFailureCount(now time.Time, window time.Duration) uint32 {
+	_, _, n, _ := h.snapshot(now, window)
+	return uint32(n)
+}
+
+// A member charged faster than the window holds raw failures still has every
+// failure dedupe keeps counted.
+func TestLocalHistory_FrequentFailuresKeepCounting(t *testing.T) {
+	h := newLocalHistory()
+	t0 := time.Unix(1_000_000_000, 0)
+	window, dedupe := defaultUserFailureWindow, defaultUserFailureDedupeWindow
+	var at time.Time
+	for i := range 170 * 6 {
+		at = t0.Add(time.Duration(i) * time.Second / 6)
+		h.addUserFailure(adapter.UserFailure{At: at, Kind: adapter.UserFailureReset}, ledger.TCP, window, dedupe)
+	}
+	_, _, userFails, _ := h.snapshot(at, window)
+	assert.Equal(t, 4, userFails, "kept at 0s, 45s, 90s and 135s")
+}
+
+// A failure dedupe drops stays dropped once the one that kept it out leaves
+// the window, live and persisted alike.
+func TestLocalHistory_DedupedFailureStaysOutOnceItsKeeperAgesOut(t *testing.T) {
+	h := newLocalHistory()
+	t0 := time.Unix(1_000_000_000, 0)
+	p := defaultHistoryParams()
+	window, dedupe := p.userFailureWindow, p.userFailureDedupeWindow
+	h.addUserFailure(adapter.UserFailure{At: t0, Kind: adapter.UserFailureReset}, ledger.TCP, window, dedupe)
+	h.addUserFailure(adapter.UserFailure{At: t0.Add(44 * time.Second), Kind: adapter.UserFailureReset}, ledger.TCP, window, dedupe)
+	_, _, userFails, _ := h.snapshot(t0.Add(time.Minute), window)
+	require.Equal(t, 1, userFails)
+	later := t0.Add(window + time.Second)
+	_, _, userFails, _ = h.snapshot(later, window)
+	assert.Zero(t, userFails)
+	assert.Empty(t, h.toTagHistory(later, p).UserFailures)
+}
+
+// windowOracle is the failure window's spec, kept the plain way: every
+// failure charged and not withdrawn, deduped in time order from the first,
+// counted while within the window.
+type windowOracle struct {
+	failures       []windowFailure
+	window, dedupe time.Duration
+}
+
+func (o *windowOracle) kept(now time.Time) []adapter.UserFailure {
+	var kept []adapter.UserFailure
+	var last time.Time
+	for i, f := range o.failures {
+		if i > 0 && f.At.Sub(last) < o.dedupe {
+			continue
+		}
+		last = f.At
+		if ledger.AgeWithin(now, f.At, o.window) {
+			kept = append(kept, f.UserFailure)
+		}
+	}
+	return kept
+}
+
+// The window keeps what its spec keeps after every report, for failures
+// charged and answers reported up to reportLateness late, in any order.
+func TestLocalHistory_WindowMatchesOracle(t *testing.T) {
+	p := defaultHistoryParams()
+	t0 := time.Unix(1_000_000_000, 0)
+	type report struct {
+		failure     *windowFailure
+		at, started time.Time
+		net         ledger.Net
+		deliver     time.Time
+	}
+	r := rand.New(rand.NewPCG(4, 4))
+	for range 300 {
+		var reports []report
+		seen := map[time.Time]bool{}
+		span := 60 + r.IntN(900)
+		for range 1 + r.IntN(120) {
+			at := t0.Add(time.Duration(r.IntN(span*1000)) * time.Millisecond)
+			if seen[at] {
+				continue
+			}
+			seen[at] = true
+			deliver := at.Add(time.Duration(r.IntN(int(reportLateness/time.Millisecond)+1)) * time.Millisecond)
+			if r.IntN(4) == 0 {
+				started := at.Add(-time.Duration(r.IntN(30)) * time.Second)
+				reports = append(reports, report{at: at, started: started, net: ledger.Net(r.IntN(2)), deliver: deliver})
+				continue
+			}
+			f := windowFailure{UserFailure: adapter.UserFailure{At: at, Kind: adapter.UserFailureReset}, net: int8(r.IntN(2))}
+			if f.net == int8(ledger.TCP) && r.IntN(3) == 0 {
+				f.silentFrom = at.Add(-time.Duration(r.IntN(20)) * time.Second)
+			}
+			reports = append(reports, report{failure: &f, deliver: deliver})
+		}
+		slices.SortStableFunc(reports, func(a, b report) int { return a.deliver.Compare(b.deliver) })
+		h, o := newLocalHistory(), &windowOracle{window: p.userFailureWindow, dedupe: p.userFailureDedupeWindow}
+		for i, rep := range reports {
+			if f := rep.failure; f != nil {
+				h.chargeUserFailure(*f, p.userFailureWindow, p.userFailureDedupeWindow)
+				k, _ := slices.BinarySearchFunc(o.failures, *f, func(a, b windowFailure) int { return a.At.Compare(b.At) })
+				o.failures = slices.Insert(o.failures, k, *f)
+			} else {
+				// Only what is already charged is withdrawn; a failure
+				// charged after its answer is kept out by its charger.
+				served, from := rep.started, rep.at.Add(-reportLateness)
+				if rep.net == ledger.UDP {
+					served = rep.at
+				}
+				o.failures = slices.DeleteFunc(o.failures, func(f windowFailure) bool {
+					return f.net == int8(rep.net) && !f.At.Before(from) &&
+						(f.At.Before(served) || !f.silentFrom.IsZero() && rep.started.After(f.silentFrom))
+				})
+				h.withdrawServed(rep.at, rep.started, rep.net)
+			}
+			persisted := h.toTagHistory(rep.deliver, p)
+			require.Equal(t, o.kept(rep.deliver), persisted.UserFailures, "after %d of %d", i+1, len(reports))
+			_, _, reloaded, _ := hydrateLocalHistory(persisted, rep.deliver, p.userFailureWindow).snapshot(rep.deliver, p.userFailureWindow)
+			require.Equal(t, len(persisted.UserFailures), reloaded, "reloaded after %d of %d", i+1, len(reports))
+		}
+		if len(reports) == 0 {
+			continue
+		}
+		end := reports[len(reports)-1].deliver
+		for _, d := range []time.Duration{time.Minute, p.userFailureWindow, 2 * p.userFailureWindow} {
+			_, _, userFails, _ := h.snapshot(end.Add(d), p.userFailureWindow)
+			require.Equal(t, len(o.kept(end.Add(d))), userFails, "%v after the last report", d)
+		}
+	}
+}
+
+// Failures charged faster than maxUserFailures within windowSettle settle
+// early: the pending ones stay bounded and the count holds what dedupe keeps.
+func TestLocalHistory_PendingOverflowSettlesEarly(t *testing.T) {
+	h := newLocalHistory()
+	t0 := time.Unix(1_000_000_000, 0)
+	window, dedupe := defaultUserFailureWindow, defaultUserFailureDedupeWindow
+	var at time.Time
+	for i := range 100 * 30 {
+		at = t0.Add(time.Duration(i) * time.Second / 30)
+		h.addUserFailure(adapter.UserFailure{At: at, Kind: adapter.UserFailureReset}, ledger.TCP, window, dedupe)
+		require.LessOrEqual(t, len(h.pending), maxUserFailures)
+	}
+	_, _, userFails, _ := h.snapshot(at, window)
+	assert.Equal(t, 3, userFails, "kept at 0s, 45s and 90s")
+
+	// One charged late, before what settled early, is dropped.
+	settledThrough := h.settledThrough
+	late := windowFailure{UserFailure: adapter.UserFailure{At: settledThrough.Add(-time.Second), Kind: adapter.UserFailureStall}, net: int8(ledger.TCP)}
+	raised, changed := h.chargeUserFailure(late, window, dedupe)
+	assert.False(t, raised || changed)
+	assert.Equal(t, settledThrough, h.settledThrough)
+	assert.NotContains(t, h.pending, late)
 }

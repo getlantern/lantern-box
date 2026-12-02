@@ -25,10 +25,16 @@ type mockOutbound struct {
 	dialTo func(context.Context, metadata.Socksaddr) (net.Conn, error)
 	// listen, when set, supersedes the mock expectation for ListenPacket.
 	listen func(context.Context) (net.PacketConn, error)
+	// onNetwork, when set, runs on each Network call, letting a test pause
+	// a caller that holds the group's lock.
+	onNetwork func()
 }
 
 func (m *mockOutbound) Tag() string { return m.tag }
 func (m *mockOutbound) Network() []string {
+	if m.onNetwork != nil {
+		m.onNetwork()
+	}
 	if m.networks != nil {
 		return m.networks
 	}

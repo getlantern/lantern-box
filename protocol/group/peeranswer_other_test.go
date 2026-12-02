@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/lantern-box/adapter"
+	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 	"github.com/sagernet/sing/common/metadata"
 )
 
@@ -154,7 +155,26 @@ func TestDataPlaneStream_ResetPassesItsCause(t *testing.T) {
 	assert.True(t, peerAnswered(got.Load().(error)))
 }
 
-func TestStreak_ReleasedWhenOnlyTheProbesFail(t *testing.T) {
+// Behind what resets every conn, as a captive portal or a dead server's
+// path does, a trial's answer is what moves the selection.
+func TestTrial_ResetsThenATrialAnswerMoveTheSelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newConfirmationTestMUR(t, "a", "b")
+		s.selections[ledger.TCP].tag.Store("a")
+		generation := s.networkGeneration.Load()
+		reset := opErr("read", syscall.ECONNRESET)
+		for i := range uint64(2) {
+			opened := time.Now()
+			time.Sleep(time.Second)
+			s.recordUserFailureAt(time.Now(), s.originAt("a", generation), adapter.UserFailureReset, opened, opened, "tcp", 100+i, reset)
+		}
+		time.Sleep(time.Second)
+		s.noteTrialAnswered(s.trialOriginAt("b", generation, "a"), "tcp")
+		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag), "two resets on distinct destinations and an answering trial move it")
+	})
+}
+
+func TestStreak_KeptWhenOnlyTheProbesFail(t *testing.T) {
 	reset := opErr("write", syscall.ECONNRESET)
 	for _, tc := range []struct {
 		name   string
@@ -163,7 +183,10 @@ func TestStreak_ReleasedWhenOnlyTheProbesFail(t *testing.T) {
 		bSoft bool
 		want  string
 	}{
-		{"the far end reset the selection's traffic", []error{reset, reset}, false, "b"},
+		// As behind a captive portal: the far end that resets every conn
+		// may not be the member's, and only a trial's answer tells a member
+		// that serves.
+		{"the far end reset the selection's traffic", []error{reset, reset}, false, "a"},
 		{"the far end never answered the selection's traffic", []error{nil, nil}, false, "a"},
 		{"the far end answered only before the streak", []error{reset, nil}, false, "a"},
 		// As when every server refuses: b failing too, nothing sets it apart.
@@ -190,12 +213,12 @@ func TestStreak_ReleasedWhenOnlyTheProbesFail(t *testing.T) {
 					_, _, err := s.selectOutbound("tcp", "")
 					require.NoError(t, err)
 					if tc.want == "a" {
-						require.Equal(t, "a", loadString(&s.selections[streakTCP].tag), "the selection is never released")
+						require.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "the selection is never released")
 					}
 					time.Sleep(time.Second)
 					synctest.Wait()
 				}
-				assert.Equal(t, tc.want, loadString(&s.selections[streakTCP].tag))
+				assert.Equal(t, tc.want, loadString(&s.selections[ledger.TCP].tag))
 			})
 		})
 	}
@@ -254,7 +277,7 @@ func TestOutage_NoTrialOnceTheSelectionFailsLocallyOrAnswers(t *testing.T) {
 					conn.Close()
 				}
 				synctest.Wait()
-				assert.Equal(t, "a", loadString(&s.selections[streakTCP].tag), "nothing showed a failing while the network was up")
+				assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "nothing showed a failing while the network was up")
 			})
 		})
 	}
@@ -275,9 +298,9 @@ func TestDial_AlternateTheDeviceFailedIsNotCharged(t *testing.T) {
 
 func TestDataPlane_ConnTheDeviceAbortedIsNotCharged(t *testing.T) {
 	s, _ := newTestMUR(t, "a", "b")
-	s.selections[streakTCP].tag.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 	report := s.makeHooks(s.originAt("a", s.networkGeneration.Load()), "tcp")
-	report.failure(adapter.UserFailureReset, opErr("read", syscall.ECONNABORTED))
+	report.failure(adapter.UserFailureReset, opErr("read", syscall.ECONNABORTED), time.Now())
 	uf, _ := userFailures(s, "a")
 	assert.Empty(t, uf)
 }

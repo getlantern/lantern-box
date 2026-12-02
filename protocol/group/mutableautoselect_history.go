@@ -1,52 +1,15 @@
 package group
 
 import (
-	"maps"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
 	N "github.com/sagernet/sing/common/network"
 
 	"github.com/getlantern/lantern-box/adapter"
-)
-
-const (
-	defaultConsecutiveFailLimit     = 3
-	defaultSoftFailLimit            = 2
-	defaultUserFailureWindow        = 5 * time.Minute
-	defaultUserFailureDedupeWindow  = 45 * time.Second
-	defaultDataPlaneIdle            = 60 * time.Second
-	defaultDataPlaneProvedReadBytes = 4096
-	defaultMaxPersistedAge          = 15 * time.Minute
-	// Recovery requires a successful probe after this duration, not just elapsed time.
-	recoveryGateMinDuration = 5 * time.Minute
-	// switchPenaltyAltFactor is the ratio at which the best alternative
-	// is considered "much slower" than the candidate under evaluation.
-	// When best_alt_delay > self_delay * this factor, the demote rule
-	// requires twice as many failures before hard-demoting — switching
-	// the user from a fast member onto a much slower one should need
-	// more evidence than switching between two similar-latency members.
-	switchPenaltyAltFactor = 3
-	// consecutiveUserFailureLimit soft-demotes a member, and releases it as
-	// the selection, once its user traffic fails this many times in a row:
-	// each failure on a conn opened after the previous one, with no conn
-	// opened since then answering.
-	consecutiveUserFailureLimit = 2
-	// streakSwitchCooldown spaces releases for consecutive failures on one
-	// network. Two failures in a row also happen by chance on a member that
-	// mostly works, and releasing on each such pair walks the selection
-	// across working members; a member that hasn't answered since the last
-	// release is released at once, as a broken pick, and so is one whose
-	// probe fails once its streak reaches the limit, as it is down.
-	streakSwitchCooldown = 5 * time.Minute
-	// udpRetryWindow bounds the gap between the starts of consecutive failed
-	// UDP exchanges: an app recovering from a dead relay retries within
-	// seconds (a resolver's 5s timeout, WireGuard's 5s handshake retry),
-	// while a one-way periodic sender, like a WireGuard client's keepalive
-	// that its peer never answers, typically sends every 10s or more on a
-	// working relay.
-	udpRetryWindow = 7 * time.Second
+	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 )
 
 type historyParams struct {
@@ -68,13 +31,13 @@ func defaultHistoryParams() historyParams {
 // localHistory is the in-memory selection history for one server tag.
 //
 // The probe-outcome scalars (lastSuccessDelayMs, lastOutcomeAt,
-// consecutiveFailures) and the user-traffic userFailures window are
-// kept on separate tracks. A probe success never clears userFailures,
+// consecutiveFailures) and the user-traffic failure window are
+// kept on separate tracks. A probe success never clears the window,
 // so a censor that lets the probe URL through while dropping the
 // user's traffic shows up as healthy probe scalars alongside elevated
-// userFailures simultaneously — the anti-laundering signal.
+// user failures simultaneously — the anti-laundering signal.
 //
-// Failures age out of userFailures naturally on the next mutation,
+// Failures age out of the window naturally on the next mutation,
 // without depending on traffic being routed through the member, which
 // breaks the circular dependency where a hard-demoted candidate would
 // otherwise need a successful Read it could never get to recover.
@@ -87,35 +50,38 @@ type localHistory struct {
 	// up to maxFailureTimes; failures restored from storage have none.
 	// In-memory only.
 	failureTimes []time.Time
-	userFailures []adapter.UserFailure
+	// The window counts the user-traffic failures dedupe keeps, chosen in
+	// time order, that are within it. pending holds, in time order and
+	// before dedupe, those seen less than windowSettle before the window
+	// was last read or charged, and failures restored from storage until
+	// they settle. settled holds what dedupe kept of the rest, which no
+	// report can precede or withdraw; lastKept is when the latest of those
+	// was seen, even once it leaves the window, and settledThrough when the
+	// latest settled failure was. dedupe is the dedupe window last charged
+	// with.
+	pending        []windowFailure
+	settled        []windowFailure
+	lastKept       time.Time
+	settledThrough time.Time
+	dedupe         time.Duration
 	// In-memory only; zero means no recovery gate.
 	recoveryGateStartedAt time.Time
-	// streaks holds each network's consecutive user-traffic failures.
-	// In-memory only.
-	streaks [2]failureStreak
-	// udpAnswered maps a UDP destination, and tcpAnswered a TCP one's
-	// destKey, to when a handle or conn to it last answered through this
-	// member, each keeping about the most recent maxAnsweredDestinations.
-	// In-memory only.
-	udpAnswered map[string]time.Time
-	tcpAnswered map[uint64]time.Time
-	// udpInherited holds the destinations that answered through the UDP
-	// selection this member last replaced, so one failing through this
-	// member as well is its failure too. They aren't passed on again, which
-	// bounds how far a destination that died moves the selection.
-	// In-memory only.
-	udpInherited map[string]time.Time
 }
+
+// windowFailure is a failure in a member's window, with the network it was
+// charged on, or noNet for one restored from storage or charged without
+// one, which no answer withdraws. A TCP one with silentFrom set, when a Silent
+// failure's conn began waiting, is also withdrawn by an answer on an attempt
+// begun after it.
+type windowFailure struct {
+	adapter.UserFailure
+	net        int8
+	silentFrom time.Time
+}
+
+const noNet = -1
 
 func newLocalHistory() *localHistory { return &localHistory{} }
-
-func (h *localHistory) recordProbe(success bool, delayMs uint32, now time.Time) {
-	if success {
-		h.recordProbeSuccess(delayMs, now)
-	} else {
-		h.recordProbeFailure(now)
-	}
-}
 
 // recordProbeSuccess updates the probe scalars on a successful probe.
 // delayMs has already been clamped to ≥1 ms by the caller so the
@@ -182,309 +148,146 @@ func (h *localHistory) startRecoveryGate(now time.Time) {
 	h.recoveryGateStartedAt = now
 }
 
-// addUserFailure records the failure of a conn on network opened at opened
-// in that network's failure streak, then appends it to the window and prunes
-// entries older than window in place. A data-plane stall and a dial error each
-// count as one failure; hard demotion requires three in the window. A zero
-// opened means the conn's age is unknown.
+// chargeUserFailure adds failure to the window and prunes entries older than
+// window in place. A data-plane stall and a dial error each count as one
+// failure; hard demotion requires three in the window.
 //
-// dedupe collapses bursts to a single failure: if the most recent
-// entry is newer than dedupe, the append is dropped. A single broken
-// outbound with many idle conns hitting their stall timer in sequence
-// would otherwise inflate the count out of proportion to the event.
-// The dedupe window spans kinds so a dial error immediately followed by
-// a stall on the retry counts once, matching the one-event intent.
-// Returns true if the failure was appended.
-func (h *localHistory) addUserFailure(failure adapter.UserFailure, network streakNet, opened time.Time, window, dedupe time.Duration) bool {
-	h.addUnanswered(network, failure.At, opened, window)
-	return h.addWindowFailure(failure, window, dedupe)
-}
-
-// addWindowFailure is addUserFailure without the failure streak.
-func (h *localHistory) addWindowFailure(failure adapter.UserFailure, window, dedupe time.Duration) bool {
+// dedupe collapses bursts to a single failure: the window counts a failure
+// only if it came at least dedupe after the last one it counts. A single
+// broken outbound with many idle conns hitting their stall timer in sequence
+// would otherwise inflate the count out of proportion to the event. The
+// dedupe window spans kinds so a dial error immediately followed by a stall
+// on the retry counts once, matching the one-event intent. An answer on n,
+// the network failure was charged on, can withdraw it.
+//
+// It reports whether the count went up, and whether the failures the window
+// keeps changed: one seen less than dedupe before a kept failure is kept in
+// its place, without raising the count.
+func (h *localHistory) chargeUserFailure(failure windowFailure, window, dedupe time.Duration) (raised, changed bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if dedupe > 0 && len(h.userFailures) > 0 {
-		last := h.userFailures[len(h.userFailures)-1]
-		if failure.At.Sub(last.At) < dedupe {
-			return false
+	h.dedupe = dedupe
+	latest := failure.At
+	if n := len(h.pending); n > 0 && h.pending[n-1].At.After(latest) {
+		latest = h.pending[n-1].At
+	}
+	h.settleLocked(latest, window)
+	if failure.At.Before(h.settledThrough) {
+		return false, false
+	}
+	before := h.keptLocked(latest, window)
+	i, _ := slices.BinarySearchFunc(h.pending, failure, func(a, b windowFailure) int { return a.At.Compare(b.At) })
+	h.pending = slices.Insert(h.pending, i, failure)
+	after := h.keptLocked(latest, window)
+	return len(after) > len(before), !slices.Equal(after, before)
+}
+
+// windowSettle is how long after it was seen a failure can still be preceded
+// by one charged late, or withdrawn by an answer reported late: each is
+// reported at most reportLateness after it was seen, and an answer withdraws
+// only failures seen less than reportLateness before it.
+const windowSettle = 2 * reportLateness
+
+// maxUserFailures bounds the pending failures, the oldest settling early
+// past it: only a member charged this often within windowSettle can see a
+// failure charged late dropped, or one an answer would withdraw stay.
+const maxUserFailures = 256
+
+// settleLocked settles the pending failures seen more than windowSettle
+// before now, and the oldest past maxUserFailures, then drops the settled
+// ones older than window at now.
+func (h *localHistory) settleLocked(now time.Time, window time.Duration) {
+	k := 0
+	for k < len(h.pending) && (h.pending[k].At.Before(now.Add(-windowSettle)) || len(h.pending)-k > maxUserFailures) {
+		f := h.pending[k]
+		if h.lastKept.IsZero() || f.At.Sub(h.lastKept) >= h.dedupe {
+			h.settled = append(h.settled, f)
+			h.lastKept = f.At
+		}
+		h.settledThrough = f.At
+		k++
+	}
+	h.pending = slices.Delete(h.pending, 0, k)
+	h.settled = pruneWindow(h.settled, now, window)
+}
+
+// keptLocked returns the failures the window keeps at now, in time order.
+func (h *localHistory) keptLocked(now time.Time, window time.Duration) []adapter.UserFailure {
+	var kept []adapter.UserFailure
+	h.forEachKeptLocked(now, window, func(f adapter.UserFailure) { kept = append(kept, f) })
+	return kept
+}
+
+// forEachKeptLocked settles the window at now and calls fn with each failure
+// it keeps, in time order: the settled ones, then those of pending at least
+// dedupe after the last kept, if within window.
+func (h *localHistory) forEachKeptLocked(now time.Time, window time.Duration, fn func(adapter.UserFailure)) {
+	h.settleLocked(now, window)
+	for _, f := range h.settled {
+		fn(f.UserFailure)
+	}
+	last := h.lastKept
+	for _, f := range h.pending {
+		if !last.IsZero() && f.At.Sub(last) < h.dedupe {
+			continue
+		}
+		last = f.At
+		if window <= 0 || ledger.AgeWithin(now, f.At, window) {
+			fn(f.UserFailure)
 		}
 	}
-	h.userFailures = pruneUserFailures(append(h.userFailures, failure), failure.At, window)
-	return true
 }
 
-// addUnanswered records, in network's failure streak only, a conn opened at
-// opened that went unanswered. Alone it is as likely a caller abandoning a
-// request as a failing path, so it never enters the failure window.
-func (h *localHistory) addUnanswered(network streakNet, at, opened time.Time, window time.Duration) {
+// withdrawServed withdraws the failures on network n that an answer on n at
+// at shows the member served after: those seen less than reportLateness
+// before at, as a failure can be charged no later than that and the answer would
+// have kept it out, and before at on UDP, or before started, its attempt's
+// start, on TCP, or with a silentFrom before started. It reports whether
+// any was withdrawn.
+func (h *localHistory) withdrawServed(at, started time.Time, n ledger.Net) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.streaks[network].extend(at, opened, window, network.retryWindow())
-}
-
-// noteUserResponse records that a conn on network to dest, opened at opened,
-// answered at at. A TCP answer ends the TCP streak only if the conn was
-// opened after the streak's latest failure: a path can keep established flows
-// alive while failing every new one. Any UDP answer ends the UDP streak, so a
-// slow destination's late reply cancels its own unanswered report.
-func (h *localHistory) noteUserResponse(network streakNet, dest string, opened, at time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	st := &h.streaks[network]
-	// Answers can be reported out of order.
-	if at.After(st.lastAnswerAt) {
-		st.lastAnswerAt = at
+	before := len(h.pending)
+	served := started
+	if n == ledger.UDP {
+		served = at
 	}
-	if opened.After(st.answeredOpened) {
-		st.answeredOpened = opened
+	from := at.Add(-reportLateness)
+	h.pending = slices.DeleteFunc(h.pending, func(f windowFailure) bool {
+		return f.net == int8(n) && !f.At.Before(from) &&
+			(f.At.Before(served) || !f.silentFrom.IsZero() && started.After(f.silentFrom))
+	})
+	return len(h.pending) != before
+}
+
+// pruneWindow drops from failures, in time order, those older than window at
+// now; a window of zero or less keeps them all.
+func pruneWindow(failures []windowFailure, now time.Time, window time.Duration) []windowFailure {
+	if window <= 0 {
+		return failures
 	}
-	if network == streakUDP || opened.After(st.at) {
-		st.count = 0
+	firstLive := slices.IndexFunc(failures, func(f windowFailure) bool { return ledger.AgeWithin(now, f.At, window) })
+	if firstLive < 0 {
+		return failures[:0]
 	}
-	if network == streakUDP && dest != "" {
-		h.udpAnswered = noteAnswered(h.udpAnswered, dest, at)
-	}
+	return slices.Delete(failures, 0, firstLive)
 }
 
-// noteTCPAnswered records that a TCP conn to the destination with destKey key
-// answered at at.
-func (h *localHistory) noteTCPAnswered(key uint64, at time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.tcpAnswered = noteAnswered(h.tcpAnswered, key, at)
-}
-
-// maxAnsweredDestinations bounds the destinations a member remembers per
-// network.
-const maxAnsweredDestinations = 64
-
-// noteAnswered records in answered, made if nil, that dest answered at at.
-// When answered holds maxAnsweredDestinations and dest is new, its oldest
-// entry goes first.
-func noteAnswered[K comparable](answered map[K]time.Time, dest K, at time.Time) map[K]time.Time {
-	if answered == nil {
-		answered = make(map[K]time.Time)
-	}
-	if _, ok := answered[dest]; !ok && len(answered) >= maxAnsweredDestinations {
-		var oldest K
-		var oldestAt time.Time
-		found := false
-		for d, t := range answered {
-			if !found || t.Before(oldestAt) {
-				oldest, oldestAt, found = d, t, true
-			}
-		}
-		delete(answered, oldest)
-	}
-	answered[dest] = at
-	return answered
-}
-
-// tcpDestAnswered reports whether a TCP conn to the destination with destKey
-// key has answered through the member.
-func (h *localHistory) tcpDestAnswered(key uint64) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	_, ok := h.tcpAnswered[key]
-	return ok
-}
-
-// udpDestAnswered reports whether a UDP handle to dest has answered through
-// this member. It has no age limit: a relay that dies after UDP has been
-// quiet for a while must still be detectable.
-func (h *localHistory) udpDestAnswered(dest string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	_, ok := h.udpAnswered[dest]
-	_, inherited := h.udpInherited[dest]
-	return ok || inherited
-}
-
-// inheritUDPDestinations replaces h's inherited destinations with those that
-// answered through from itself.
-func (h *localHistory) inheritUDPDestinations(from *localHistory) {
-	from.mu.Lock()
-	dests := maps.Clone(from.udpAnswered)
-	from.mu.Unlock()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.udpInherited = dests
-}
-
-func (h *localHistory) streakCount(network streakNet, now time.Time, window time.Duration) uint32 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.streaks[network].live(now, window)
-}
-
-func (h *localHistory) streakCounts(now time.Time, window time.Duration) (counts [2]uint32) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for i := range h.streaks {
-		counts[i] = h.streaks[i].live(now, window)
-	}
-	return counts
-}
-
-func (h *localHistory) clearStreak(network streakNet) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.streaks[network].count, h.streaks[network].limitAt = 0, time.Time{}
-}
-
-func (h *localHistory) clearStreaks() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for i := range h.streaks {
-		h.streaks[i].count, h.streaks[i].limitAt = 0, time.Time{}
-	}
-}
-
-// clearStreakBefore clears network's streak if its latest failure came
-// before t.
-func (h *localHistory) clearStreakBefore(network streakNet, t time.Time) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.streaks[network].at.Before(t) {
-		h.streaks[network].count, h.streaks[network].limitAt = 0, time.Time{}
-	}
-}
-
-// failedSinceAnswer reports whether network's streak reached
-// consecutiveUserFailureLimit with no answer since, its latest failure
-// within window of now, though a failure since may have started it over: a
-// member whose streak ran out on a conn opened too long after the one before
-// it still hasn't served.
-func (h *localHistory) failedSinceAnswer(network streakNet, now time.Time, window time.Duration) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	st := h.streaks[network]
-	return !st.limitAt.IsZero() && !st.lastAnswerAt.After(st.limitAt) && st.count > 0 && ageWithin(now, st.at, window)
-}
-
-// limitReachedAt returns when network's streak live at now reached
-// consecutiveUserFailureLimit, or zero if it hasn't.
-func (h *localHistory) limitReachedAt(network streakNet, now time.Time, window time.Duration) time.Time {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	st := h.streaks[network]
-	if st.live(now, window) < consecutiveUserFailureLimit {
-		return time.Time{}
-	}
-	return st.limitAt
-}
-
-// liveStreak returns a copy of network's streak, and whether it is live at
-// now.
-func (h *localHistory) liveStreak(network streakNet, now time.Time, window time.Duration) (failureStreak, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	st := h.streaks[network]
-	return st, st.live(now, window) > 0
-}
-
-// answeredLater reports whether a conn on network that opened after opened
-// has had an answer.
-func (h *localHistory) answeredLater(network streakNet, opened time.Time) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.streaks[network].answeredOpened.After(opened)
-}
-
-func (h *localHistory) answeredSince(network streakNet, t time.Time) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.streaks[network].lastAnswerAt.After(t)
-}
-
-// streakNet indexes a member's per-network failure streaks. A member's UDP
-// relay can fail while its TCP path works, and the reverse, so evidence on
-// one network never moves the other's selection.
-type streakNet uint8
-
-const (
-	streakTCP streakNet = iota
-	streakUDP
-)
-
-// retryWindow is how soon after the start of the previous failed exchange
-// on network a failed exchange must start to extend the streak, or zero for
-// no bound.
-func (n streakNet) retryWindow() time.Duration {
-	if n == streakUDP {
-		return udpRetryWindow
-	}
-	return 0
-}
-
-func streakNetFor(network string) streakNet {
+// streakNetFor returns the network a member's evidence and selection on
+// network are kept for: evidence on one network never moves the other's
+// selection.
+func streakNetFor(network string) ledger.Net {
 	if network == N.NetworkUDP {
-		return streakUDP
+		return ledger.UDP
 	}
-	return streakTCP
-}
-
-// failureStreak counts one network's consecutive user-traffic failures on a
-// member.
-type failureStreak struct {
-	count uint32
-	// at is the latest failure's time and opened its conn's or exchange's
-	// start; firstAt is the first failure's time and started its conn's or
-	// exchange's start, and limitAt when count reached
-	// consecutiveUserFailureLimit.
-	at, opened, firstAt, started, limitAt time.Time
-	lastAnswerAt                          time.Time
-	// answeredOpened is when the newest conn or exchange that got an answer
-	// opened.
-	answeredOpened time.Time
-}
-
-// extend counts a failure at at, on a conn opened at opened. A failure
-// extends a live streak only if its conn was opened after the streak's latest
-// failure, and, with a non-zero retryWindow, within retryWindow of that
-// failure's conn opening; one on an older conn is part of the same event, and
-// one opened later starts a new streak. A streak ends once window passes
-// without a failure.
-func (st *failureStreak) extend(at, opened time.Time, window, retryWindow time.Duration) {
-	switch {
-	case st.live(at, window) == 0:
-		st.count, st.firstAt, st.started, st.limitAt = 1, at, opened, time.Time{}
-	case opened.IsZero() || !opened.After(st.at):
-		return
-	case retryWindow > 0 && opened.Sub(st.opened) > retryWindow:
-		st.count, st.firstAt, st.started = 1, at, opened
-	default:
-		st.count++
-	}
-	st.at, st.opened = at, opened
-	if st.count == consecutiveUserFailureLimit {
-		st.limitAt = at
-	}
-}
-
-func (st *failureStreak) live(now time.Time, window time.Duration) uint32 {
-	if st.count == 0 || !ageWithin(now, st.at, window) {
-		return 0
-	}
-	return st.count
-}
-
-// userFailureCount returns the number of user-traffic failures inside
-// the sliding window relative to now. Stale entries are pruned in
-// place so the count reflects only the live window.
-func (h *localHistory) userFailureCount(now time.Time, window time.Duration) uint32 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.userFailures = pruneUserFailures(h.userFailures, now, window)
-	return uint32(len(h.userFailures))
+	return ledger.TCP
 }
 
 func (h *localHistory) snapshot(now time.Time, window time.Duration) (lastDelay uint32, consec uint32, userFails int, gated bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.userFailures = pruneUserFailures(h.userFailures, now, window)
-	return h.lastSuccessDelayMs, h.consecutiveFailures, len(h.userFailures), !h.recoveryGateStartedAt.IsZero()
+	h.forEachKeptLocked(now, window, func(adapter.UserFailure) { userFails++ })
+	return h.lastSuccessDelayMs, h.consecutiveFailures, userFails, !h.recoveryGateStartedAt.IsZero()
 }
 
 // toTagHistory snapshots the localHistory into adapter.TagHistory form.
@@ -496,8 +299,8 @@ func (h *localHistory) snapshot(now time.Time, window time.Duration) (lastDelay 
 func (h *localHistory) toTagHistory(updatedAt time.Time, p historyParams) *adapter.TagHistory {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.userFailures = pruneUserFailures(h.userFailures, updatedAt, p.userFailureWindow)
-	hard, _, _ := demoted(h.consecutiveFailures, uint32(len(h.userFailures)), 0, 0, p)
+	kept := h.keptLocked(updatedAt, p.userFailureWindow)
+	hard, _, _ := demoted(h.consecutiveFailures, uint32(len(kept)), 0, 0, p)
 	out := &adapter.TagHistory{
 		LastSuccessDelayMs:  h.lastSuccessDelayMs,
 		LastOutcomeAt:       h.lastOutcomeAt,
@@ -505,65 +308,34 @@ func (h *localHistory) toTagHistory(updatedAt time.Time, p historyParams) *adapt
 		HardDemoted:         hard,
 		UpdatedAt:           updatedAt,
 	}
-	if len(h.userFailures) > 0 {
-		out.UserFailures = make([]adapter.UserFailure, len(h.userFailures))
-		copy(out.UserFailures, h.userFailures)
-	}
+	out.UserFailures = kept
 	return out
 }
 
-// pruneUserFailures returns the subset of failures whose age is within
-// window. Ages are clamped to zero to tolerate clock skew between
-// cached entries and now. failures must be sorted by At ascending.
-func pruneUserFailures(failures []adapter.UserFailure, now time.Time, window time.Duration) []adapter.UserFailure {
-	if len(failures) == 0 {
-		return nil
-	}
-	if window <= 0 {
-		// window<=0 disables aging — keep what we have.
-		return failures
-	}
-	firstLive := slices.IndexFunc(failures, func(f adapter.UserFailure) bool {
-		return ageWithin(now, f.At, window)
-	})
-	switch firstLive {
-	case 0:
-		return failures
-	case -1:
-		return nil
-	default:
-		copy(failures, failures[firstLive:])
-		return failures[:len(failures)-firstLive]
-	}
-}
-
 // countUserFailuresInWindow returns the number of entries whose age is
-// within window without allocating. Use on the read-only rank hot path
-// where pruneUserFailures' in-place mutation isn't needed.
+// within window without allocating.
 func countUserFailuresInWindow(failures []adapter.UserFailure, now time.Time, window time.Duration) uint32 {
 	if window <= 0 {
 		return uint32(len(failures))
 	}
 	var n uint32
 	for _, f := range failures {
-		if ageWithin(now, f.At, window) {
+		if ledger.AgeWithin(now, f.At, window) {
 			n++
 		}
 	}
 	return n
 }
 
-// ageWithin reports whether t is within window of now. Negative ages
-// (cached entries with future timestamps from clock skew) clamp to 0
-// so they still count as "in window."
-func ageWithin(now, t time.Time, window time.Duration) bool {
-	return max(0, now.Sub(t)) < window
+// seedExpired reports whether t, a persisted snapshot, is older than maxAge
+// at now: it describes a member as it was too long ago to seed it. One with
+// no UpdatedAt never is.
+func seedExpired(t *adapter.TagHistory, now time.Time, maxAge time.Duration) bool {
+	return !t.UpdatedAt.IsZero() && now.Sub(t.UpdatedAt) > maxAge
 }
 
-// hydrateLocalHistory rebuilds a localHistory from a persisted snapshot.
-// Caller has already filtered out entries older than maxPersistedAge
-// (the cutoff lives in the group, not here, so a future change to the
-// cutoff source doesn't require touching hydrate).
+// hydrateLocalHistory rebuilds a localHistory from t, a persisted snapshot
+// that isn't seedExpired.
 func hydrateLocalHistory(t *adapter.TagHistory, now time.Time, window time.Duration) *localHistory {
 	h := newLocalHistory()
 	if t == nil {
@@ -572,15 +344,11 @@ func hydrateLocalHistory(t *adapter.TagHistory, now time.Time, window time.Durat
 	h.lastSuccessDelayMs = t.LastSuccessDelayMs
 	h.lastOutcomeAt = t.LastOutcomeAt
 	h.consecutiveFailures = t.ConsecutiveFailures
-	if len(t.UserFailures) > 0 {
-		// ensure the slice is sorted by At ascending
-		slices.SortFunc(t.UserFailures, func(a, b adapter.UserFailure) int {
-			return a.At.Compare(b.At)
-		})
-		copies := make([]adapter.UserFailure, len(t.UserFailures))
-		copy(copies, t.UserFailures)
-		h.userFailures = pruneUserFailures(copies, now, window)
+	for _, f := range t.UserFailures {
+		h.pending = append(h.pending, windowFailure{UserFailure: f, net: noNet})
 	}
+	slices.SortFunc(h.pending, func(a, b windowFailure) int { return a.At.Compare(b.At) })
+	h.pending = pruneWindow(h.pending, now, window)
 	return h
 }
 
@@ -605,4 +373,75 @@ func demoted(consec, userFailsInWindow, selfMs, bestAltMs uint32, p historyParam
 		return false, true, boosted
 	}
 	return false, false, boosted
+}
+
+// hydrateHistoryLocked seeds tag's in-memory history from its persisted
+// snapshot, unless it has one already; a snapshot older than
+// cfg.maxPersistedAge is deleted instead.
+func (s *MutableAutoSelect) hydrateHistoryLocked(tag string) {
+	if _, ok := s.histories[tag]; ok {
+		return
+	}
+	if s.history == nil {
+		return
+	}
+	snap := s.history.Load(tag)
+	if snap == nil {
+		return
+	}
+	now := time.Now()
+	if seedExpired(snap, now, s.cfg.maxPersistedAge) {
+		// Drop it from the store too so a later All() doesn't surface it.
+		s.history.Delete(tag)
+		return
+	}
+	h := hydrateLocalHistory(snap, now, s.hist.userFailureWindow)
+	s.histories[tag] = h
+	age := "unknown"
+	if !snap.UpdatedAt.IsZero() {
+		age = now.Sub(snap.UpdatedAt).Round(time.Second).String()
+	}
+	s.logger.Debug("history seed: tag=" + tag + " delay=" + delayText(snap.LastSuccessDelayMs) +
+		" consecutive_failures=" + strconv.FormatUint(uint64(snap.ConsecutiveFailures), 10) +
+		" user_failures=" + strconv.Itoa(len(h.pending)) + " age=" + age)
+}
+
+// delayText is a delay in milliseconds for a log line, where 0 means never
+// measured.
+func delayText(ms uint32) string {
+	if ms == 0 {
+		return "unmeasured"
+	}
+	return strconv.FormatUint(uint64(ms), 10) + "ms"
+}
+
+// historyForLocked returns the history for tag, creating an empty one if
+// none exists. Use only on the write path; read-only callers must use
+// peekHistoryLocked so ranking a never-probed tag doesn't litter the map.
+func (s *MutableAutoSelect) historyForLocked(tag string) *localHistory {
+	h, ok := s.histories[tag]
+	if !ok {
+		h = newLocalHistory()
+		s.histories[tag] = h
+	}
+	return h
+}
+
+func (s *MutableAutoSelect) peekHistoryLocked(tag string) (*localHistory, bool) {
+	h, ok := s.histories[tag]
+	return h, ok
+}
+
+// mutateHistoryLocked applies fn to tag's history and persists the result
+// when fn reports a change.
+func (s *MutableAutoSelect) mutateHistoryLocked(tag string, fn func(*localHistory, time.Time) bool) bool {
+	h := s.historyForLocked(tag)
+	now := time.Now()
+	if !fn(h, now) {
+		return false
+	}
+	if s.history != nil {
+		s.history.Store(tag, h.toTagHistory(now, s.hist))
+	}
+	return true
 }

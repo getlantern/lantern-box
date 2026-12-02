@@ -592,7 +592,7 @@ type hedgeStream struct {
 func newHedgeStream(h *Hedge, ctx context.Context, key hedgeKey, network string, dest M.Socksaddr, first net.Conn, stats *hedgeStats) *hedgeStream {
 	s := &hedgeStream{}
 	s.init(h, ctx, key, network, dest, stats)
-	w := newDataPlaneStream(first, defaultDataPlaneIdle, defaultDataPlaneProvedReadBytes, dataPlaneHooks{
+	w := newDataPlaneStream(first, defaultDataPlaneIdle, defaultDataPlaneProvedReadBytes, failureHooks{
 		onFailure: func(kind lAdapter.UserFailureKind, _ error) { s.firstFailed(kind, s.move) },
 		onReset:   s.noteReset,
 	})
@@ -952,7 +952,7 @@ func newHedgePacket(h *Hedge, ctx context.Context, key hedgeKey, dest M.Socksadd
 	// The filter sits under the watchdog, so a decoy's Version Negotiation
 	// neither commits the connection nor counts as First's reply.
 	filtered := &vnFilter{PacketConn: first, ours: p.ownsCID}
-	w := newDataPlanePacket(filtered, defaultDataPlaneIdle, defaultDataPlaneProvedReadBytes, dataPlaneHooks{
+	w := newDataPlanePacket(filtered, defaultDataPlaneIdle, defaultDataPlaneProvedReadBytes, failureHooks{
 		onFailure: func(kind lAdapter.UserFailureKind, _ error) { p.firstFailed(kind, p.move) },
 		onReset:   p.noteReset,
 	})

@@ -3,6 +3,8 @@ package group
 import (
 	"context"
 	"errors"
+	"slices"
+	"strconv"
 	"time"
 
 	A "github.com/sagernet/sing-box/adapter"
@@ -11,6 +13,7 @@ import (
 	"github.com/sagernet/sing/service/pause"
 
 	"github.com/getlantern/lantern-box/internal/probe"
+	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 )
 
 // Probe scheduling, all under s.access:
@@ -60,7 +63,10 @@ type memberProbeState struct {
 	// membershipID changes when a tag is removed and re-added, so attempts and
 	// waiters from the earlier membership are rejected.
 	membershipID uint64
-	need         probeNeed
+	// evidence is what the group's book holds on this membership, once
+	// looked up.
+	evidence *ledger.Member
+	need     probeNeed
 	// confirmationPending waits for an attempt sequenced after confirmSequence;
 	// two failed ones in a row may switch TCP selection to replacement.
 	confirmationPending bool
@@ -169,11 +175,8 @@ func (s *MutableAutoSelect) requestProbesLocked(tags []string, need probeNeed, o
 }
 
 func (s *MutableAutoSelect) hasFreshProbeOutcomeLocked(tag string, now time.Time) bool {
-	state := s.probeMembers[tag]
-	if state == nil || state.outcome == nil {
-		return false
-	}
-	return now.Sub(state.outcome.completed) < probeFreshnessWindow && s.outcomeCurrentLocked(tag, state.outcome)
+	o := s.currentOutcomeLocked(tag)
+	return o != nil && now.Sub(o.completed) < probeFreshnessWindow
 }
 
 // scopeCurrentLocked reports whether a probe of tag against url in generation
@@ -185,6 +188,55 @@ func (s *MutableAutoSelect) scopeCurrentLocked(tag, url string, generation uint6
 
 func (s *MutableAutoSelect) outcomeCurrentLocked(tag string, outcome *probeOutcome) bool {
 	return s.scopeCurrentLocked(tag, outcome.url, outcome.generation, outcome.lastResort)
+}
+
+// currentOutcomeLocked returns tag's latest probe outcome if it is current
+// (outcomeCurrentLocked), or else nil.
+func (s *MutableAutoSelect) currentOutcomeLocked(tag string) *probeOutcome {
+	if state := s.probeMembers[tag]; state != nil && state.outcome != nil && s.outcomeCurrentLocked(tag, state.outcome) {
+		return state.outcome
+	}
+	return nil
+}
+
+// latestProbeFailedLocked reports whether tag's latest current probe failed,
+// even when an outage suspicion forgave the failure so it doesn't demote tag.
+func (s *MutableAutoSelect) latestProbeFailedLocked(tag string) bool {
+	return s.latestProbeFailedOfLocked(tag, s.probeMembers[tag])
+}
+
+// latestProbeFailedOfLocked is latestProbeFailedLocked for tag's probe state
+// state.
+func (s *MutableAutoSelect) latestProbeFailedOfLocked(tag string, state *memberProbeState) bool {
+	return state != nil && state.outcome != nil && !state.outcome.success && s.outcomeCurrentLocked(tag, state.outcome)
+}
+
+// passedSinceLocked reports whether tag's latest probe passed and completed
+// no earlier than since; a zero since sets no bound.
+func (s *MutableAutoSelect) passedSinceLocked(tag string, since time.Time) bool {
+	if since.IsZero() {
+		return true
+	}
+	o := s.currentOutcomeLocked(tag)
+	return o != nil && o.success && !o.completed.Before(since)
+}
+
+// passedStartedSinceLocked reports whether tag's latest probe passed and
+// started no earlier than since, so it tested the network as it was from
+// since on.
+func (s *MutableAutoSelect) passedStartedSinceLocked(tag string, since time.Time) bool {
+	o := s.currentOutcomeLocked(tag)
+	return o != nil && o.success && !o.started.Before(since)
+}
+
+// probedBeforeLocked reports whether tag's latest probe started before t,
+// or it has none; a zero t is before every probe.
+func (s *MutableAutoSelect) probedBeforeLocked(tag string, t time.Time) bool {
+	if t.IsZero() {
+		return false
+	}
+	state := s.probeMembers[tag]
+	return state == nil || state.outcome == nil || state.outcome.started.Before(t)
 }
 
 func (s *MutableAutoSelect) sameMembershipLocked(tag string, membershipID uint64) bool {
@@ -376,7 +428,7 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 			// which rechecks a mixed picture.
 			replacementFailed := s.replacementFailedSinceLocked(attempt.tag, first)
 			named := replacement != "" && s.eligibleReplacementLocked(time.Now(), replacement) &&
-				s.answeredSinceLocked(replacement, first) && !replacementFailed
+				s.answeredSinceOnLocked(replacement, N.NetworkTCP, first) && !replacementFailed
 			if !named || !s.trySwitchAfterConfirmedFailureLocked(attempt.tag, replacement, first) {
 				p := &s.pendingConfirmedFailure
 				p.tag, p.since, p.at = attempt.tag, first, outcome.completed
@@ -409,10 +461,13 @@ func (s *MutableAutoSelect) recordProbeOutcomeLocked(tag string, outcome *probeO
 	s.probeMembers[tag].outcome = outcome
 	forgiven := !outcome.success && s.startedInOutageLocked(outcome.started)
 	s.mutateHistoryLocked(tag, func(h *localHistory, now time.Time) bool {
-		if forgiven {
+		switch {
+		case forgiven:
 			h.recordForgivenProbeFailure(now)
-		} else {
-			h.recordProbe(outcome.success, outcome.delayMs, now)
+		case outcome.success:
+			h.recordProbeSuccess(outcome.delayMs, now)
+		default:
+			h.recordProbeFailure(now)
 		}
 		return true
 	})
@@ -599,9 +654,9 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 		}
 	}
 	if waiter.source == "ladder" {
-		s.logger.Info("ladder complete: reachable=", reachable)
+		s.logger.Info("ladder complete: reachable=" + strconv.Itoa(reachable))
 	} else {
-		s.logger.Debug(waiter.source, " complete: reachable=", reachable)
+		s.logger.Debug(waiter.source + " complete: reachable=" + strconv.Itoa(reachable))
 	}
 	if reachable == 0 {
 		s.logger.Warn(waiter.source, " exhausted: no candidate succeeded")
@@ -712,11 +767,6 @@ func (s *MutableAutoSelect) URLTest(ctx context.Context) (map[string]uint16, err
 	return results, nil
 }
 
-// earlyConfirmCooldown spaces early confirmations of one member: a member
-// that failed is moved off within one, and repeating them on a member that
-// passed, or through an outage, only adds probes and probe failures.
-const earlyConfirmCooldown = 30 * time.Second
-
 // requestEarlyConfirmation confirms origin's member, the TCP selection, when
 // its traffic is slow to be answered: unless a confirmation of it is running
 // or concluded within earlyConfirmCooldown.
@@ -736,12 +786,8 @@ func (s *MutableAutoSelect) requestEarlyConfirmation(origin connOrigin) {
 	s.requestFailureConfirmationLocked(tag, "", origin.generation)
 }
 
-// confirmStrikeWindow bounds the gap between the two consecutive failed
-// confirmations that switch TCP selection.
-const confirmStrikeWindow = 30 * time.Second
-
 // rearmConfirmationLocked confirms tag again after a failed confirmation,
-// while tag is still the TCP selection. Caller must hold s.access.
+// while tag is still the TCP selection.
 func (s *MutableAutoSelect) rearmConfirmationLocked(tag, replacement string) {
 	state := s.probeMembers[tag]
 	if s.selected(N.NetworkTCP) != tag || s.outageSuspectedLocked() {
@@ -762,7 +808,7 @@ const maxReplacementProbes = 3
 
 // probeTCPReplacementsLocked probes the highest-ranked members TCP selection
 // would move to from tag that have no probe outcome since since, and reports
-// whether there were any. Caller must hold s.access.
+// whether there were any.
 func (s *MutableAutoSelect) probeTCPReplacementsLocked(tag string, since time.Time) bool {
 	var tags []string
 	for _, c := range s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag) {
@@ -778,8 +824,7 @@ func (s *MutableAutoSelect) probeTCPReplacementsLocked(tag string, since time.Ti
 	return len(tags) > 0
 }
 
-// forceProbesLocked probes tags now, if there are any. Caller must hold
-// s.access.
+// forceProbesLocked probes tags now, if there are any.
 func (s *MutableAutoSelect) forceProbesLocked(tags ...string) {
 	// requestProbesLocked reads nil as every member.
 	if len(tags) == 0 {
@@ -787,24 +832,6 @@ func (s *MutableAutoSelect) forceProbesLocked(tags ...string) {
 	}
 	s.requestProbesLocked(tags, probeForced, false)
 	s.dispatchProbesLocked()
-}
-
-// failureSettle is how long a failure that may be the device's own waits
-// before it is charged: a device losing its network tears down its members'
-// transports up to a second before sing-box pauses the network.
-const failureSettle = 3 * time.Second
-
-// afterSettle runs charge once failureSettle has passed. settled, called with
-// s.access held, reports whether the device and network have not paused since
-// afterSettle was called; charge records nothing unless it does. A failure
-// from an earlier network is dropped when charged, as any is.
-func (s *MutableAutoSelect) afterSettle(charge func(settled func() bool)) {
-	s.access.Lock()
-	epoch := s.pauseEpoch
-	s.access.Unlock()
-	time.AfterFunc(failureSettle, func() {
-		charge(func() bool { return s.pauseEpoch == epoch })
-	})
 }
 
 // confirmDestinationFailure confirms origin's member, the TCP selection,
@@ -831,8 +858,7 @@ func (s *MutableAutoSelect) requestFailureConfirmation(origin connOrigin, replac
 	}
 }
 
-// requestFailureConfirmationLocked is requestFailureConfirmation for tag,
-// with s.access held.
+// requestFailureConfirmationLocked is requestFailureConfirmation for tag.
 func (s *MutableAutoSelect) requestFailureConfirmationLocked(tag, replacement string, generation uint64) {
 	if s.isClosed() || s.paused() || !s.matchesGenerationLocked(generation) || s.selected(N.NetworkTCP) != tag ||
 		s.outageSuspectedLocked() {
@@ -872,7 +898,7 @@ func (s *MutableAutoSelect) registerProbePauseCallback() {
 	// The manager reports transitions only, not a pause already under way.
 	if pm.IsDevicePaused() || pm.IsNetworkPaused() {
 		s.access.Lock()
-		s.pausedSince = time.Now()
+		s.evidenceLocked().NewEra(time.Now())
 		s.access.Unlock()
 	}
 }
@@ -897,29 +923,39 @@ func (s *MutableAutoSelect) onProbePause(event int) {
 	switch event {
 	case pause.EventDevicePaused, pause.EventNetworkPause:
 		s.pauseEpoch++
-		s.pausedSince = time.Now()
 		s.cancelProbesLocked(false)
 		// Probes are canceled unrecorded, and probes after the pause say
 		// nothing about failures before it.
 		s.resetConfirmationsLocked()
+		// Nor do conns after it, which may fail as the network comes back:
+		// a failure on each side mustn't add up to a release or a trial,
+		// nor trials before it hold back ones after.
+		s.evidenceLocked().NewEra(time.Now())
+		for i := range s.selections {
+			s.selections[i].trials.lastAt = time.Time{}
+		}
 		if s.periodicTimer != nil {
 			s.periodicTimer.Stop()
 			s.periodicTimer = nil
 		}
+		s.logger.Debug("pause: new era; probes canceled, confirmations and trial spacing reset")
 	case pause.EventDeviceWake, pause.EventNetworkWake:
 		if !s.paused() {
-			s.pausedSince = time.Time{}
+			// What began during the pause may have met the network
+			// coming back.
+			s.evidenceLocked().NewEra(time.Now())
 			s.armPeriodicLocked()
 			if s.outageSuspectedLocked() {
 				s.armOutageRecheckLocked()
 			}
 			s.dispatchProbesLocked()
+			s.logger.Debug("wake: new era; periodic probing rearmed")
 		}
 	}
 }
 
 // resetConfirmationsLocked drops every confirmation under way, its strikes
-// and cooldowns, and a pending switch. Caller must hold s.access.
+// and cooldowns, and a pending switch.
 func (s *MutableAutoSelect) resetConfirmationsLocked() {
 	for _, state := range s.probeMembers {
 		state.confirmationPending, state.replacement = false, ""
@@ -1021,8 +1057,11 @@ func (s *MutableAutoSelect) matchesGenerationLocked(generation uint64) bool {
 }
 
 func (s *MutableAutoSelect) advanceNetworkLocked() {
-	s.networkGeneration.Add(1)
+	generation := s.networkGeneration.Add(1)
 	now := time.Now()
+	cut := now.Add(-reportLateness)
+	s.networkChanges = slices.DeleteFunc(s.networkChanges, func(c networkChange) bool { return c.at.Before(cut) })
+	s.networkChanges = append(s.networkChanges, networkChange{generation: generation, at: now})
 	// Only the first update after a quiet ladderCooldown lifts the ladder
 	// cooldown, so a flapping interface can't rerun the ladder on every flap.
 	if now.Sub(s.lastNetworkAdvanceAt) >= s.cfg.ladderCooldown {
@@ -1035,9 +1074,8 @@ func (s *MutableAutoSelect) advanceNetworkLocked() {
 	s.resetConfirmationsLocked()
 	// Probes on the new network decide whether it is down too.
 	s.outageSince = time.Time{}
-	for _, h := range s.histories {
-		h.clearStreaks()
-	}
+	s.evidenceLocked().SetOutage(false, time.Time{})
+	s.evidenceLocked().NewEra(now)
 	for i := range s.selections {
 		sel := &s.selections[i]
 		sel.lastStreakSwitch, sel.releasedSince, sel.trials = time.Time{}, time.Time{}, trialState{}
@@ -1058,4 +1096,8 @@ func (s *MutableAutoSelect) advanceNetworkLocked() {
 	if len(requested) > 0 {
 		s.requestProbesLocked(requested, probeForced, true)
 	}
+}
+
+var probeBound = func(beh protocolBehavior) time.Duration {
+	return beh.probeTimeout + probeWatchdogMargin
 }
