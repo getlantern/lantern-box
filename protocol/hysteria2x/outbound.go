@@ -2,8 +2,7 @@
 
 // Package hysteria2x is the stock sing-box hysteria2 outbound with Lantern's
 // client-side QUIC-censorship evasions layered on top. It talks to an unmodified
-// hysteria2 inbound. Evasions hook in through the dialer handed to sing-quic, so
-// sing-quic and sing-box stay unforked and pick up upstream fixes directly.
+// hysteria2 inbound. Evasions hook in through the dialer handed to sing-quic.
 package hysteria2x
 
 import (
