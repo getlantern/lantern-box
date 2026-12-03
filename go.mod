@@ -10,6 +10,10 @@ replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v
 // buffers per ss2022 connection for its whole life, even while idle.
 replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3
 
+// v0.7.1 plus a server-side hysteria2 session idle timeout: clients' QUIC
+// keep-alives otherwise hold every connection open until the client exits.
+replace github.com/sagernet/sing-quic => github.com/getlantern/sing-quic v0.7.1-lantern
+
 // replace github.com/sagernet/wireguard-go => github.com/getlantern/wireguard-go v0.0.1-beta.7.0.20251208214020-d78e69f1eff4
 
 replace github.com/tetratelabs/wazero => github.com/getlantern/wazero v1.11.0-water.1
