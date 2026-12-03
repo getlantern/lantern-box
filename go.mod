@@ -4,7 +4,11 @@ go 1.26.10
 
 // replace github.com/sagernet/sing => github.com/getlantern/sing v0.7.18-lantern
 
-replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.3
+replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.5
+
+// v1.8.7 plus Config.ECHOuterServerName, which sing-box-minimal's uTLS client
+// sets for ech.outer_server_name.
+replace github.com/metacubex/utls => github.com/getlantern/utls-metacubex v1.8.7-lantern.1
 
 // v0.2.8 plus pooled shadowaead chunk buffers: upstream holds two ~64 KB
 // buffers per ss2022 connection for its whole life, even while idle.
