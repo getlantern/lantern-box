@@ -30,7 +30,16 @@ func defaultHistoryParams() historyParams {
 // localHistory is guarded by its group's access mutex. Probe successes leave
 // the user-failure window intact, and failures expire even on idle members.
 type localHistory struct {
-	lastSuccessDelayMs  uint32
+	// delays holds the latest nDelays successful probe delays, oldest
+	// first; once delaysStale is set, the next one replaces them. Only the
+	// latest is persisted.
+	delays      [delaySamples]uint32
+	nDelays     int
+	delaysStale bool
+	// rankDelay is the lower median of delays, or 0 without one. Probe noise
+	// only ever adds delay, so a single slow sample, even one of two,
+	// doesn't move a member's rank.
+	rankDelay           uint32
 	lastOutcomeAt       time.Time
 	consecutiveFailures uint32
 	// failureTimes holds when the latest of consecutiveFailures happened,
@@ -74,7 +83,18 @@ func newLocalHistory() *localHistory { return &localHistory{} }
 // delayMs has already been clamped to ≥1 ms by the caller so the
 // "no measurement" sentinel (0) stays unambiguous.
 func (h *localHistory) recordProbeSuccess(delayMs uint32, now time.Time) {
-	h.lastSuccessDelayMs = delayMs
+	h.recordSuccess(delayMs, now, true)
+}
+
+// recordEarlierNetworkSuccess is recordProbeSuccess for a probe started on
+// an earlier network: its delay counts, but delays marked stale stay so
+// until a probe on this network passes.
+func (h *localHistory) recordEarlierNetworkSuccess(delayMs uint32, now time.Time) {
+	h.recordSuccess(delayMs, now, false)
+}
+
+func (h *localHistory) recordSuccess(delayMs uint32, now time.Time, current bool) {
+	h.addDelaySample(delayMs, current)
 	h.lastOutcomeAt = now
 	h.consecutiveFailures, h.failureTimes = 0, h.failureTimes[:0]
 	if !h.recoveryGateStartedAt.IsZero() && now.Sub(h.recoveryGateStartedAt) >= recoveryGateMinDuration {
@@ -82,9 +102,49 @@ func (h *localHistory) recordProbeSuccess(delayMs uint32, now time.Time) {
 	}
 }
 
+// delaySamples is how many successful probe delays a member is ranked by.
+const delaySamples = 5
+
+// addDelaySample adds delayMs to the samples, first dropping those marked
+// stale. One that isn't current is dropped itself when current ones exist;
+// otherwise it joins those marked stale, and is marked stale too.
+func (h *localHistory) addDelaySample(delayMs uint32, current bool) {
+	switch {
+	case current && h.delaysStale:
+		h.nDelays, h.delaysStale = 0, false
+	case !current && h.nDelays > 0 && !h.delaysStale:
+		return
+	case !current:
+		h.delaysStale = true
+	}
+	if h.nDelays == delaySamples {
+		copy(h.delays[:], h.delays[1:])
+		h.nDelays--
+	}
+	h.delays[h.nDelays] = delayMs
+	h.nDelays++
+	sorted := h.delays
+	slices.Sort(sorted[:h.nDelays])
+	h.rankDelay = sorted[(h.nDelays-1)/2]
+}
+
+// latestDelay returns the latest successful probe delay, or 0 without one.
+func (h *localHistory) latestDelay() uint32 {
+	if h.nDelays == 0 {
+		return 0
+	}
+	return h.delays[h.nDelays-1]
+}
+
+// staleDelays makes the next successful probe's delay replace the earlier
+// ones, which were measured on another network or to another probe URL.
+func (h *localHistory) staleDelays() {
+	h.delaysStale = h.nDelays > 0
+}
+
 // recordProbeFailure increments the consecutive-failure counter and
-// updates lastOutcomeAt. lastSuccessDelayMs is NOT cleared so a member
-// with one transient failure still has a real delay to rank by.
+// updates lastOutcomeAt. delays are NOT cleared, so a member with one
+// transient failure still has a real delay to rank by.
 func (h *localHistory) recordProbeFailure(now time.Time) {
 	h.failureTimes = append(h.failureTimes, now)
 	if len(h.failureTimes) > maxFailureTimes {
@@ -256,9 +316,11 @@ func streakNetFor(network string) ledger.Net {
 	return ledger.TCP
 }
 
-func (h *localHistory) snapshot(now time.Time, window time.Duration) (lastDelay uint32, consec uint32, userFails int, gated bool) {
+// snapshot returns delay as the median of recent successful probes, not the
+// latest one.
+func (h *localHistory) snapshot(now time.Time, window time.Duration) (delay uint32, consec uint32, userFails int, gated bool) {
 	h.forEachKeptLocked(now, window, func(adapter.UserFailure) { userFails++ })
-	return h.lastSuccessDelayMs, h.consecutiveFailures, userFails, !h.recoveryGateStartedAt.IsZero()
+	return h.rankDelay, h.consecutiveFailures, userFails, !h.recoveryGateStartedAt.IsZero()
 }
 
 // toTagHistory snapshots the localHistory into adapter.TagHistory form.
@@ -271,7 +333,7 @@ func (h *localHistory) toTagHistory(updatedAt time.Time, p historyParams) *adapt
 	kept := h.keptLocked(updatedAt, p.userFailureWindow)
 	hard, _, _ := demoted(h.consecutiveFailures, uint32(len(kept)), 0, 0, p)
 	out := &adapter.TagHistory{
-		LastSuccessDelayMs:  h.lastSuccessDelayMs,
+		LastSuccessDelayMs:  h.latestDelay(),
 		LastOutcomeAt:       h.lastOutcomeAt,
 		ConsecutiveFailures: h.consecutiveFailures,
 		HardDemoted:         hard,
@@ -310,7 +372,11 @@ func hydrateLocalHistory(t *adapter.TagHistory, now time.Time, window time.Durat
 	if t == nil {
 		return h
 	}
-	h.lastSuccessDelayMs = t.LastSuccessDelayMs
+	if t.LastSuccessDelayMs > 0 {
+		// It ranks the member until a live probe passes, whose delay, on
+		// this network and probe endpoint, replaces it.
+		h.addDelaySample(t.LastSuccessDelayMs, false)
+	}
 	h.lastOutcomeAt = t.LastOutcomeAt
 	h.consecutiveFailures = t.ConsecutiveFailures
 	for _, f := range t.UserFailures {

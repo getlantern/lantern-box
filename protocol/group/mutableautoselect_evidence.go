@@ -345,12 +345,20 @@ func (s *MutableAutoSelect) recordAnswerLocked(origin connOrigin, network, dest 
 		return false
 	}
 	sn := streakNetFor(network)
+	tag := origin.out.Tag()
+	streaking := tag == s.selected(network) && !s.streakSinceLocked(tag, network).IsZero()
 	s.recordLocked(ledger.Event{Member: origin.owner(), Net: sn, Outcome: ledger.Answered,
 		Started: opened, At: at, Dest: destID(dest, key)})
+	// The answer ends the selection's streak, or drops a switch held after
+	// an outage; dials waiting on either go ahead.
+	if p := &s.pendingConfirmedFailure; streaking && s.streakSinceLocked(tag, network).IsZero() ||
+		sn == ledger.TCP && p.afterOutage && p.tag == tag {
+		s.notifyProbesLocked()
+	}
 	// It withdraws the failures it would have kept out of the window had it
 	// come first.
-	if h, ok := s.peekHistoryLocked(origin.out.Tag()); ok && h.withdrawServed(at, opened, sn) && s.history != nil {
-		s.history.Store(origin.out.Tag(), h.toTagHistory(time.Now(), s.hist))
+	if h, ok := s.peekHistoryLocked(tag); ok && h.withdrawServed(at, opened, sn) && s.history != nil {
+		s.history.Store(tag, h.toTagHistory(time.Now(), s.hist))
 	}
 	// One seen before a network change says nothing of the network now.
 	if s.matchesGenerationLocked(origin.generation) {

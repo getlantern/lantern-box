@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/url"
 	"slices"
 	"strconv"
 	"sync"
@@ -73,6 +74,12 @@ type MutableAutoSelect struct {
 	// while consuming the returned slice before releasing it.
 	scratchRanked []rankedCandidate
 	scratchSplit  []rankedCandidate
+	// scratchDispatch is dispatchProbesLocked's, which never runs inside
+	// itself.
+	scratchDispatch []string
+	// Guarded by access: forceQueue orders the forced probes
+	// forceProbesLocked requested, for dispatch.
+	forceQueue []string
 
 	// selections holds each network's selection, indexed by ledger.Net.
 	selections [2]networkSelection
@@ -88,7 +95,10 @@ type MutableAutoSelect struct {
 	periodicTimer    *time.Timer
 	idleTimer        *time.Timer
 	// pauseEpoch is guarded by access.
-	pauseEpoch          uint64
+	pauseEpoch uint64
+	// pausedSince is when the current pause began, zero once the wake is
+	// handled. Guarded by access.
+	pausedSince         time.Time
 	pauseCallbackAccess sync.Mutex
 	probePauseManager   pause.Manager
 	pauseCallback       *list.Element[pause.Callback]
@@ -117,6 +127,10 @@ type MutableAutoSelect struct {
 		// requested or running; they may conclude it past
 		// confirmStrikeWindow.
 		awaitingProbes bool
+		// afterOutage marks a switch that follows the selection's failed
+		// probe after an outage; the switch is dropped once the selection
+		// answers traffic after since.
+		afterOutage bool
 	}
 	// Guarded by access: outageSince is set while an outage of the
 	// device's own network is suspected, since the selection and every
@@ -127,8 +141,9 @@ type MutableAutoSelect struct {
 	outageSince, outageEvidence time.Time
 	pastOutages                 []timeSpan
 	// Guarded by access: outageRecheck probes for the end of a suspected
-	// outage; afterOutage is the TCP selection probed again once another
-	// member's pass, completed at at, ended one.
+	// outage; afterOutage is the TCP selection probed again once a suspected
+	// outage ended at at, through passed's pass. passed is empty once a pause
+	// interrupted the switch that followed.
 	outageRecheck *time.Timer
 	// recheckNext is where in the replacement pool the next recheck starts,
 	// so successive rechecks cover every member.
@@ -140,6 +155,14 @@ type MutableAutoSelect struct {
 	// Guarded by access: when a failure's cause last showed the far end
 	// answered, which shows the device's own network was up.
 	peerAnsweredAt time.Time
+	// Guarded by access: replacementWake retries releases that wait on
+	// higher-ranked members' probes, at replacementWakeAt.
+	replacementWake   *time.Timer
+	replacementWakeAt time.Time
+	// Guarded by access: releaseAnchors holds, for each release that waited
+	// on higher-ranked members' probes, when an evaluation first found it a
+	// member to go to, which bounds the wait however many pass after.
+	releaseAnchors map[releaseKey]releaseAnchor
 	// udpHandles holds each member's open UDP handles, so a member released
 	// as the UDP selection for failing can have its stuck sessions closed.
 	// Guarded by access.
@@ -170,6 +193,9 @@ type memberState struct {
 	// evidence is cached on first access.
 	evidence *ledger.Member
 	need     probeNeed
+	// inForceQueue is set only while dispatchOrderLocked runs, for a tag
+	// in forceQueue.
+	inForceQueue bool
 	// confirmationPending waits for an attempt sequenced after confirmSequence;
 	// two failed ones in a row may switch TCP selection to replacement.
 	confirmationPending bool
@@ -403,6 +429,18 @@ func (s *MutableAutoSelect) paused() bool {
 	return pm != nil && (pm.IsDevicePaused() || pm.IsNetworkPaused())
 }
 
+// pausingLocked reports whether the device or network is paused or the wake
+// is still being handled: the pause manager clears its flag before the
+// wake's callback, which clears pausedSince, runs.
+func (s *MutableAutoSelect) pausingLocked() bool {
+	return s.paused() || !s.pausedSince.IsZero()
+}
+
+// supportedNetwork reports whether the group sets up conns on network.
+func supportedNetwork(network string) bool {
+	return network == N.NetworkTCP || network == N.NetworkUDP
+}
+
 // Now reports the most recent dial-time selection, TCP preferred, UDP
 // fallback. Single representative tag for telemetry; not a per-network
 // route — TCP and UDP select independently at dial time.
@@ -519,11 +557,25 @@ func (s *MutableAutoSelect) SetURLOverrides(overrides map[string]string) {
 		if s.urlOverrides[tag] == u {
 			continue
 		}
+		before := s.probeURLForLocked(tag)
 		s.urlOverrides[tag] = u
+		// A new token in the same endpoint's URL doesn't change the delay.
+		if h, ok := s.peekHistoryLocked(tag); ok && !sameProbeEndpoint(before, s.probeURLForLocked(tag)) {
+			h.staleDelays()
+		}
 		s.requestProbesLocked([]string{tag}, probeForced, false)
 	}
 	s.notifyProbesLocked()
 	s.dispatchProbesLocked()
+}
+
+// sameProbeEndpoint reports whether probe URLs a and b differ at most in
+// their query.
+func sameProbeEndpoint(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	return errA == nil && errB == nil && ua.Scheme == ub.Scheme && ua.User.String() == ub.User.String() &&
+		ua.Host == ub.Host && ua.EscapedPath() == ub.EscapedPath()
 }
 
 // PerformUpdateCheck implements [A.URLTestGroup]. Selection is ranked on

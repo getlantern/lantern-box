@@ -163,9 +163,30 @@ const answerNotifyInterval = time.Second
 // traffic at.
 const dataActivityInterval = time.Second
 
-// streakProbeWait bounds how long a dial waits for the probes deciding where
-// a failing selection is released to.
-const streakProbeWait = 2 * time.Second
+// replacementProbeWait bounds how long a dial waits for the probes deciding
+// where a failing selection is released to.
+const replacementProbeWait = 2 * time.Second
+
+// Bounds on how long a release waits, once a member passed, for members
+// ranked above it whose probes are still requested or running: each is given,
+// from its probe's start, its latest pass's dial and handshake time plus
+// replacementWaitFactor times its median delay, at least
+// replacementWaitFloor, and none past replacementWaitMax from the first
+// evaluation of the release that found a member to go to, or from the end
+// of the latest pause if later. A TCP release is evaluated as a dial comes,
+// so no dial waits past that. A real member's slow probes run about thrice
+// its median delay.
+const (
+	replacementWaitFactor = 4
+	replacementWaitFloor  = 250 * time.Millisecond
+	replacementWaitMax    = time.Second
+)
+
+// pausedReleaseHold bounds how long a pause holds a release waiting on
+// probes, which can't run while paused: long enough for a network handover
+// to finish, but a pause can stay latched while traffic still flows, and a
+// failing selection shouldn't be kept for all of it.
+const pausedReleaseHold = 5 * time.Second
 
 // trialInterval spaces trials of user traffic on another member.
 const trialInterval = 2 * time.Second
