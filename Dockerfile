@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM golang:1.26.10-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm AS builder
 ARG TARGETOS TARGETARCH
 ARG GOPROXY=""
 ARG VERSION=""
