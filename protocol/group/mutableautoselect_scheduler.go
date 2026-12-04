@@ -150,10 +150,6 @@ func (s *MutableAutoSelect) requestProbesLocked(tags []string, need probeNeed, o
 // then the rest, each in member order. The result aliases s.scratchDispatch
 // or s.tags and must not be modified.
 func (s *MutableAutoSelect) dispatchOrderLocked() []string {
-	forced := func(tag string) bool {
-		state := s.members[tag]
-		return state != nil && state.need == probeForced
-	}
 	s.forceQueue = slices.DeleteFunc(s.forceQueue, func(tag string) bool {
 		state := s.members[tag]
 		if state == nil || state.need != probeForced {
@@ -175,7 +171,7 @@ func (s *MutableAutoSelect) dispatchOrderLocked() []string {
 		return s.tags
 	}
 	for _, tag := range s.tags {
-		if !forced(tag) {
+		if state := s.members[tag]; state == nil || state.need != probeForced {
 			order = append(order, tag)
 		}
 	}
@@ -429,11 +425,7 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 			replacementFailed := s.replacementFailedSinceLocked(attempt.tag, first)
 			named := replacement != "" && s.eligibleReplacementLocked(time.Now(), replacement) &&
 				s.answeredSinceOnLocked(replacement, N.NetworkTCP, first) && !replacementFailed
-			switched := false
-			if named {
-				switched, _ = s.trySwitchAfterConfirmedFailureLocked(attempt.tag, replacement, first)
-			}
-			if !switched {
+			if !named || !s.trySwitchAfterConfirmedFailureLocked(attempt.tag, replacement, first) {
 				p := &s.pendingConfirmedFailure
 				p.tag, p.since, p.at = attempt.tag, first, outcome.completed
 				p.replacementFailed, p.afterOutage = replacementFailed, false

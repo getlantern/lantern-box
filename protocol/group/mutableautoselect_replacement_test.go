@@ -102,9 +102,7 @@ func TestScheduler_EarlierNetworksDelayLeavesTheResetPending(t *testing.T) {
 		close(release)
 		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
-		s.access.Lock()
-		s.forceProbesLocked("ub")
-		s.access.Unlock()
+		forceProbes(s, []string{"ub"})
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.EqualValues(t, 2, dials.Load(), "ub was probed again on the new network")
@@ -139,7 +137,7 @@ func rankDelayAfterOverride(t *testing.T, override string) uint32 {
 	var delay uint32
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(100 * time.Millisecond)
 		s.SetURLOverrides(map[string]string{"b": override})
 		time.Sleep(200 * time.Millisecond)
 		synctest.Wait()
@@ -168,9 +166,14 @@ func newSlotTestMUR(t *testing.T, slots int, tags ...string) *MutableAutoSelect 
 	s, obs := newConfirmationTestMUR(t, tags...)
 	s.cfg.probeConcurrency = slots
 	for _, ob := range obs {
-		ob.dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(time.Second), nil }
+		ob.dial = answersIn(time.Second)
 	}
 	return s
+}
+
+// answersIn returns a dial whose probe passes after delay.
+func answersIn(delay time.Duration) func(context.Context) (net.Conn, error) {
+	return func(context.Context) (net.Conn, error) { return slowProbeResponderConn(delay), nil }
 }
 
 // forceProbes requests each of batches in turn.
@@ -259,19 +262,19 @@ func replacementOffA(s *MutableAutoSelect, since time.Time) string {
 	s.access.Lock()
 	defer s.access.Unlock()
 	now := time.Now()
-	tag, _ := s.findProbedReplacementLocked(now, "tcp", s.replacementPoolLocked(now, "tcp", "a"), since)
+	tag, _ := s.findProbedReplacementLocked(now, s.replacementPoolLocked(now, "tcp", "a"), since)
 	return tag
 }
 
-// streakOnA gives a, the TCP selection, a failure streak at its limit and
+// streakOnA gives a, network's selection, a failure streak at its limit and
 // returns when it was reached. The probes it starts are left running.
-func streakOnA(t *testing.T, s *MutableAutoSelect) time.Time {
+func streakOnA(t *testing.T, s *MutableAutoSelect, network string) time.Time {
 	t.Helper()
 	generation := s.networkGeneration.Load()
-	s.recordUserFailure(s.originAt("a", generation), adapter.UserFailureReset, time.Now(), "tcp", nil)
+	s.recordUserFailure(s.originAt("a", generation), adapter.UserFailureReset, time.Now(), network, nil)
 	time.Sleep(time.Second)
 	since := time.Now()
-	s.recordUserFailure(s.originAt("a", generation), adapter.UserFailureReset, time.Now(), "tcp", nil)
+	s.recordUserFailure(s.originAt("a", generation), adapter.UserFailureReset, time.Now(), network, nil)
 	return since
 }
 
@@ -279,23 +282,19 @@ func TestStreak_ReleaseWaitsForAHigherRankedProbe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(200 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
-		since := streakOnA(t, s)
+		obs["b"].dial = answersIn(200 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
+		since := streakOnA(t, s, "tcp")
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
 		s.access.Lock()
 		require.True(t, s.passedSinceLocked("c", since), "c has passed")
 		require.True(t, s.probePendingLocked("b"), "b's probe is still running")
 		s.access.Unlock()
-		_, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "c's pass waits for b, ranked above it")
+		selectsTCP(t, s, "a", "c's pass waits for b, ranked above it")
 		time.Sleep(150 * time.Millisecond)
 		synctest.Wait()
-		_, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag), "the release lands on the best member that passed")
+		selectsTCP(t, s, "b", "the release lands on the best member that passed")
 	})
 }
 
@@ -303,18 +302,14 @@ func TestStreak_ReleaseWaitIsBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
-		streakOnA(t, s)
+		obs["b"].dial = answersIn(2 * time.Second)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
+		streakOnA(t, s, "tcp")
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
-		_, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "c's pass waits for b, ranked above it")
+		selectsTCP(t, s, "a", "c's pass waits for b, ranked above it")
 		time.Sleep(replacementWaitFloor - 100*time.Millisecond)
-		_, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "c", loadString(&s.selections[ledger.TCP].tag), "b, slower than replacementWaitFloor, is not waited for")
+		selectsTCP(t, s, "c", "b, slower than replacementWaitFloor, is not waited for")
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 	})
@@ -323,12 +318,10 @@ func TestStreak_ReleaseWaitIsBounded(t *testing.T) {
 func TestConfirmedFailure_ReplacementWaitsForAHigherRankedProbe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(200 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(200 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		since := time.Now()
-		s.access.Lock()
-		s.forceProbesLocked("b", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"b", "c"})
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
 		assert.Empty(t, replacementOffA(s, since), "c's pass waits for b, ranked above it")
@@ -342,8 +335,8 @@ func TestHardDemotion_ReleaseWaitsForAHigherRankedProbe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("unreachable") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(200 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(200 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		for range s.hist.consecutiveFailLimit {
 			seedProbe(s, "a", false, 0)
 		}
@@ -351,14 +344,10 @@ func TestHardDemotion_ReleaseWaitsForAHigherRankedProbe(t *testing.T) {
 		require.NoError(t, err)
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
-		_, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "c's pass waits for b, ranked above it")
+		selectsTCP(t, s, "a", "c's pass waits for b, ranked above it")
 		time.Sleep(150 * time.Millisecond)
 		synctest.Wait()
-		_, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag), "the release lands on the best member that passed")
+		selectsTCP(t, s, "b", "the release lands on the best member that passed")
 	})
 }
 
@@ -369,27 +358,21 @@ func TestHardDemotion_WaitCountsFromTheRelease(t *testing.T) {
 			time.Sleep(2900 * time.Millisecond)
 			return nil, errors.New("unreachable")
 		}
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(200 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(200 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		for range s.hist.consecutiveFailLimit - 1 {
 			seedProbe(s, "a", false, 0)
 		}
 		seedProbe(s, "b", true, 20)
 		time.Sleep(time.Second)
 		// c passes while a's last probe, which hard-demotes it, runs on.
-		s.access.Lock()
-		s.forceProbesLocked("a", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"a", "c"})
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
-		_, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "c's pass from before the release waits for b's probe")
+		selectsTCP(t, s, "a", "c's pass from before the release waits for b's probe")
 		time.Sleep(250 * time.Millisecond)
 		synctest.Wait()
-		_, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag), "the release lands on the best member that passed")
+		selectsTCP(t, s, "b", "the release lands on the best member that passed")
 	})
 }
 
@@ -400,13 +383,11 @@ func TestHardDemotion_TCPAndUDPWaitSeparately(t *testing.T) {
 			time.Sleep(2500 * time.Millisecond)
 			return slowProbeResponderConn(10 * time.Millisecond), nil
 		}
-		s.access.Lock()
-		s.forceProbesLocked("b")
-		s.access.Unlock()
+		forceProbes(s, []string{"b"})
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("unreachable") }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		s.selections[ledger.UDP].tag.Store("a")
 		for range s.hist.consecutiveFailLimit {
 			seedProbe(s, "a", false, 0)
@@ -415,9 +396,7 @@ func TestHardDemotion_TCPAndUDPWaitSeparately(t *testing.T) {
 		require.NoError(t, err)
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
-		_, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "c's pass waits for b, ranked above it")
+		selectsTCP(t, s, "a", "c's pass waits for b, ranked above it")
 		time.Sleep(1100 * time.Millisecond)
 		_, _, err = s.selectOutbound("udp", "")
 		require.NoError(t, err)
@@ -431,14 +410,12 @@ func TestHardDemotion_TCPAndUDPWaitSeparately(t *testing.T) {
 // b's old URL is obsolete while its new probe runs. b stays ranked above c.
 func probeThenMoveB(t *testing.T, s *MutableAutoSelect, obs map[string]*mockOutbound) {
 	t.Helper()
-	obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(50 * time.Millisecond), nil }
-	obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
-	s.access.Lock()
-	s.forceProbesLocked("b", "c")
-	s.access.Unlock()
+	obs["b"].dial = answersIn(50 * time.Millisecond)
+	obs["c"].dial = answersIn(100 * time.Millisecond)
+	forceProbes(s, []string{"b", "c"})
 	time.Sleep(110 * time.Millisecond)
 	synctest.Wait()
-	obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(25 * time.Millisecond), nil }
+	obs["b"].dial = answersIn(25 * time.Millisecond)
 	s.SetURLOverrides(map[string]string{"b": "http://probe.test/moved"})
 }
 
@@ -462,14 +439,10 @@ func TestHardDemotion_ReleaseWaitsForAProbeOfANewURL(t *testing.T) {
 			seedProbe(s, "a", false, 0)
 		}
 		probeThenMoveB(t, s, obs)
-		_, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		require.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "b's pass of its old URL is no outcome; c's pass waits for its new probe")
+		selectsTCP(t, s, "a", "b's pass of its old URL is no outcome; c's pass waits for its new probe")
 		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
-		_, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
+		selectsTCP(t, s, "b", "")
 	})
 }
 
@@ -483,11 +456,9 @@ func TestConfirmedFailure_ProbeOfAnOldURLDoesNotEndTheWait(t *testing.T) {
 			}
 			return slowProbeResponderConn(time.Second), nil
 		}
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		since := time.Now()
-		s.access.Lock()
-		s.forceProbesLocked("b", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"b", "c"})
 		time.Sleep(50 * time.Millisecond)
 		moved.Store(true)
 		s.SetURLOverrides(map[string]string{"b": "http://probe.test/moved"})
@@ -503,17 +474,13 @@ func TestConfirmedFailure_ProbeOfAnOldURLDoesNotEndTheWait(t *testing.T) {
 func TestConfirmedFailure_WaitCountsFromAnEarlierProbesStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
-		s.access.Lock()
-		s.forceProbesLocked("b")
-		s.access.Unlock()
+		obs["b"].dial = answersIn(2 * time.Second)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
+		forceProbes(s, []string{"b"})
 		time.Sleep(50 * time.Millisecond)
 		// b's probe, under way since before, decides the replacement too.
 		since := time.Now()
-		s.access.Lock()
-		s.forceProbesLocked("c")
-		s.access.Unlock()
+		forceProbes(s, []string{"c"})
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
 		assert.Empty(t, replacementOffA(s, since), "c's pass waits for b, ranked above it")
@@ -531,16 +498,12 @@ func TestConfirmedFailure_WaitCoversAProbesHandshake(t *testing.T) {
 			time.Sleep(500 * time.Millisecond)
 			return slowProbeResponderConn(10 * time.Millisecond), nil
 		}
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
-		s.access.Lock()
-		s.forceProbesLocked("b")
-		s.access.Unlock()
+		obs["c"].dial = answersIn(100 * time.Millisecond)
+		forceProbes(s, []string{"b"})
 		time.Sleep(time.Second)
 		synctest.Wait()
 		since := time.Now()
-		s.access.Lock()
-		s.forceProbesLocked("b", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"b", "c"})
 		time.Sleep(300 * time.Millisecond)
 		synctest.Wait()
 		assert.Empty(t, replacementOffA(s, since), "c's pass waits for b, whose dial takes most of its probe")
@@ -561,15 +524,11 @@ func TestConfirmedFailure_WaitOutlastsASlowProbesStart(t *testing.T) {
 			time.Sleep(1500 * time.Millisecond)
 			return slowProbeResponderConn(100 * time.Millisecond), nil
 		}
-		s.access.Lock()
-		s.forceProbesLocked("b")
-		s.access.Unlock()
+		forceProbes(s, []string{"b"})
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		since := time.Now()
-		s.access.Lock()
-		s.forceProbesLocked("b", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"b", "c"})
 		time.Sleep(1650 * time.Millisecond)
 		synctest.Wait()
 		assert.Empty(t, replacementOffA(s, since), "c's pass at 1.6s waits for b, whose probes take 1.7s")
@@ -591,15 +550,11 @@ func TestConfirmedFailure_WaitIsBoundedFromTheFirstPassForTheRelease(t *testing.
 			return slowProbeResponderConn(100 * time.Millisecond), nil
 		}
 		// c, the fallback, was passing before the release began.
-		s.access.Lock()
-		s.forceProbesLocked("b", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"b", "c"})
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		since := time.Now()
-		s.access.Lock()
-		s.forceProbesLocked("b", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"b", "c"})
 		time.Sleep(1650 * time.Millisecond)
 		synctest.Wait()
 		assert.Empty(t, replacementOffA(s, since), "c's first pass for the release, at 1.6s, waits for b")
@@ -612,12 +567,10 @@ func TestConfirmedFailure_WaitIsBoundedFromTheFirstPassForTheRelease(t *testing.
 func TestConfirmedFailure_WaitIsBoundedFromTheFirstPass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2900 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(2900 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		since := time.Now()
-		s.access.Lock()
-		s.forceProbesLocked("b", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"b", "c"})
 		// b's probe now can't decide the release; its next waits behind it.
 		s.SetURLOverrides(map[string]string{"b": "http://probe.test/?token=2"})
 		time.Sleep(110 * time.Millisecond)
@@ -626,9 +579,7 @@ func TestConfirmedFailure_WaitIsBoundedFromTheFirstPass(t *testing.T) {
 		time.Sleep(490 * time.Millisecond)
 		synctest.Wait()
 		require.Empty(t, replacementOffA(s, since), "c's pass waits for b, ranked above it")
-		s.access.Lock()
-		s.forceProbesLocked("c")
-		s.access.Unlock()
+		forceProbes(s, []string{"c"})
 		time.Sleep(600 * time.Millisecond)
 		synctest.Wait()
 		assert.Equal(t, "c", replacementOffA(s, since), "c passing again doesn't extend the wait past a second from its first pass")
@@ -653,9 +604,9 @@ func TestDialContext_WaitEndingReleasesAWaitingDial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
-		since := streakOnA(t, s)
+		obs["b"].dial = answersIn(2 * time.Second)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
+		since := streakOnA(t, s, "tcp")
 		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		require.NoError(t, err)
 		conn.Close()
@@ -674,8 +625,8 @@ func TestDialContext_HardDemotionWaitHoldsADial(t *testing.T) {
 			dialedA.Add(1)
 			return nil, errors.New("unreachable")
 		}
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(200 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(200 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		for range s.hist.consecutiveFailLimit {
 			seedProbe(s, "a", false, 0)
 		}
@@ -702,8 +653,8 @@ func TestDialContext_ConfirmedSwitchWaitHoldsADial(t *testing.T) {
 			}
 			return nil, errors.New("dial timeout")
 		}
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(200 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(200 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
@@ -728,8 +679,8 @@ func TestDialContext_DueConfirmedSwitchIsAppliedFirst(t *testing.T) {
 			}
 			return nil, errors.New("dial timeout")
 		}
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(2 * time.Second)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
@@ -759,7 +710,7 @@ func TestDialContext_HeldAfterOutageSwitchStopsHoldingOnceTheSelectionAnswers(t 
 		s.access.Lock()
 		s.recordLocked(ledger.Event{Member: s.ownerLocked("a"), Net: ledger.TCP, Outcome: ledger.Answered, Started: time.Now(), At: time.Now()})
 		s.access.Unlock()
-		obs["a"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(0), nil }
+		obs["a"].dial = answersIn(0)
 		start := time.Now()
 		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		require.NoError(t, err)
@@ -775,7 +726,7 @@ func TestDialContext_WaitingDialGoesAheadOnceTheSelectionAnswers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		afterOutageHeldOnA(t, s, obs)
-		obs["a"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(0), nil }
+		obs["a"].dial = answersIn(0)
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		defer cancel()
 		dialed := dialAsync(ctx, s)
@@ -793,8 +744,8 @@ func TestDialContext_ConfirmedSwitchInCooldownHoldsNoDial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("dial timeout") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(500 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(500 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		s.access.Lock()
 		s.lastConfirmedFailureSwitch.at, s.lastConfirmedFailureSwitch.selectedTag = time.Now(), "c"
 		s.access.Unlock()
@@ -867,9 +818,7 @@ func TestDialContext_DialOutwaitingItsBudgetTakesThePassedMember(t *testing.T) {
 			time.Sleep(2500 * time.Millisecond)
 			return slowProbeResponderConn(10 * time.Millisecond), nil
 		}
-		s.access.Lock()
-		s.forceProbesLocked("b")
-		s.access.Unlock()
+		forceProbes(s, []string{"b"})
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
 		var held atomic.Bool
@@ -884,7 +833,7 @@ func TestDialContext_DialOutwaitingItsBudgetTakesThePassedMember(t *testing.T) {
 			time.Sleep(1800 * time.Millisecond)
 			return slowProbeResponderConn(100 * time.Millisecond), nil
 		}
-		streakOnA(t, s)
+		streakOnA(t, s, "tcp")
 		held.Store(true)
 		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		require.NoError(t, err)
@@ -900,10 +849,10 @@ func TestDialContext_WaitingDialGoesAheadOnceAnAnswerEndsTheStreak(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-		streakOnA(t, s)
-		obs["a"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(0), nil }
+		obs["b"].dial = answersIn(2 * time.Second)
+		obs["c"].dial = answersIn(2 * time.Second)
+		streakOnA(t, s, "tcp")
+		obs["a"].dial = answersIn(0)
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		defer cancel()
 		dialed := dialAsync(ctx, s)
@@ -921,7 +870,7 @@ func TestDialContext_WaitingDialGoesAheadOnceAnAnswerEndsTheStreak(t *testing.T)
 func afterOutageHeldOnA(t *testing.T, s *MutableAutoSelect, obs map[string]*mockOutbound) {
 	t.Helper()
 	obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("dial timeout") }
-	obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
+	obs["b"].dial = answersIn(2 * time.Second)
 	seedProbe(s, "c", true, 30)
 	s.access.Lock()
 	s.forceProbesLocked("b")
@@ -936,8 +885,8 @@ func afterOutageHeldOnA(t *testing.T, s *MutableAutoSelect, obs map[string]*mock
 func confirmedSwitchHeldOffA(t *testing.T, s *MutableAutoSelect, obs map[string]*mockOutbound) {
 	t.Helper()
 	obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("dial timeout") }
-	obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-	obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+	obs["b"].dial = answersIn(2 * time.Second)
+	obs["c"].dial = answersIn(100 * time.Millisecond)
 	s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
 	time.Sleep(110 * time.Millisecond)
 	synctest.Wait()
@@ -961,18 +910,16 @@ func TestEndReleaseWaits_EndsAWaitNotYetStarted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
-		streakOnA(t, s)
+		obs["b"].dial = answersIn(2 * time.Second)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
+		streakOnA(t, s, "tcp")
 		// c passes, and nothing has looked at a's release since.
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
 		s.access.Lock()
 		s.endReleaseWaitsLocked("tcp")
 		s.access.Unlock()
-		_, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "c", loadString(&s.selections[ledger.TCP].tag), "a dial out of time takes c, which passed")
+		selectsTCP(t, s, "c", "a dial out of time takes c, which passed")
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 	})
@@ -982,9 +929,9 @@ func TestEndReleaseWaits_EndsEveryReleasePathsWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
-		streakOnA(t, s)
+		obs["b"].dial = answersIn(2 * time.Second)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
+		streakOnA(t, s, "tcp")
 		time.Sleep(110 * time.Millisecond)
 		synctest.Wait()
 		// a, at its streak's limit, is hard-demoted too.
@@ -1000,9 +947,7 @@ func TestEndReleaseWaits_EndsEveryReleasePathsWait(t *testing.T) {
 		s.access.Lock()
 		s.endReleaseWaitsLocked("tcp")
 		s.access.Unlock()
-		_, _, err = s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		assert.Equal(t, "c", loadString(&s.selections[ledger.TCP].tag), "a dial out of time takes c, whichever path releases a")
+		selectsTCP(t, s, "c", "a dial out of time takes c, whichever path releases a")
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 	})
@@ -1054,13 +999,10 @@ func TestDialContext_WaitingDialGoesAheadOnceTheSelectionMoves(t *testing.T) {
 func udpStreakHeldOnA(t *testing.T, s *MutableAutoSelect, obs map[string]*mockOutbound) {
 	t.Helper()
 	obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-	obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(2 * time.Second), nil }
-	obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+	obs["b"].dial = answersIn(2 * time.Second)
+	obs["c"].dial = answersIn(100 * time.Millisecond)
 	s.selections[ledger.UDP].tag.Store("a")
-	generation := s.networkGeneration.Load()
-	s.recordUserFailure(s.originAt("a", generation), adapter.UserFailureReset, time.Now(), "udp", nil)
-	time.Sleep(time.Second)
-	s.recordUserFailure(s.originAt("a", generation), adapter.UserFailureReset, time.Now(), "udp", nil)
+	streakOnA(t, s, "udp")
 	time.Sleep(110 * time.Millisecond)
 	synctest.Wait()
 	require.Equal(t, "a", loadString(&s.selections[ledger.UDP].tag), "c's pass waits for b, ranked above it")
@@ -1091,12 +1033,10 @@ func TestStreak_WakeUnderWayKeepsTheHold(t *testing.T) {
 func TestSwitch_EndsTheNetworksReleaseWaits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(3 * time.Second), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(3 * time.Second)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		since := time.Now()
-		s.access.Lock()
-		s.forceProbesLocked("b", "c")
-		s.access.Unlock()
+		forceProbes(s, []string{"b", "c"})
 		// b's probe now can't decide the release; its next waits behind it.
 		s.SetURLOverrides(map[string]string{"b": "http://probe.test/?token=2"})
 		time.Sleep(110 * time.Millisecond)
@@ -1170,7 +1110,7 @@ func hardDemotionHeldOnA(t *testing.T, s *MutableAutoSelect, obs map[string]*moc
 		}
 		return slowProbeResponderConn(100 * time.Millisecond), nil
 	}
-	obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+	obs["c"].dial = answersIn(100 * time.Millisecond)
 	slowB.Store(true)
 	for range s.hist.consecutiveFailLimit {
 		seedProbe(s, "a", false, 0)
@@ -1281,8 +1221,8 @@ func TestStreak_ReleaseProbesAMemberRankedAboveOneThatPassed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(200 * time.Millisecond), nil }
-		obs["c"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(100 * time.Millisecond), nil }
+		obs["b"].dial = answersIn(200 * time.Millisecond)
+		obs["c"].dial = answersIn(100 * time.Millisecond)
 		s.access.Lock()
 		recordSuccess(s, "b", 20)
 		recordSuccess(s, "c", 50)

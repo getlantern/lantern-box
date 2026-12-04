@@ -118,7 +118,7 @@ func (s *MutableAutoSelect) settleAfterOutageLocked(tag string, outcome *probeOu
 	if outcome.success {
 		return
 	}
-	if switched, _ := s.trySwitchAfterConfirmedFailureLocked(tag, passed, at); !switched && s.pendingConfirmedFailure.tag == "" &&
+	if switched := s.trySwitchAfterConfirmedFailureLocked(tag, passed, at); !switched && s.pendingConfirmedFailure.tag == "" &&
 		s.replacementProbesPendingLocked(s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag)) {
 		// A member still being probed may be what holds the switch back; the
 		// pending switch retries it as they complete.

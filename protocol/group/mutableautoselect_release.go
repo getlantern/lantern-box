@@ -108,28 +108,26 @@ func (s *MutableAutoSelect) reselectUDPLocked() {
 // hardDemotionReleaseLocked decides the release of sticky, network's
 // selection, hard-demoted by a probe that failed: it holds until a member of
 // pool passes a probe started since that one, requesting the probes, and
-// returns that member to release to; hold is set
-// while none has passed, or, with waiting, while awaitHigherRankedLocked
-// holds back the one that has. A device that lost its own network fails
-// every probe, so releasing sticky then only walks the selection off a member
-// that may still work, and a pass from before says nothing of now; failures
-// it gathers meanwhile are forgiven once the outage is suspected. A member
-// that can't be probed counts as passing.
-func (s *MutableAutoSelect) hardDemotionReleaseLocked(network, sticky string, pool []rankedCandidate) (passed rankedCandidate, hold, waiting bool) {
+// returns that member to release to; hold is set while none has passed, or
+// while awaitHigherRankedLocked holds back the one that has. A device that
+// lost its own network fails every probe, so releasing sticky then only walks
+// the selection off a member that may still work, and a pass from before
+// says nothing of now; failures it gathers meanwhile are forgiven once the
+// outage is suspected. A member that can't be probed counts as passing.
+func (s *MutableAutoSelect) hardDemotionReleaseLocked(network, sticky string, pool []rankedCandidate) (passed rankedCandidate, hold bool) {
 	if !s.latestProbeFailedLocked(sticky) {
-		return rankedCandidate{}, false, false
+		return rankedCandidate{}, false
 	}
 	since := s.members[sticky].outcome.started
 	var requested []string
 	for _, c := range pool {
 		if probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
 			s.forceProbesLocked(requested...)
-			return c, false, false
+			return c, false
 		}
 		if s.passedStartedSinceLocked(c.tag, since) {
 			s.forceProbesLocked(requested...)
-			waiting = s.awaitHigherRankedLocked(requested, network, since, true)
-			return c, waiting, waiting
+			return c, s.awaitHigherRankedLocked(requested, network, since, true)
 		}
 		// One ranked above the member passing is probed too, so its delay
 		// from before isn't taken at face value on the next dial.
@@ -141,7 +139,7 @@ func (s *MutableAutoSelect) hardDemotionReleaseLocked(network, sticky string, po
 		requested = requested[:maxReplacementProbes]
 	}
 	s.forceProbesLocked(requested...)
-	return rankedCandidate{}, true, false
+	return rankedCandidate{}, true
 }
 
 // streakReleaseDueLocked returns why c, network's selection, may be released
@@ -508,12 +506,17 @@ func (s *MutableAutoSelect) hardDemotionWaitingLocked(network string) bool {
 	if sticky == "" || !s.latestProbeFailedLocked(sticky) || !s.mayBeHardDemotedLocked(sticky) {
 		return false
 	}
+	// Only a member that passed since the failed probe can be held back.
+	since := s.members[sticky].outcome.started
+	if !slices.ContainsFunc(s.tags, func(tag string) bool { return s.passedStartedSinceLocked(tag, since) }) {
+		return false
+	}
 	c, pool, _, ok := s.rankSelectionLocked(network, sticky)
 	if !ok || c.demote != demoteHard || pool[0].demote >= demoteHard {
 		return false
 	}
-	_, _, waiting := s.hardDemotionReleaseLocked(network, sticky, pool)
-	return waiting
+	passed, hold := s.hardDemotionReleaseLocked(network, sticky, pool)
+	return hold && passed.tag != ""
 }
 
 // mayBeHardDemotedLocked reports whether tag has what a hard demotion takes
@@ -528,8 +531,8 @@ func (s *MutableAutoSelect) mayBeHardDemotedLocked(tag string) bool {
 		return false
 	}
 	_, consec, userFails, _ := h.snapshot(time.Now(), s.hist.userFailureWindow)
-	limit := s.hist.consecutiveFailLimit
-	return limit > 0 && (consec >= limit || uint32(userFails) >= limit)
+	hard, _, _ := demoted(consec, uint32(userFails), 0, 0, s.hist)
+	return hard
 }
 
 // confirmedSwitchWaitingLocked settles a pending confirmed-failure switch off
@@ -603,30 +606,33 @@ func (s *MutableAutoSelect) awaitHigherRankedLocked(above []string, network stri
 		anchor = releaseAnchor{at: now}
 		s.releaseAnchors[key] = anchor
 	}
-	pausing := s.pausingLocked()
-	if anchor.over && !pausing {
+	if s.pausingLocked() {
+		// Paused, a pending probe can't run, and nothing from before says it
+		// won't pass.
+		if !slices.ContainsFunc(above, s.probePendingLocked) {
+			return false
+		}
+		pausedAt := s.pausedSince
+		if pausedAt.IsZero() {
+			pausedAt = now
+		}
+		holdUntil := pausedAt.Add(pausedReleaseHold)
+		if !now.Before(holdUntil) {
+			return false
+		}
+		s.armReplacementWakeLocked(holdUntil)
+		return true
+	}
+	if anchor.over {
 		return false
 	}
 	end := anchor.at.Add(replacementWaitMax)
 	var until time.Time
 	for _, tag := range above {
-		state, attempt := s.members[tag], s.runningProbeLocked(tag)
-		if state == nil || attempt == nil && state.need == probeNotNeeded {
+		if !s.probePendingLocked(tag) {
 			continue
 		}
-		// Paused, its probe can't run, and nothing from before says it won't
-		// pass.
-		if pausing {
-			pausedAt := s.pausedSince
-			if pausedAt.IsZero() {
-				pausedAt = now
-			}
-			if holdUntil := pausedAt.Add(pausedReleaseHold); now.Before(holdUntil) {
-				s.armReplacementWakeLocked(holdUntil)
-				return true
-			}
-			return false
-		}
+		state, attempt := s.members[tag], s.runningProbeLocked(tag)
 		// A running probe that can't decide the release is ignored: the one
 		// that can starts later.
 		start := now
@@ -675,17 +681,17 @@ func (s *MutableAutoSelect) armReplacementWakeLocked(at time.Time) {
 		}
 		s.replacementWake = nil
 		s.retryWaitingReleasesLocked()
+		s.notifyProbesLocked()
 	})
 	s.replacementWake, s.replacementWakeAt = wake, at
 }
 
 // retryWaitingReleasesLocked retries what waits on probes: a pending
-// confirmed-failure switch, a UDP selection's streak release, and, through
-// probeChanged, dials in awaitReplacement.
+// confirmed-failure switch and a UDP selection's streak release. Dials in
+// awaitReplacement retry on notifyProbesLocked.
 func (s *MutableAutoSelect) retryWaitingReleasesLocked() {
 	s.tryPendingConfirmedSwitchLocked()
 	s.reselectUDPLocked()
-	s.notifyProbesLocked()
 }
 
 // startStreakReplacementLocked does what streakReplacementLocked does for
@@ -735,22 +741,19 @@ func hasStreakReplacement(pool, forNetwork []rankedCandidate, sticky string, pas
 // trySwitchAfterConfirmedFailureLocked moves TCP selection off failedTag,
 // whose confirmations failed twice in a row from since, to replacementTag if
 // it answered a conn after since, or else a member whose probe passed after
-// since. With none, as in an outage of the device's own network, the
-// selection stays; waiting reports that awaitHigherRankedLocked holds back
-// the one that passed.
-func (s *MutableAutoSelect) trySwitchAfterConfirmedFailureLocked(failedTag, replacementTag string, since time.Time) (switched, waiting bool) {
+// since that awaitHigherRankedLocked doesn't hold back. With none, as in an
+// outage of the device's own network, the selection stays.
+func (s *MutableAutoSelect) trySwitchAfterConfirmedFailureLocked(failedTag, replacementTag string, since time.Time) bool {
 	h := s.confirmedFailureHistoryLocked(failedTag)
 	if h == nil {
-		return false, false
+		return false
 	}
 	now := time.Now()
 	if replacementTag == "" || !s.eligibleReplacementLocked(now, replacementTag) || !s.answeredSinceOnLocked(replacementTag, N.NetworkTCP, since) {
 		pool := s.replacementPoolLocked(now, N.NetworkTCP, failedTag)
-		if replacementTag, waiting = s.findProbedReplacementLocked(now, N.NetworkTCP, pool, since); waiting {
-			return false, true
-		}
+		replacementTag, _ = s.findProbedReplacementLocked(now, pool, since)
 	}
-	return s.tryConfirmedFailureSwitchLocked(now, failedTag, replacementTag, h), false
+	return s.tryConfirmedFailureSwitchLocked(now, failedTag, replacementTag, h)
 }
 
 func (s *MutableAutoSelect) confirmedFailureHistoryLocked(tag string) *localHistory {
@@ -821,7 +824,7 @@ func (s *MutableAutoSelect) tryPendingConfirmedSwitchLocked() (waiting bool) {
 	} else if recheck {
 		return false
 	}
-	replacement, waiting := s.findProbedReplacementLocked(now, N.NetworkTCP, pool, p.since)
+	replacement, waiting := s.findProbedReplacementLocked(now, pool, p.since)
 	switch {
 	case waiting:
 	case s.tryConfirmedFailureSwitchLocked(now, p.tag, replacement, s.confirmedFailureHistoryLocked(p.tag)):

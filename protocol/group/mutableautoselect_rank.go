@@ -67,7 +67,7 @@ func (s *MutableAutoSelect) applyStickiness(
 	}
 	streakOnly := streakOnlyFor(best)
 	if c.demote == demoteHard && best.demote < demoteHard {
-		passed, hold, _ := s.hardDemotionReleaseLocked(network, sticky, pool)
+		passed, hold := s.hardDemotionReleaseLocked(network, sticky, pool)
 		if hold {
 			s.logHoldLocked(network, sticky, holdHardDemotion, s.members[sticky].outcome.started, "")
 			return c, switchReason{}
@@ -482,12 +482,12 @@ func (s *MutableAutoSelect) eligibleReplacementLocked(now time.Time, tag string)
 }
 
 // findProbedReplacementLocked returns the highest-ranked member of pool,
-// the members network's selection could move to, whose latest probe passed
+// the members the TCP selection could move to, whose latest probe passed
 // no earlier than since and that has no recovery gate, or "" if there is none
 // or, with waiting set, awaitHigherRankedLocked holds it back. A soft-demoted
 // member is returned only once every clean one has a probe outcome since
 // since.
-func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, network string, pool []rankedCandidate, since time.Time) (tag string, waiting bool) {
+func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, pool []rankedCandidate, since time.Time) (tag string, waiting bool) {
 	cleanUndecided := false
 	var above []string
 	for _, c := range pool {
@@ -499,7 +499,7 @@ func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, network s
 			break
 		}
 		if s.eligibleReplacementLocked(now, c.tag) && s.passedSinceLocked(c.tag, since) {
-			if s.awaitHigherRankedLocked(above, network, since, false) {
+			if s.awaitHigherRankedLocked(above, N.NetworkTCP, since, false) {
 				return "", true
 			}
 			return c.tag, false
