@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/getlantern/semconv"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -25,7 +26,7 @@ func TestMeterProviderKeepsEveryAttributeSet(t *testing.T) {
 	require.NoError(t, err)
 	const devices = 2500
 	for i := range devices {
-		counter.Add(ctx, 1, metric.WithAttributes(attribute.String("client.device_id", fmt.Sprint(i))))
+		counter.Add(ctx, 1, metric.WithAttributes(semconv.ClientDeviceIDKey.String(fmt.Sprint(i))))
 	}
 
 	var rm metricdata.ResourceMetrics
