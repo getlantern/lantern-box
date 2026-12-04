@@ -89,11 +89,13 @@ func (s *MutableAutoSelect) probeSelectionAfterOutageLocked(passed string, at ti
 	s.forceProbesLocked(sticky)
 }
 
-// settleAfterOutageLocked moves the TCP selection, tag, to the member whose
-// pass ended the outage if tag's probe, started after that pass, failed: the
-// network was up for it as for the pass. A failure of one started earlier
-// may have been the outage's, so tag is probed again. Once tag has answered
-// traffic since the pass, it serves, and it stays.
+// settleAfterOutageLocked moves the TCP selection, tag, off itself if tag's
+// probe, started after the outage ended, failed: the network was up for it.
+// It moves to the member whose pass ended the outage, if one is recorded and
+// has answered since, or else to one whose probe passed since. A failure of
+// one started earlier may have been the outage's, so tag is probed again.
+// Once tag has answered traffic since the outage ended, it serves, and it
+// stays.
 func (s *MutableAutoSelect) settleAfterOutageLocked(tag string, outcome *probeOutcome) {
 	a := &s.afterOutage
 	if a.tag == "" || a.tag != tag {
@@ -113,8 +115,15 @@ func (s *MutableAutoSelect) settleAfterOutageLocked(tag string, outcome *probeOu
 	}
 	passed, at := a.passed, a.at
 	a.tag = ""
-	if !outcome.success {
-		s.trySwitchAfterConfirmedFailureLocked(tag, passed, at)
+	if outcome.success {
+		return
+	}
+	if switched, _ := s.trySwitchAfterConfirmedFailureLocked(tag, passed, at); !switched && s.pendingConfirmedFailure.tag == "" &&
+		s.replacementProbesPendingLocked(s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag)) {
+		// A member still being probed may be what holds the switch back; the
+		// pending switch retries it as they complete.
+		p := &s.pendingConfirmedFailure
+		p.tag, p.since, p.at, p.replacementFailed, p.afterOutage = tag, at, outcome.completed, false, true
 	}
 }
 
