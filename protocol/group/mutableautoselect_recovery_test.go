@@ -3050,8 +3050,11 @@ func TestConfirmation_SelectionPassingDuringPendingSwitchIsNoOutage(t *testing.T
 		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
 		synctest.Wait()
 		s.access.Lock()
-		require.Equal(t, "a", s.pendingConfirmedFailure.tag, "a failed twice; the switch waits on b")
+		pending := s.pendingConfirmedFailure.tag
+		s.access.Unlock()
+		require.Equal(t, "a", pending, "a failed twice; the switch waits on b")
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+		s.access.Lock()
 		s.requestProbesLocked([]string{"a"}, probeForced, false)
 		s.dispatchProbesLocked()
 		s.access.Unlock()
@@ -3191,9 +3194,10 @@ func TestStreak_CleanMemberStillProbingIsPreferredToASoftOne(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		synctest.Wait()
 		s.access.Lock()
-		require.True(t, s.passedSinceLocked("c", since), "c has passed")
-		require.True(t, s.probePendingLocked("b"), "b's probe is still running")
+		cPassed, bPending := s.passedSinceLocked("c", since), s.probePendingLocked("b")
 		s.access.Unlock()
+		require.True(t, cPassed, "c has passed")
+		require.True(t, bPending, "b's probe is still running")
 		_, _, err := s.selectOutbound("tcp", "")
 		require.NoError(t, err)
 		assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "b's probe is still running")
@@ -5248,8 +5252,9 @@ func TestConfirmation_PassingProbeEndsAPendingSwitch(t *testing.T) {
 		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
 		synctest.Wait()
 		s.access.Lock()
-		require.Equal(t, "a", s.pendingConfirmedFailure.tag, "a failed twice; the switch waits on b")
+		pending := s.pendingConfirmedFailure.tag
 		s.access.Unlock()
+		require.Equal(t, "a", pending, "a failed twice; the switch waits on b")
 
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
 		probeA()

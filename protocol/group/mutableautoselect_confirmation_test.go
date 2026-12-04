@@ -536,12 +536,14 @@ func TestConfirmation_NoSwitchToASoftMemberPastRetention(t *testing.T) {
 			time.Sleep(s.hist.userFailureDedupeWindow + time.Second)
 		}
 		s.access.Lock()
+		var cDemote demoteLevel
 		for _, c := range s.rankLocked(time.Now()) {
 			if c.tag == "c" {
-				require.Equal(t, demoteSoft, c.demote)
+				cDemote = c.demote
 			}
 		}
 		s.access.Unlock()
+		require.Equal(t, demoteSoft, cDemote)
 		s.requestFailureConfirmation(s.originAt("a", generation), "")
 		time.Sleep(confirmStrikeWindow)
 		synctest.Wait()
