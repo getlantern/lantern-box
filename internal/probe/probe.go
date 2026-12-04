@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"regexp"
 	"sync"
 	"time"
 
@@ -65,7 +66,7 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 	})
 	req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, probeURL, nil)
 	if err != nil {
-		return 0, fmt.Errorf("new request: %w", err)
+		return 0, fmt.Errorf("new request: %w", withoutURL(err))
 	}
 	if tp := req.URL.Query().Get("tp"); tp != "" {
 		req.Header.Set("traceparent", tp)
@@ -88,7 +89,7 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("do request: %w", err)
+		return 0, fmt.Errorf("do request: %w", withoutURL(err))
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
@@ -114,7 +115,7 @@ func probeDestination(probeURL string) (M.Socksaddr, error) {
 	}
 	linkURL, err := url.Parse(probeURL)
 	if err != nil {
-		return M.Socksaddr{}, fmt.Errorf("%w: %w", ErrUnusableInput, err)
+		return M.Socksaddr{}, fmt.Errorf("%w: %w", ErrUnusableInput, withoutURL(err))
 	}
 	hostname := linkURL.Hostname()
 	port := linkURL.Port()
@@ -127,10 +128,39 @@ func probeDestination(probeURL string) (M.Socksaddr, error) {
 		}
 	}
 	if hostname == "" || port == "" {
-		return M.Socksaddr{}, fmt.Errorf("%w: no host or port in probe URL %q", ErrUnusableInput, probeURL)
+		return M.Socksaddr{}, fmt.Errorf("%w: no host or port in probe URL", ErrUnusableInput)
 	}
 	return M.ParseSocksaddrHostPortStr(hostname, port), nil
 }
+
+// withoutURL returns err, or the error a *url.Error in its chain wraps, with
+// any URL query or userinfo cut from its text: a *url.Error's text holds the
+// whole probe URL, and the error it wraps can quote a response's Location,
+// either of which can carry credentials.
+func withoutURL(err error) error {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		err = ue.Err
+	}
+	return redactedError{err}
+}
+
+// urlSecrets matches a URL's query, up to the unescaped double quote that
+// ends a Go-quoted string, and its userinfo.
+var urlSecrets = regexp.MustCompile(`\?(?:\\.|[^"\\])*|//(?:\\.|[^/"\\@])*@`)
+
+// redactedError is an error whose text has any URL query or userinfo cut.
+type redactedError struct{ err error }
+
+func (e redactedError) Error() string {
+	return urlSecrets.ReplaceAllStringFunc(e.err.Error(), func(m string) string {
+		if m[0] == '?' {
+			return "?REDACTED"
+		}
+		return "//REDACTED@"
+	})
+}
+
+func (e redactedError) Unwrap() error { return e.err }
 
 // writeTimedConn records when its most recent Write returned, counting only
 // writes that started before the first response byte. For a bodyless GET the
