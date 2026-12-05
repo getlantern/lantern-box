@@ -301,8 +301,8 @@ github.com/getlantern/outline-sdk/x v0.3.0-lantern.3 h1:eecYZ3dpduNphJEqWCFK9yFg
 github.com/getlantern/outline-sdk/x v0.3.0-lantern.3/go.mod h1:Iv6LLO6GMmnVQI3ktJz9kGREOU4dVrwEqKdJAhRKo5s=
 github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded h1:vH2G0xioKMdV6NpGI0MbNTeuof0qeOl5RragE3vejqk=
 github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
-github.com/getlantern/samizdat v0.0.3-0.20261204143254-550c9e01f080 h1:kbKm/shbOk4Lr18Px+ZzLfe43KTgSHgiFMs8OaltPUA=
-github.com/getlantern/samizdat v0.0.3-0.20261204143254-550c9e01f080/go.mod h1:H5zW4RxReF/kINrgQoE1hsTJKZACCyUxXjLNz2Zw2sI=
+github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0 h1:IOeskcllZ3xMJiegEL9IWhfaGOFBtEc00JssXZjZjgY=
+github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0/go.mod h1:H5zW4RxReF/kINrgQoE1hsTJKZACCyUxXjLNz2Zw2sI=
 github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e h1:YuyL8jSRYD782QtcnRgkK1ZRXHQqgq+Ju1H1tSh6PWo=
 github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e/go.mod h1:GkPT5P9JoOTIRXRmFWxYgu1hhXgTFFTNc2hoG7WQc3g=
 github.com/getlantern/sing v0.9.7-lantern.7 h1:7mCz08uphN3zpl1h+svQBxbpEl2rxqf/xeHqW+bdisM=
