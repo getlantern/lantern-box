@@ -92,10 +92,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 		// Layouts arrive in configuration that may be newer than this build. One
 		// it can't apply must not cost the user the connection.
-		if strategy, err := compileLayout(layout); err != nil {
+		if strategy, err := layout.Strategy(); err != nil {
 			logger.Warn("ignoring initial_layout: ", err)
 		} else {
-			outboundDialer = &layoutDialer{Dialer: outboundDialer, strategy: strategy}
+			outboundDialer = &layoutDialer{Dialer: outboundDialer, rewriter: quicinitial.NewRewriter(strategy)}
 		}
 	}
 	networkList := options.Network.Build()
@@ -195,11 +195,13 @@ func (d *junkDialer) DialContext(ctx context.Context, network string, destinatio
 }
 
 // layoutDialer re-frames the QUIC Initial packets written to every UDP socket
-// it dials. sing-quic dials a fresh socket per port hop and starts a new QUIC
-// connection on each, so each socket gets its own re-framer.
+// it dials. sing-quic dials a fresh socket per port hop and carries the same
+// QUIC connection onto it, so the sockets share one re-framer: a handshake
+// still under way at a hop keeps its keys and its packet numbering. The
+// re-framer starts over when it sees a new connection's first Initial.
 type layoutDialer struct {
 	N.Dialer
-	strategy quicinitial.Strategy
+	rewriter *quicinitial.Rewriter
 }
 
 func (d *layoutDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -207,17 +209,5 @@ func (d *layoutDialer) DialContext(ctx context.Context, network string, destinat
 	if err != nil || N.NetworkName(network) != N.NetworkUDP {
 		return conn, err
 	}
-	return quicinitial.NewConn(conn, d.strategy), nil
-}
-
-func compileLayout(layout *option.InitialLayout) (quicinitial.Strategy, error) {
-	spec := layout.Spec
-	if layout.Name != "" {
-		named, ok := quicinitial.Named[layout.Name]
-		if !ok {
-			return nil, E.New("unknown layout: ", layout.Name)
-		}
-		spec = named
-	}
-	return spec.Compile()
+	return quicinitial.Wrap(conn, d.rewriter), nil
 }

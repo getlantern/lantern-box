@@ -181,10 +181,8 @@ func TestHysteria2XInitialLayoutFiles(t *testing.T) {
 			require.NoError(t, err)
 			// The client ignores what it doesn't understand. Here that is a
 			// failure: a layout that isn't applied has not been tested.
-			decoder := stdjson.NewDecoder(bytes.NewReader(raw))
-			decoder.DisallowUnknownFields()
-			var spec quicinitial.Spec
-			require.NoError(t, decoder.Decode(&spec))
+			spec, err := quicinitial.ParseSpec(raw)
+			require.NoError(t, err)
 			strategy, err := spec.Compile()
 			require.NoError(t, err)
 			// A packet with room to spare, so a layout that changes nothing
@@ -203,7 +201,11 @@ func TestHysteria2XInitialLayoutFiles(t *testing.T) {
 				"server_port": 1, "password": "pw", "initial_layout": `+string(raw)+`}]}`)
 			layout := loaded.Outbounds[0].Options.(*lbOption.Hysteria2XOutboundOptions).InitialLayout
 			require.NotNil(t, layout)
-			require.Equal(t, spec, layout.Spec, "the config loader must hand the client the layout in the file")
+			loadedSpec, err := quicinitial.ParseSpec(layout.Raw)
+			require.NoError(t, err)
+			require.Equal(t, spec, loadedSpec, "the config loader must hand the client the layout in the file")
+			_, err = layout.Strategy()
+			require.NoError(t, err)
 
 			packet := roomy()
 			laidOut := [][]byte{strategy(packet)}
@@ -227,6 +229,14 @@ func TestHysteria2XIgnoresLayoutItCannotApply(t *testing.T) {
 		"unknown name":  `"initial_layout": "no_such_layout"`,
 		"newer version": `"initial_layout": {"version": 99, "frames": [{"ping": 3}]}`,
 		"unknown item":  `"initial_layout": {"frames": [{"ping": 3}, {"not_yet_invented": true}]}`,
+		// Each of these must cost the layout and nothing else: a config that
+		// failed to load over one would take every outbound down with it.
+		"unknown field in an item": `"initial_layout": {"frames": [{"crypto": {"count": 1, "not_yet_invented": 2}}]}`,
+		"unknown field beside one": `"initial_layout": {"frames": [{"ping": 3, "not_yet_invented": 2}]}`,
+		"unknown top-level field":  `"initial_layout": {"not_yet_invented": true, "frames": [{"ping": 3}]}`,
+		"unknown split field":      `"initial_layout": {"split": {"at": "sni_mid", "not_yet_invented": 3}, "frames": [{"ping": 3}]}`,
+		"wrong type for a field":   `"initial_layout": {"order": 5, "frames": [{"ping": 3}]}`,
+		"neither name nor object":  `"initial_layout": true`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			relay := hysteria2XGet(t, extra)
@@ -362,6 +372,18 @@ func TestHysteria2XInitialLayoutKeepsDatagramsReadable(t *testing.T) {
 			require.LessOrEqual(t, len(datagram), 1452)
 		}
 	}
+}
+
+// A layout may grow a datagram by up to 64 bytes. A smaller
+// initial_packet_size keeps the grown datagram within the usual 1280.
+func TestHysteria2XInitialLayoutWithinDefaultSize(t *testing.T) {
+	relay := hysteria2XGet(t, `"initial_packet_size": 1216, "initial_layout": "decoy_crypto"`)
+	grown := false
+	for _, datagram := range relay.firstDatagrams(4) {
+		require.LessOrEqual(t, len(datagram), 1280)
+		grown = grown || len(datagram) > 1216
+	}
+	require.True(t, grown, "the layout used the room it was given")
 }
 
 // TestHysteria2XPassesHysteria2Options checks options hysteria2x shares with

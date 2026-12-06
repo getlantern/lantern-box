@@ -179,6 +179,18 @@ func (r *RangeSpec) pick() int {
 	return r.Min + step*rand.IntN((r.Max-r.Min)/step+1)
 }
 
+// ParseSpec reads a Spec from JSON. A field it doesn't know is an error,
+// wherever it is: a layout half understood is not the layout that was tested.
+func ParseSpec(raw []byte) (Spec, error) {
+	var spec Spec
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&spec); err != nil {
+		return Spec{}, err
+	}
+	return spec, nil
+}
+
 // Compile checks the Spec and returns the Strategy it describes. It fails on
 // anything it doesn't understand, including a Version newer than SpecVersion,
 // so that a layout is applied whole or not at all.
@@ -295,13 +307,15 @@ func (s Spec) layout(p *Initial, frames []FrameSpec, raw [][]byte) []byte {
 			count++
 		}
 	}
+	// A longer Length field takes its extra bytes from the same allowance.
+	grown := max(0, s.LengthSize-p.lengthSize)
 	room := make([]int, count)
 	for i := range room {
-		room[i] = p.Size() + p.Room
+		room[i] = p.Size() + p.Room - grown
 	}
 	shared := s.Coalesce && count > 1
 	if shared {
-		room[0] -= (count - 1) * p.Overhead
+		room[0] -= (count - 1) * (p.Overhead + grown)
 	}
 	spend := func(packet, n int) {
 		if shared {
@@ -353,11 +367,18 @@ func (s Spec) layout(p *Initial, frames []FrameSpec, raw [][]byte) []byte {
 		if f.Decoy == nil {
 			continue
 		}
-		lo, hi := f.Decoy.Min, f.Decoy.pick()
-		if lo == 0 && hi == 0 {
+		lo, hi := f.Decoy.Min, 0
+		if f.Decoy.Min == 0 && f.Decoy.Max == 0 {
 			lo, hi = minDecoy, 128
+		} else {
+			hi = f.Decoy.pick()
 		}
-		n := min(hi, len(last.Data), left(packetOf[i])-cryptoFrameSize(last.End(), 0))
+		// The frame's header grows with the data it carries, so the largest
+		// decoy that fits is found by shrinking.
+		n := min(hi, len(last.Data))
+		for n > 0 && cryptoFrameSize(last.End()-uint64(n), n) > left(packetOf[i]) {
+			n--
+		}
 		if n < max(lo, 1) {
 			continue
 		}

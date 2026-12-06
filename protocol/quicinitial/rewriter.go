@@ -5,6 +5,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"syscall"
 )
 
 const (
@@ -114,6 +115,7 @@ func (r *Rewriter) payloads(datagram []byte, h header, pkt *packet) (payloads []
 	initial.SNI = r.sni
 	initial.Room = max(0, min(maxGrowth, maxDatagram-len(datagram)))
 	initial.Overhead = h.pnOffset + pkt.pnLen + aeadOverhead
+	initial.lengthSize = h.lengthSize
 
 	single := r.layout(initial)
 	lengthSize = h.lengthSize
@@ -213,7 +215,11 @@ func (r *Rewriter) open(datagram []byte, h header) (*keys, *packet) {
 	if err != nil {
 		return nil, nil
 	}
+	// Keys that are new mean a connection that is new, or one starting over
+	// after a Retry. Nothing kept about the last one applies to it.
 	r.keys, r.serverKeys = k, server
+	r.numbers = numbering{}
+	r.stream, r.filled, r.sni, r.sniDone = nil, nil, Span{}, false
 	return k, pkt
 }
 
@@ -360,9 +366,32 @@ type Conn struct {
 }
 
 // NewConn returns conn with strategy applied to the Initial packets written to
-// it. Each socket carries one QUIC connection, so each gets its own Rewriter.
+// it, for a socket that carries a QUIC connection from start to finish.
 func NewConn(conn net.Conn, strategy Strategy) *Conn {
 	return &Conn{Conn: conn, rewriter: NewRewriter(strategy)}
+}
+
+// Wrap returns conn with rewriter applied to it. Sockets that carry the same
+// QUIC connection one after the other, as with port hopping, share a Rewriter.
+//
+// If conn gives access to its file descriptor, so does the result: a QUIC
+// stack needs it to size the socket's buffers and to keep datagrams from being
+// fragmented, and without it would run the whole connection on defaults.
+func Wrap(conn net.Conn, rewriter *Rewriter) net.Conn {
+	wrapped := &Conn{Conn: conn, rewriter: rewriter}
+	if raw, ok := conn.(syscall.Conn); ok {
+		return &syscallConn{Conn: wrapped, raw: raw}
+	}
+	return wrapped
+}
+
+type syscallConn struct {
+	*Conn
+	raw syscall.Conn
+}
+
+func (c *syscallConn) SyscallConn() (syscall.RawConn, error) {
+	return c.raw.SyscallConn()
 }
 
 func (c *Conn) Write(b []byte) (int, error) {

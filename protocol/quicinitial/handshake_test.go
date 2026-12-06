@@ -10,11 +10,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -489,4 +491,106 @@ func TestSpecDefaultItems(t *testing.T) {
 
 	require.Error(t, json.Unmarshal([]byte(`{"frames": [{"crypto": {"count": 1, "colour": 2}}]}`), new(Spec)))
 	require.Error(t, json.Unmarshal([]byte(`{"frames": [{"crypto": false}]}`), new(Spec)))
+}
+
+// A layout is read strictly at every level, so a field from a newer client
+// costs the whole layout and never half of it.
+func TestParseSpecRejectsUnknownFields(t *testing.T) {
+	_, err := ParseSpec([]byte(`{"coalesce": true, "split": {"at": "sni_mid"}, "frames": [{"crypto": {"count": 1}}, {"new_packet": true}, {"crypto": true}]}`))
+	require.NoError(t, err)
+	for _, raw := range []string{
+		`{"coalese": true}`,
+		`{"split": {"at": "sni_mid", "jitter": 3}}`,
+		`{"frames": [{"ping": 3, "repeat": 2}]}`,
+		`{"frames": [{"crypto": {"count": 1, "future": 2}}]}`,
+		`{"order": 5}`,
+		`true`,
+	} {
+		_, err := ParseSpec([]byte(raw))
+		require.Error(t, err, raw)
+	}
+}
+
+// A longer Length field and padding that fills the packet draw on the same
+// allowance. Counted apart, the layout came out a few bytes too big and the
+// packet went out unchanged.
+func TestSpecLengthSizeWithFillingPadding(t *testing.T) {
+	for _, size := range []int{4, 8} {
+		strategy, err := compile(t, fmt.Sprintf(`{"length_size": %d, "frames": [{"padding": {"min": 400}}, {"crypto": true}]}`, size))
+		require.NoError(t, err)
+		pc, err := handshake(t, strategy)
+		require.NoError(t, err)
+		_, payload, err := Decode(pc.sent[0])
+		require.NoError(t, err)
+		require.Equal(t, byte(framePadding), payload[0], "the layout was applied")
+		h, err := parseHeader(pc.sent[0])
+		require.NoError(t, err)
+		require.Equal(t, size, h.lengthSize)
+	}
+}
+
+// A decoy takes whatever room is left, and its header is a byte longer once
+// it carries 64 bytes or more. It must still fit, whatever the room.
+func TestSpecDecoyFitsAnyRoom(t *testing.T) {
+	strategy := Strategies["decoy_crypto"]
+	for padding := range 140 {
+		applied := 0
+		for range 40 {
+			p := &Initial{Crypto: []Chunk{{Data: make([]byte, 900)}}, Padding: padding}
+			if out := strategy(p); out != nil {
+				require.LessOrEqual(t, len(out), p.Size())
+				applied++
+			}
+		}
+		require.Equal(t, 40, applied, "room %d", padding)
+	}
+	// With only a maximum given, the decoy never exceeds it.
+	capped, err := compile(t, `{"frames": [{"decoy": {"max": 50}}, {"crypto": true}]}`)
+	require.NoError(t, err)
+	for range 400 {
+		p := &Initial{Crypto: []Chunk{{Data: make([]byte, 600)}}, Padding: 300}
+		initial, err := parseFrames(capped(p))
+		require.NoError(t, err)
+		// A pick of zero leaves the decoy out, and the real frame comes first.
+		if len(initial.Crypto) == 2 {
+			require.LessOrEqual(t, len(initial.Crypto[0].Data), 50)
+		}
+	}
+}
+
+// Sockets that carry one connection share a Rewriter, and a Rewriter that has
+// seen one connection starts over for the next.
+func TestRewriterStartsOverForANewConnection(t *testing.T) {
+	strategy, err := compile(t, `{"frames": [{"crypto": {"count": 1}}, {"new_packet": true}, {"crypto": true}]}`)
+	require.NoError(t, err)
+	first, err := handshake(t, func(*Initial) []byte { return nil })
+	require.NoError(t, err)
+	second, err := handshake(t, func(*Initial) []byte { return nil })
+	require.NoError(t, err)
+
+	rewriter := NewRewriter(strategy)
+	for _, original := range [][]byte{first.original[0], second.original[0]} {
+		out := rewriter.Outgoing(bytes.Clone(original))
+		require.Len(t, out, 2)
+		var decoder Decoder
+		for want, datagram := range out {
+			initial, _, err := decoder.Decode(datagram)
+			require.NoError(t, err)
+			require.Equal(t, uint64(want), initial.PacketNumber)
+		}
+	}
+}
+
+// Wrapping a socket must not hide its file descriptor from the QUIC stack.
+func TestWrapKeepsTheSocketDescriptor(t *testing.T) {
+	udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
+	require.NoError(t, err)
+	defer udp.Close()
+	wrapped := Wrap(udp, NewRewriter(Unchanged))
+	raw, ok := wrapped.(syscall.Conn)
+	require.True(t, ok)
+	_, err = raw.SyscallConn()
+	require.NoError(t, err)
+	_, ok = Wrap(struct{ net.Conn }{udp}, NewRewriter(Unchanged)).(syscall.Conn)
+	require.False(t, ok)
 }

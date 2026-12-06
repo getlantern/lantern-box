@@ -2,6 +2,7 @@ package option
 
 import (
 	O "github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 
 	"github.com/getlantern/lantern-box/protocol/quicinitial"
@@ -35,23 +36,27 @@ type Hysteria2XOutboundOptions struct {
 	// reassembles the same handshake. It is the name of a built-in layout or a
 	// layout written out as a quicinitial.Spec, so a new layout can be delivered
 	// as configuration. A layout this build doesn't know or understand is
-	// ignored, and the Initial goes out as the QUIC stack built it. It can't be
+	// ignored, and the Initial goes out as the QUIC stack built it. That is why
+	// the layout is kept as it was written and only read when the outbound
+	// starts: decoding it here would fail the whole config over a field from a
+	// newer client. It can't be
 	// combined with obfs, which already hides the Initial.
 	InitialLayout *InitialLayout `json:"initial_layout,omitempty"`
 }
 
 // InitialLayout is a QUIC Initial layout: in JSON either a string, the name of
-// a built-in layout, or an object, a quicinitial.Spec.
+// a built-in layout, or an object, a quicinitial.Spec. The object is kept as
+// JSON, undecoded.
 type InitialLayout struct {
 	Name string
-	Spec quicinitial.Spec
+	Raw  []byte
 }
 
 func (l InitialLayout) MarshalJSON() ([]byte, error) {
-	if l.Name != "" {
+	if l.Name != "" || len(l.Raw) == 0 {
 		return json.Marshal(l.Name)
 	}
-	return json.Marshal(l.Spec)
+	return l.Raw, nil
 }
 
 func (l *InitialLayout) UnmarshalJSON(b []byte) error {
@@ -59,7 +64,25 @@ func (l *InitialLayout) UnmarshalJSON(b []byte) error {
 	if len(b) > 0 && b[0] == '"' {
 		return json.Unmarshal(b, &l.Name)
 	}
-	return json.Unmarshal(b, &l.Spec)
+	l.Raw = append([]byte(nil), b...)
+	return nil
+}
+
+// Strategy returns the layout as something to apply to a packet, or an error
+// if this build can't apply all of it.
+func (l InitialLayout) Strategy() (quicinitial.Strategy, error) {
+	if l.Name != "" || len(l.Raw) == 0 {
+		spec, ok := quicinitial.Named[l.Name]
+		if !ok {
+			return nil, E.New("unknown layout: ", l.Name)
+		}
+		return spec.Compile()
+	}
+	spec, err := quicinitial.ParseSpec(l.Raw)
+	if err != nil {
+		return nil, err
+	}
+	return spec.Compile()
 }
 
 // PreInitialJunk is the junk to send before the Initial: in JSON a boolean or
@@ -67,6 +90,10 @@ func (l *InitialLayout) UnmarshalJSON(b []byte) error {
 type PreInitialJunk quicinitial.JunkSpec
 
 func (j PreInitialJunk) MarshalJSON() ([]byte, error) {
+	if j.Count == 0 {
+		// An object without a count reads back as a count of 1.
+		return json.Marshal(false)
+	}
 	if quicinitial.JunkSpec(j) == quicinitial.DefaultJunk {
 		return json.Marshal(true)
 	}

@@ -70,6 +70,9 @@ type Initial struct {
 	// otherwise each gets a datagram of its own. Together they must then fit
 	// the original packet's size plus Room, less Overhead for each extra one.
 	Coalesce bool
+
+	// lengthSize is the size of the Length field the packet arrived with.
+	lengthSize int
 }
 
 // Size returns the size of the packet's original payload: its frames and its
