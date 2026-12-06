@@ -705,5 +705,7 @@ func TestRewriterKeepsTheConnectionInUse(t *testing.T) {
 	var decoder Decoder
 	next, _, err := decoder.Decode(rewriter.Outgoing(bytes.Clone(live.original[1]))[0])
 	require.NoError(t, err)
-	require.Greater(t, next.PacketNumber, uint64(2), "the numbering carried on")
+	// Two wire numbers for each of the sends above. A connection dropped and
+	// started again would be back near zero.
+	require.Equal(t, uint64(2*(maxConnections+2)), next.PacketNumber, "the numbering carried on")
 }

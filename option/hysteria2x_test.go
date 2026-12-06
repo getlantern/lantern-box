@@ -44,11 +44,13 @@ func TestHysteria2XOptionsRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"frames":[{"crypto":true}],"from_a_newer_client":1}`), &layout))
 	_, err = layout.Strategy()
 	require.Error(t, err)
-	// The same for a layout written in JSON only this loader takes.
+	// A layout written in JSON only this loader takes, a trailing comma here,
+	// is applied like any other.
 	var options Hysteria2XOutboundOptions
-	require.NoError(t, json.Unmarshal([]byte(`{"initial_layout": {"frames": [{"crypto": true},], }}`), &options))
+	require.NoError(t, json.Unmarshal([]byte(`{"initial_layout": {"frames": [{"crypto": {"type_size": 2}},], }}`), &options))
 	_, err = options.InitialLayout.Strategy()
-	require.Error(t, err)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"frames": [{"crypto": {"type_size": 2}}]}`, string(options.InitialLayout.Raw))
 	_, err = json.Marshal(options)
 	require.NoError(t, err)
 

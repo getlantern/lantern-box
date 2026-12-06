@@ -1,7 +1,6 @@
 package option
 
 import (
-	"bytes"
 	stdjson "encoding/json"
 
 	O "github.com/sagernet/sing-box/option"
@@ -60,9 +59,9 @@ func (l InitialLayout) MarshalJSON() ([]byte, error) {
 		return json.Marshal(l.Name)
 	}
 	if !stdjson.Valid(l.Raw) {
-		// Nothing a reader could use, and invalid output would fail the
-		// marshalling of everything around it. Strategy refuses this too.
-		return json.Marshal("")
+		// Only a Raw set by hand can be invalid, and writing it out would fail
+		// the marshalling of everything around it.
+		return nil, E.New("initial_layout: not valid JSON")
 	}
 	return l.Raw, nil
 }
@@ -72,16 +71,19 @@ func (l *InitialLayout) UnmarshalJSON(b []byte) error {
 	if len(b) > 0 && b[0] == '"' {
 		return json.Unmarshal(b, &l.Name)
 	}
-	// Kept compact, so that it reads back the same after being written out.
-	// What can't be compacted is kept as it is: this loader takes JSON the
-	// standard one doesn't, a trailing comma for one, and whether the layout
-	// can be used is for Strategy to say, not for the config to fail over.
-	var compact bytes.Buffer
-	if err := stdjson.Compact(&compact, b); err != nil {
-		l.Raw = append([]byte(nil), b...)
-		return nil
+	// The config loader takes JSON the standard package doesn't, a trailing
+	// comma for one. The layout is read with the loader's rules and kept as
+	// standard JSON, so that it is applied however it was written and reads
+	// back the same after being written out.
+	var value any
+	if err := json.Unmarshal(b, &value); err != nil {
+		return err
 	}
-	l.Raw = compact.Bytes()
+	raw, err := stdjson.Marshal(value)
+	if err != nil {
+		return err
+	}
+	l.Raw = raw
 	return nil
 }
 

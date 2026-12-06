@@ -143,8 +143,8 @@ func (r *Rewriter) payloads(c *connection, datagram []byte, h header, pkt *packe
 	// that much of its padding, which the layout was told to leave free.
 	room := min(maxGrowth, max(len(datagram), maxDatagram)-len(datagram)) - (lengthSize - h.lengthSize)
 	size := original + min(room, 0)
-	if size < minPayload {
-		// Too small to seal: header protection samples the payload.
+	if room < 0 && size < minPayload {
+		// Shrunk too small to seal: header protection samples the payload.
 		return nil, false, 0
 	}
 	payloads = slices.DeleteFunc(initial.Packets, func(p []byte) bool { return len(p) == 0 })
