@@ -182,11 +182,17 @@ func (r *RangeSpec) pick() int {
 // ParseSpec reads a Spec from JSON. A field it doesn't know is an error,
 // wherever it is: a layout half understood is not the layout that was tested.
 func ParseSpec(raw []byte) (Spec, error) {
+	if raw = bytes.TrimSpace(raw); len(raw) == 0 || raw[0] != '{' {
+		return Spec{}, errors.New("a layout is a JSON object")
+	}
 	var spec Spec
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&spec); err != nil {
 		return Spec{}, err
+	}
+	if decoder.More() {
+		return Spec{}, errors.New("a layout is one JSON object, with nothing after it")
 	}
 	return spec, nil
 }
@@ -367,12 +373,11 @@ func (s Spec) layout(p *Initial, frames []FrameSpec, raw [][]byte) []byte {
 		if f.Decoy == nil {
 			continue
 		}
-		lo, hi := f.Decoy.Min, 0
-		if f.Decoy.Min == 0 && f.Decoy.Max == 0 {
-			lo, hi = minDecoy, 128
-		} else {
-			hi = f.Decoy.pick()
+		size := *f.Decoy
+		if size.Min == 0 && size.Max == 0 {
+			size = RangeSpec{Min: minDecoy, Max: 128}
 		}
+		lo, hi := size.Min, size.pick()
 		// The frame's header grows with the data it carries, so the largest
 		// decoy that fits is found by shrinking.
 		n := min(hi, len(last.Data))

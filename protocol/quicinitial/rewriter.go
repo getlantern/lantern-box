@@ -5,7 +5,6 @@ import (
 	"net"
 	"slices"
 	"sync"
-	"syscall"
 )
 
 const (
@@ -33,11 +32,25 @@ var errUndecryptable = errors.New("not an Initial packet these keys open")
 // reorder, split and duplicate CRYPTO frames and to place padding anywhere.
 type Strategy func(p *Initial) []byte
 
-// Rewriter re-frames the Initial packets of one QUIC connection.
+// maxConnections is how many QUIC connections a Rewriter follows at once. One
+// socket carries one, and a dialer's sockets carry one after another, with the
+// last still closing down as the next starts.
+const maxConnections = 4
+
+// Rewriter re-frames the Initial packets of the QUIC connections written
+// through it. It tells connections apart by their Initial keys, so the sockets
+// a connection hops across can share one, and an Initial left over from one
+// connection doesn't disturb another.
 type Rewriter struct {
 	strategy Strategy
 
-	mu         sync.Mutex
+	mu sync.Mutex
+	// connections holds the most recently started first.
+	connections []*connection
+}
+
+// connection is what a Rewriter keeps about one QUIC connection.
+type connection struct {
 	keys       *keys
 	serverKeys *keys
 	numbers    numbering
@@ -73,14 +86,14 @@ func (r *Rewriter) Outgoing(datagram []byte) [][]byte {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	k, pkt := r.open(datagram, h)
+	c, pkt := r.open(datagram, h)
 	if pkt == nil {
 		return unchanged
 	}
-	payloads, coalesce, lengthSize := r.payloads(datagram, h, pkt)
+	payloads, coalesce, lengthSize := r.payloads(c, datagram, h, pkt)
 	if payloads == nil {
-		if !r.numbers.active {
-			r.numbers.assign(pkt.pn, 1)
+		if !c.numbers.active {
+			c.numbers.assign(pkt.pn, 1)
 			return unchanged
 		}
 		// Once the wire has its own packet numbers every Initial packet has to
@@ -89,10 +102,10 @@ func (r *Rewriter) Outgoing(datagram []byte) [][]byte {
 	}
 	trailing := datagram[h.end:]
 	var out [][]byte
-	for i, wire := range r.numbers.assign(pkt.pn, len(payloads)) {
+	for i, wire := range c.numbers.assign(pkt.pn, len(payloads)) {
 		numbered := *pkt
 		numbered.pn = wire
-		sealed := k.seal(datagram, &numbered, payloads[i], lengthSize)
+		sealed := c.keys.seal(datagram, &numbered, payloads[i], lengthSize)
 		if coalesce && i > 0 {
 			out[0] = append(out[0], sealed...)
 		} else {
@@ -105,14 +118,14 @@ func (r *Rewriter) Outgoing(datagram []byte) [][]byte {
 
 // payloads runs the layout on a packet and returns the payloads to send, each
 // padded to size, or nil to send the packet as it is.
-func (r *Rewriter) payloads(datagram []byte, h header, pkt *packet) (payloads [][]byte, coalesce bool, lengthSize int) {
+func (r *Rewriter) payloads(c *connection, datagram []byte, h header, pkt *packet) (payloads [][]byte, coalesce bool, lengthSize int) {
 	initial, err := parseFrames(pkt.payload)
 	if err != nil {
 		return nil, false, 0
 	}
-	r.observe(initial.Crypto)
+	c.observe(initial.Crypto)
 	initial.PacketNumber = pkt.pn
-	initial.SNI = r.sni
+	initial.SNI = c.sni
 	initial.Room = max(0, min(maxGrowth, maxDatagram-len(datagram)))
 	initial.Overhead = h.pnOffset + pkt.pnLen + aeadOverhead
 	initial.lengthSize = h.lengthSize
@@ -125,13 +138,14 @@ func (r *Rewriter) payloads(datagram []byte, h header, pkt *packet) (payloads []
 	}
 	original := len(pkt.payload)
 	// A longer Length field grows the datagram too.
+	// room is how far the payload may grow. It is negative when the Length
+	// field grows in a datagram that can't: the payload then has to give up
+	// that much of its padding, which the layout was told to leave free.
 	room := min(maxGrowth, max(len(datagram), maxDatagram)-len(datagram)) - (lengthSize - h.lengthSize)
-	if room < 0 {
-		return nil, false, 0
-	}
+	size := original + min(room, 0)
 	payloads = slices.DeleteFunc(initial.Packets, func(p []byte) bool { return len(p) == 0 })
 	switch {
-	case len(payloads) > maxPackets || len(payloads) > 1 && r.numbers.full():
+	case len(payloads) > maxPackets || len(payloads) > 1 && c.numbers.full():
 		return nil, false, 0
 	case len(payloads) > 1 && initial.Coalesce:
 		overhead := initial.Overhead + lengthSize - h.lengthSize
@@ -144,7 +158,7 @@ func (r *Rewriter) payloads(datagram []byte, h header, pkt *packet) (payloads []
 			return nil, false, 0
 		}
 		last := len(payloads) - 1
-		payloads[last] = AppendPadding(payloads[last], original-total)
+		payloads[last] = AppendPadding(payloads[last], size-total)
 		return payloads, true, lengthSize
 	case len(payloads) > 1:
 		// A datagram that carries an Initial packet must be 1200 bytes or
@@ -153,11 +167,11 @@ func (r *Rewriter) payloads(datagram []byte, h header, pkt *packet) (payloads []
 			if len(p) > original+room {
 				return nil, false, 0
 			}
-			size := original
+			full := size
 			if i < len(payloads)-1 {
-				size += len(datagram) - h.end
+				full += len(datagram) - h.end
 			}
-			payloads[i] = AppendPadding(p, size-len(p))
+			payloads[i] = AppendPadding(p, full-len(p))
 		}
 		return payloads, false, lengthSize
 	case len(payloads) == 1:
@@ -166,7 +180,7 @@ func (r *Rewriter) payloads(datagram []byte, h header, pkt *packet) (payloads []
 	if single == nil || len(single) > original+room {
 		return nil, false, 0
 	}
-	return [][]byte{AppendPadding(single, original-len(single))}, false, lengthSize
+	return [][]byte{AppendPadding(single, size-len(single))}, false, lengthSize
 }
 
 // Incoming takes a datagram from the server and returns the datagram to hand
@@ -176,35 +190,44 @@ func (r *Rewriter) payloads(datagram []byte, h header, pkt *packet) (payloads []
 func (r *Rewriter) Incoming(datagram []byte) []byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.numbers.active || r.serverKeys == nil {
-		return datagram
+	var h header
+	parsed := false
+	for _, c := range r.connections {
+		if !c.numbers.active {
+			continue
+		}
+		if !parsed {
+			var err error
+			if h, err = parseHeader(datagram); err != nil {
+				return datagram
+			}
+			parsed = true
+		}
+		pkt, err := c.serverKeys.open(datagram, h)
+		if err != nil {
+			continue
+		}
+		payload, ok := c.numbers.translate(pkt.payload)
+		if !ok {
+			return datagram
+		}
+		payload = AppendPadding(payload, max(len(pkt.payload), minPayload)-len(payload))
+		out := c.serverKeys.seal(datagram, pkt, payload, h.lengthSize)
+		return append(out, datagram[h.end:]...)
 	}
-	h, err := parseHeader(datagram)
-	if err != nil {
-		return datagram
-	}
-	pkt, err := r.serverKeys.open(datagram, h)
-	if err != nil {
-		return datagram
-	}
-	payload, ok := r.numbers.translate(pkt.payload)
-	if !ok {
-		return datagram
-	}
-	payload = AppendPadding(payload, max(len(pkt.payload), minPayload)-len(payload))
-	out := r.serverKeys.seal(datagram, pkt, payload, h.lengthSize)
-	return append(out, datagram[h.end:]...)
+	return datagram
 }
 
-// open decrypts the Initial packet at the start of datagram. Initial keys come
-// from the Destination Connection ID of the connection's first Initial, and
-// stay in use after the client switches to the server's connection ID, so the
-// keys that worked last are tried first. A Retry starts over with keys from the
-// new connection ID, which the second attempt covers.
-func (r *Rewriter) open(datagram []byte, h header) (*keys, *packet) {
-	if r.keys != nil {
-		if pkt, err := r.keys.open(datagram, h); err == nil {
-			return r.keys, pkt
+// open decrypts the Initial packet at the start of datagram and says which
+// connection it belongs to. Initial keys come from the Destination Connection
+// ID of a connection's first Initial, and stay in use after the client switches
+// to the server's connection ID, so the keys of the connections already known
+// are tried first. A packet that opens only with keys from its own connection
+// ID starts a connection: a new one, or one starting over after a Retry.
+func (r *Rewriter) open(datagram []byte, h header) (*connection, *packet) {
+	for _, c := range r.connections {
+		if pkt, err := c.keys.open(datagram, h); err == nil {
+			return c, pkt
 		}
 	}
 	k, server, err := deriveKeys(h.dcid)
@@ -215,12 +238,12 @@ func (r *Rewriter) open(datagram []byte, h header) (*keys, *packet) {
 	if err != nil {
 		return nil, nil
 	}
-	// Keys that are new mean a connection that is new, or one starting over
-	// after a Retry. Nothing kept about the last one applies to it.
-	r.keys, r.serverKeys = k, server
-	r.numbers = numbering{}
-	r.stream, r.filled, r.sni, r.sniDone = nil, nil, Span{}, false
-	return k, pkt
+	c := &connection{keys: k, serverKeys: server}
+	r.connections = append([]*connection{c}, r.connections...)
+	if len(r.connections) > maxConnections {
+		r.connections = r.connections[:maxConnections]
+	}
+	return c, pkt
 }
 
 // layout runs the strategy. A strategy that panics, as generated code may,
@@ -236,7 +259,7 @@ func (r *Rewriter) layout(p *Initial) (payload []byte) {
 
 // observe records the CRYPTO data of a packet and looks for the SNI once
 // enough of the ClientHello has gone by.
-func (r *Rewriter) observe(chunks []Chunk) {
+func (r *connection) observe(chunks []Chunk) {
 	if r.sniDone {
 		return
 	}
@@ -374,24 +397,13 @@ func NewConn(conn net.Conn, strategy Strategy) *Conn {
 // Wrap returns conn with rewriter applied to it. Sockets that carry the same
 // QUIC connection one after the other, as with port hopping, share a Rewriter.
 //
-// If conn gives access to its file descriptor, so does the result: a QUIC
-// stack needs it to size the socket's buffers and to keep datagrams from being
-// fragmented, and without it would run the whole connection on defaults.
-func Wrap(conn net.Conn, rewriter *Rewriter) net.Conn {
-	wrapped := &Conn{Conn: conn, rewriter: rewriter}
-	if raw, ok := conn.(syscall.Conn); ok {
-		return &syscallConn{Conn: wrapped, raw: raw}
-	}
-	return wrapped
-}
-
-type syscallConn struct {
-	*Conn
-	raw syscall.Conn
-}
-
-func (c *syscallConn) SyscallConn() (syscall.RawConn, error) {
-	return c.raw.SyscallConn()
+// The result deliberately gives no access to conn's file descriptor. A QUIC
+// stack that has it sends and receives on the descriptor directly, and the
+// Initial packets would go out as the stack built them. Whatever needs the
+// descriptor, such as sizing the socket's buffers, is done on conn before it
+// is wrapped.
+func Wrap(conn net.Conn, rewriter *Rewriter) *Conn {
+	return &Conn{Conn: conn, rewriter: rewriter}
 }
 
 func (c *Conn) Write(b []byte) (int, error) {

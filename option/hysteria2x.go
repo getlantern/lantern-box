@@ -1,6 +1,9 @@
 package option
 
 import (
+	"bytes"
+	stdjson "encoding/json"
+
 	O "github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
@@ -64,7 +67,12 @@ func (l *InitialLayout) UnmarshalJSON(b []byte) error {
 	if len(b) > 0 && b[0] == '"' {
 		return json.Unmarshal(b, &l.Name)
 	}
-	l.Raw = append([]byte(nil), b...)
+	// Kept compact, so that it reads back the same after being written out.
+	var compact bytes.Buffer
+	if err := stdjson.Compact(&compact, b); err != nil {
+		return err
+	}
+	l.Raw = compact.Bytes()
 	return nil
 }
 

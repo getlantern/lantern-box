@@ -209,5 +209,9 @@ func (d *layoutDialer) DialContext(ctx context.Context, network string, destinat
 	if err != nil || N.NetworkName(network) != N.NetworkUDP {
 		return conn, err
 	}
+	// The wrapper hides the socket from the QUIC stack, which would otherwise
+	// write to it directly and skip the re-framing, so the stack can't size the
+	// socket's buffers. Do it here.
+	qtls.SetDesiredBufferSizes(conn)
 	return quicinitial.Wrap(conn, d.rewriter), nil
 }

@@ -16,6 +16,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -505,6 +506,8 @@ func TestParseSpecRejectsUnknownFields(t *testing.T) {
 		`{"frames": [{"crypto": {"count": 1, "future": 2}}]}`,
 		`{"order": 5}`,
 		`true`,
+		`null`,
+		`{"frames": [{"ping": 3}]} {"not_yet_invented": 1}`,
 	} {
 		_, err := ParseSpec([]byte(raw))
 		require.Error(t, err, raw)
@@ -581,16 +584,91 @@ func TestRewriterStartsOverForANewConnection(t *testing.T) {
 	}
 }
 
-// Wrapping a socket must not hide its file descriptor from the QUIC stack.
-func TestWrapKeepsTheSocketDescriptor(t *testing.T) {
-	udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
+// A QUIC stack given a bare UDP socket sends on its file descriptor and
+// skips the socket's Write. The wrapper must stand in the way of that.
+func TestWrapIsNotBypassedOnARealSocket(t *testing.T) {
+	serverTLS, clientTLS := testTLSConfig(t)
+	listener, err := quic.ListenAddr("127.0.0.1:0", serverTLS, nil)
+	require.NoError(t, err)
+	defer listener.Close()
+	udp, err := net.DialUDP("udp", nil, listener.Addr().(*net.UDPAddr))
 	require.NoError(t, err)
 	defer udp.Close()
-	wrapped := Wrap(udp, NewRewriter(Unchanged))
-	raw, ok := wrapped.(syscall.Conn)
-	require.True(t, ok)
-	_, err = raw.SyscallConn()
+
+	var calls atomic.Int32
+	wrapped := Wrap(udp, NewRewriter(func(*Initial) []byte {
+		calls.Add(1)
+		return nil
+	}))
+	_, exposed := net.Conn(wrapped).(syscall.Conn)
+	require.False(t, exposed)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := quic.DialConn(ctx, wrapped, clientTLS, &quic.Config{HandshakeIdleTimeout: 3 * time.Second})
 	require.NoError(t, err)
-	_, ok = Wrap(struct{ net.Conn }{udp}, NewRewriter(Unchanged)).(syscall.Conn)
-	require.False(t, ok)
+	defer conn.CloseWithError(0, "")
+	require.Positive(t, calls.Load(), "the layout saw the Initial packets")
+}
+
+// An Initial left over from one connection must not disturb another that
+// shares the Rewriter.
+func TestRewriterKeepsConnectionsApart(t *testing.T) {
+	strategy, err := compile(t, `{"frames": [{"crypto": {"count": 1}}, {"new_packet": true}, {"crypto": true}]}`)
+	require.NoError(t, err)
+	noop := func(*Initial) []byte { return nil }
+	a, err := handshake(t, noop)
+	require.NoError(t, err)
+	b, err := handshake(t, noop)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(b.original), 2)
+
+	numbers := func(datagrams [][]byte) (out []uint64) {
+		var decoder Decoder
+		for _, datagram := range datagrams {
+			initial, _, err := decoder.Decode(datagram)
+			require.NoError(t, err)
+			out = append(out, initial.PacketNumber)
+		}
+		return out
+	}
+	rewriter := NewRewriter(strategy)
+	require.Equal(t, []uint64{0, 1}, numbers(rewriter.Outgoing(bytes.Clone(b.original[0]))))
+	// A straggler from connection a, then b carries on where it was.
+	rewriter.Outgoing(bytes.Clone(a.original[0]))
+	next := numbers(rewriter.Outgoing(bytes.Clone(b.original[1])))
+	require.Equal(t, uint64(2), next[0])
+}
+
+// A longer Length field in a datagram that can't grow is paid for out of the
+// packet's padding.
+func TestSpecLengthSizeInAFullSizeDatagram(t *testing.T) {
+	strategy, err := compile(t, `{"length_size": 4, "frames": [{"crypto": true}]}`)
+	require.NoError(t, err)
+	original := sealTestInitial(t, AppendCrypto(nil, 0, make([]byte, 300)), maxDatagram)
+	out := NewRewriter(strategy).Outgoing(bytes.Clone(original))
+	require.Len(t, out, 1)
+	require.Len(t, out[0], maxDatagram)
+	h, err := parseHeader(out[0])
+	require.NoError(t, err)
+	require.Equal(t, 4, h.lengthSize)
+}
+
+// sealTestInitial returns a client Initial packet that carries frames, padded
+// to fill a datagram of the given size.
+func sealTestInitial(t *testing.T, frames []byte, size int) []byte {
+	t.Helper()
+	pc, err := handshake(t, func(*Initial) []byte { return nil })
+	require.NoError(t, err)
+	template := pc.original[0]
+	h, err := parseHeader(template)
+	require.NoError(t, err)
+	k, _, err := deriveKeys(h.dcid)
+	require.NoError(t, err)
+	pkt, err := k.open(template, h)
+	require.NoError(t, err)
+	payload := AppendPadding(frames, len(pkt.payload)+size-h.end-len(frames))
+	sealed := k.seal(template, pkt, payload, h.lengthSize)
+	require.Len(t, sealed, size)
+	return sealed
 }
