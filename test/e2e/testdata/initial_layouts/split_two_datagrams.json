@@ -1,0 +1,6 @@
+{
+  "note": "The first Initial is cut in the middle of the server name and sent as two Initial packets in two datagrams.",
+  "split": {"at": "sni_mid"},
+  "order": "ascending",
+  "frames": [{"crypto": {"count": 1}}, {"new_packet": true}, {"crypto": true}]
+}

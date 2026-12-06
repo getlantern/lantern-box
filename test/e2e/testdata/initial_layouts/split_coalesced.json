@@ -1,0 +1,5 @@
+{
+  "note": "Each Initial becomes two Initial packets in one datagram, the second carrying everything after the first CRYPTO frame.",
+  "coalesce": true,
+  "frames": [{"crypto": {"count": 1}}, {"new_packet": true}, {"crypto": true}]
+}

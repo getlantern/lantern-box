@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "note": "Splits the CRYPTO data at the middle of the server name, sends the pieces in descending offset order, and writes each frame type as a 2-byte varint. quic-go reassembles by offset and accepts the over-long type. A censor that skips non-minimal frame types, or that expects in-order CRYPTO data, loses the SNI.",
+  "split": {"at": "sni_mid"},
+  "order": "descending",
+  "frames": [
+    {"crypto": {"type_size": 2, "offset_size": 2}},
+    {"other": true}
+  ]
+}

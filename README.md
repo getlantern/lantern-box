@@ -694,13 +694,90 @@ Point your browser's SOCKS5 proxy at `127.0.0.1:1080` and you're done.
 
 ### Hysteria2X
 
-The stock sing-box [hysteria2](https://sing-box.sagernet.org/configuration/outbound/hysteria2/) outbound, plus client-side evasions against QUIC censorship. It's a drop-in client for an **unmodified hysteria2 server**: keep the server's `"type": "hysteria2"` inbound as it is, and change only the client outbound's `type` to `hysteria2x`. It accepts every hysteria2 outbound option, plus these:
+The stock sing-box [hysteria2](https://sing-box.sagernet.org/configuration/outbound/hysteria2/) outbound, plus client-side evasions against QUIC censorship. It's a drop-in client for an **unmodified hysteria2 server**: keep the server's `"type": "hysteria2"` inbound as it is, and change only the client outbound's `type` to `hysteria2x`. It accepts every hysteria2 outbound option except `realm`, plus these:
 
 | Option | Default | Effect |
 |---|---|---|
-| `pre_initial_junk` | `false` | Sends one random 8–64 byte datagram on each new UDP flow, including each port hop, before the QUIC Initial. |
+| `pre_initial_junk` | `false` | Sends random datagrams on each new UDP flow, including each port hop, before the QUIC Initial. `true` sends one of 8–64 bytes; `{"count": 3, "min": 100, "max": 300}` sets how many and how big (at most 16, each under 1200 bytes). |
+| `chrome_parrot` | `false` | Makes the QUIC handshake look like Chrome's. Stock hysteria2 has this on; here it is opt-in, and `disable_chrome_parrot` does nothing. See below. |
+| `initial_layout` | none | Re-frames the client's QUIC Initial packets. The name of a built-in layout (`padded_split`, `decoy_crypto`, `reversed_split`, `long_length`, `long_frame_type`) or a layout written out as an object. |
 
 **Why `pre_initial_junk` works:** China's GFW decrypts QUIC Initials and blocks by SNI. It assumes the first datagram of a UDP flow is the Initial, and when it can't parse that datagram it stops inspecting the flow, so the real Initial goes through uninspected (GFW Report, [Exposing and Circumventing SNI-based QUIC Censorship of the Great Firewall of China](https://gfw.report/publications/usenixsecurity25/en/), USENIX Security 2025, §7). The server drops the junk without replying: it's a long-header packet under 1200 bytes with an unknown version, so quic-go discards it before version negotiation.
+
+**Why `chrome_parrot` is off by default:** without it, quic-go cuts the server name across the first two datagrams, so a censor that decrypts one packet at a time never holds the whole name. Chrome parrot mode replaces that with Chrome's own framing, where the name usually sits whole in a single datagram. Turn it on where looking like Chrome matters more than hiding the name from a per-packet parser, and consider pairing it with an `initial_layout`.
+
+**What `initial_layout` does:** QUIC Initial packets are encrypted with keys anyone can derive from the packet, so the client can open its own Initial, lay the frames out differently and seal it again. The server reassembles the same ClientHello. The layouts are ports of ones [CircumVolve](https://github.com/alizohaib/ccs26-circumvolve) (Zohaib et al., ACM CCS 2026) found to pass SNI filters, changed where the original would make a quic-go server end the handshake:
+
+| Layout | What the first Initial looks like |
+|---|---|
+| `padded_split` | 200–324 bytes of PADDING first, then the ClientHello cut in two CRYPTO frames in the middle of the server name. |
+| `decoy_crypto` | A CRYPTO frame that isn't the start of the ClientHello, then up to 400 bytes of PADDING, then the real CRYPTO frames. The decoy repeats real data at its true offset. |
+| `reversed_split` | The ClientHello cut in the middle of the server name and sent last piece first, with PADDING after the first frame. |
+| `long_length` | The header's Length field as an 8-byte varint. Frames are unchanged. |
+| `long_frame_type` | Every CRYPTO frame's type written in two bytes (`0x40 0x06`) where one is usual. Not a CircumVolve original: a CircumVolve run over this code found that quic-go accepts it, and a parser that expects the byte `0x06` can't follow the packet. |
+
+**Layouts as configuration:** the built-in names are shorthand. `initial_layout` also takes the layout itself, so a new finding ships as config and not as a client release. `reversed_split` written out:
+
+```json
+"initial_layout": {
+  "split": {"at": "sni_mid"},
+  "order": "descending",
+  "frames": [
+    {"crypto": {"count": 1}},
+    {"padding": {"min": 64, "max": 127}},
+    {"other": true},
+    {"crypto": true}
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `version` | Layout format version, 1 if absent. A client ignores a layout newer than it understands. |
+| `note` | Free text. |
+| `length_size` | Size of the header's Length varint: 2, 4 or 8. |
+| `split` | Cuts CRYPTO frames: `"at": "sni_mid"` in the middle of the server name, `"every": N` into pieces of N bytes. |
+| `order` | Order of the CRYPTO pieces: `wire`, `ascending`, `descending`, `shuffle`. |
+| `frames` | The packet's contents front to back. Each entry is one of the items below. |
+| `coalesce` | With `new_packet`: `true` sends the packets in one datagram. |
+
+| `frames` item | Meaning |
+|---|---|
+| `{"crypto": {"count", "type_size", "offset_size", "length_size"}}` | The next `count` CRYPTO pieces (all that are left if absent, or with `"crypto": true`), with the frame's type, offset and length written as varints of the given size: 1, 2, 4 or 8. |
+| `{"padding": {"min", "max", "step"}}` | PADDING, a random size in the range, capped by the room left in the packet. |
+| `{"decoy": {"min", "max"}}` | A CRYPTO frame repeating the tail of the packet's real CRYPTO data at its true offset. |
+| `{"other": true}` | The packet's own ACK and PING frames. They go first if no item places them. |
+| `{"ping": N}` | N PING frames. |
+| `{"new_packet": true}` | Ends the current Initial packet and starts another, which the items after it fill. See "Splitting a packet" below. |
+| `{"raw": "hex"}` | Bytes placed as they are, for an encoding with no name here. |
+
+An item that takes every default is written `true`, as in `{"crypto": true}` or `{"decoy": true}`. Don't write it as an empty object: sing-box's config loader drops empty objects, the item arrives naming nothing, and the layout is ignored.
+
+**Splitting a packet:** `new_packet` turns one Initial packet into up to four, each a complete Initial packet with its own packet number. The server reassembles the ClientHello from all of them. By default each goes out in its own datagram, padded to the original's size. With `"coalesce": true` at the top level they share one datagram, one after the other, and together must fit the original size plus 64 bytes. The client's QUIC stack doesn't know its packet was split, so the outbound renumbers Initial packets on the way out and rewrites the server's Initial acknowledgements on the way back.
+
+```json
+"initial_layout": {
+  "split": {"at": "sni_mid"},
+  "order": "ascending",
+  "frames": [{"crypto": {"count": 1}}, {"new_packet": true}, {"crypto": true}]
+}
+```
+
+**Changing the ClientHello itself:** that is the job of the outbound's ordinary `tls` options, which hysteria2x takes as hysteria2 does and which already ship as configuration. The ones that change what a censor reading the server name sees:
+
+| `tls` option | Effect on the ClientHello |
+|---|---|
+| `server_name` | Goes out exactly as written, letter case included. `"eXaMpLe.CoM"` reaches the wire that way, and servers compare names without regard to case. |
+| `curve_preferences` | Which key shares are offered. Go's default includes the post-quantum `X25519MLKEM768`, whose key share makes the ClientHello span two packets. `["X25519"]` shrinks it to under 600 bytes, all in one packet, which is easier for a censor and not harder. |
+| `ech` | Encrypted Client Hello: the real name is encrypted and the visible hello names the ECH provider. The server's inbound needs the matching `tls.ech` key. |
+
+`TestHysteria2XClientHelloOptions` checks each of them on the wire together with a layout. What `tls` can't do is add extensions, pad the hello or reorder its extensions: Go's TLS stack writes those, and changing them means a different TLS stack, not a config option.
+
+Whatever a layout says, every byte of the ClientHello goes out at its own offset: pieces no item names are added at the end. A layout too big for the packet leaves that packet as quic-go built it, and no datagram is grown past 1452 bytes, the most a quic-go server reads. A layout the client can't apply (an unknown name, a newer `version`, an item it doesn't know) is ignored with a warning in the log, and the connection goes ahead without it.
+
+A layout meant for clients' configuration belongs in `test/e2e/testdata/initial_layouts/` first: `TestHysteria2XInitialLayoutFiles` runs every file there through a hysteria2x outbound and a stock hysteria2 inbound.
+
+Each built-in layout is tested against a stock hysteria2 server. None has been measured against a real censor from this code yet, so treat a layout as a candidate to try in a region, not a known fix. A layout from configuration is only as safe as its author made it: `raw` bytes and over-long encodings can make a server refuse the handshake. `initial_layout` can't be combined with `obfs`, and the config is rejected if both are set.
 
 **When to use it:** A censor that inspects QUIC by SNI, like China's since April 2024. It stacks with hysteria2's own ECH (`tls.ech`) and with quic-go's default SNI slicing. Leave salamander `obfs` off, because obfs already hides the Initial.
 

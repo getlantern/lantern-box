@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
+	qtls "github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing-quic/hysteria"
 	"github.com/sagernet/sing-quic/hysteria2"
 	"github.com/sagernet/sing/common"
@@ -28,7 +29,7 @@ import (
 
 	"github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
-	"github.com/getlantern/lantern-box/protocol/internal/quicjunk"
+	"github.com/getlantern/lantern-box/protocol/quicinitial"
 )
 
 func RegisterOutbound(registry *outbound.Registry) {
@@ -50,7 +51,12 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	if options.Realm != nil {
+		return nil, E.New("hysteria2x does not support realm")
+	}
 	var salamanderPassword string
+	var geckoPassword string
+	var geckoMinPacketSize, geckoMaxPacketSize int
 	if options.Obfs != nil {
 		if options.Obfs.Password == "" {
 			return nil, E.New("missing obfs password")
@@ -58,6 +64,10 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		switch options.Obfs.Type {
 		case hysteria2.ObfsTypeSalamander:
 			salamanderPassword = options.Obfs.Password
+		case hysteria2.ObfsTypeGecko:
+			geckoPassword = options.Obfs.Password
+			geckoMinPacketSize = options.Obfs.GeckoOptions.MinPacketSize
+			geckoMaxPacketSize = options.Obfs.GeckoOptions.MaxPacketSize
 		default:
 			return nil, E.New("unknown obfs type: ", options.Obfs.Type)
 		}
@@ -67,8 +77,26 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	if options.PreInitialJunk {
-		outboundDialer = &junkDialer{Dialer: outboundDialer}
+	if junk := options.PreInitialJunk; junk != nil && junk.Count > 0 {
+		spec := quicinitial.JunkSpec(*junk)
+		if err := spec.Validate(); err != nil {
+			return nil, E.Cause(err, "pre_initial_junk")
+		}
+		outboundDialer = &junkDialer{Dialer: outboundDialer, junk: spec}
+	}
+	if layout := options.InitialLayout; layout != nil {
+		if options.Obfs != nil {
+			// sing-quic applies obfs above the dialer's socket, so the Initial
+			// would reach the re-framer already scrambled and pass through as is.
+			return nil, E.New("initial_layout has no effect with obfs")
+		}
+		// Layouts arrive in configuration that may be newer than this build. One
+		// it can't apply must not cost the user the connection.
+		if strategy, err := compileLayout(layout); err != nil {
+			logger.Warn("ignoring initial_layout: ", err)
+		} else {
+			outboundDialer = &layoutDialer{Dialer: outboundDialer, strategy: strategy}
+		}
 	}
 	networkList := options.Network.Build()
 	client, err := hysteria2.NewClient(hysteria2.ClientOptions{
@@ -79,12 +107,27 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		ServerAddress:      options.ServerOptions.Build(),
 		ServerPorts:        options.ServerPorts,
 		HopInterval:        time.Duration(options.HopInterval),
+		HopIntervalMax:     time.Duration(options.HopIntervalMax),
 		SendBPS:            uint64(options.UpMbps * hysteria.MbpsToBps),
 		ReceiveBPS:         uint64(options.DownMbps * hysteria.MbpsToBps),
 		SalamanderPassword: salamanderPassword,
+		GeckoPassword:      geckoPassword,
+		GeckoMinPacketSize: geckoMinPacketSize,
+		GeckoMaxPacketSize: geckoMaxPacketSize,
 		Password:           options.Password,
 		TLSConfig:          tlsConfig,
-		UDPDisabled:        !common.Contains(networkList, N.NetworkUDP),
+		QUICOptions: qtls.QUICOptions{
+			IdleTimeout:             options.IdleTimeout.Build(),
+			KeepAlivePeriod:         options.KeepAlivePeriod.Build(),
+			StreamReceiveWindow:     options.StreamReceiveWindow.Value(),
+			ConnectionReceiveWindow: options.ConnectionReceiveWindow.Value(),
+			MaxConcurrentStreams:    options.MaxConcurrentStreams,
+			InitialPacketSize:       options.InitialPacketSize,
+			DisablePathMTUDiscovery: options.DisablePathMTUDiscovery,
+		},
+		UDPDisabled:  !common.Contains(networkList, N.NetworkUDP),
+		BBRProfile:   options.BBRProfile,
+		ChromeParrot: options.ChromeParrot,
 	})
 	if err != nil {
 		return nil, err
@@ -131,11 +174,12 @@ func (h *Outbound) Close() error {
 	return h.client.CloseWithError(os.ErrClosed)
 }
 
-// junkDialer writes one random datagram on every new UDP flow before handing
-// the socket to QUIC, so the Initial is never the flow's first datagram.
-// sing-quic dials a fresh socket per port hop, so each hop gets its own junk.
+// junkDialer writes random datagrams on every new UDP flow before handing the
+// socket to QUIC, so the Initial is never the flow's first datagram. sing-quic
+// dials a fresh socket per port hop, so each hop gets its own junk.
 type junkDialer struct {
 	N.Dialer
+	junk quicinitial.JunkSpec
 }
 
 func (d *junkDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -143,9 +187,37 @@ func (d *junkDialer) DialContext(ctx context.Context, network string, destinatio
 	if err != nil || N.NetworkName(network) != N.NetworkUDP {
 		return conn, err
 	}
-	if err := quicjunk.Write(conn); err != nil {
+	if err := d.junk.Write(conn); err != nil {
 		conn.Close()
 		return nil, E.Cause(err, "write pre-initial junk")
 	}
 	return conn, nil
+}
+
+// layoutDialer re-frames the QUIC Initial packets written to every UDP socket
+// it dials. sing-quic dials a fresh socket per port hop and starts a new QUIC
+// connection on each, so each socket gets its own re-framer.
+type layoutDialer struct {
+	N.Dialer
+	strategy quicinitial.Strategy
+}
+
+func (d *layoutDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil || N.NetworkName(network) != N.NetworkUDP {
+		return conn, err
+	}
+	return quicinitial.NewConn(conn, d.strategy), nil
+}
+
+func compileLayout(layout *option.InitialLayout) (quicinitial.Strategy, error) {
+	spec := layout.Spec
+	if layout.Name != "" {
+		named, ok := quicinitial.Named[layout.Name]
+		if !ok {
+			return nil, E.New("unknown layout: ", layout.Name)
+		}
+		spec = named
+	}
+	return spec.Compile()
 }
