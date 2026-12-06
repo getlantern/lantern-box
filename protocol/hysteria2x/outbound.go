@@ -84,6 +84,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 		outboundDialer = &junkDialer{Dialer: outboundDialer, junk: spec}
 	}
+	// reframed is set once a layout is in place. The wrapper that applies it
+	// keeps the socket's file descriptor from the QUIC stack, which then can't
+	// set Don't Fragment on it, and without that a path MTU probe is fragmented
+	// in transit and acknowledged, and the stack settles on packets too big
+	// for the path. So path MTU discovery goes off with a layout, and packets
+	// stay at initial_packet_size.
+	reframed := false
 	if layout := options.InitialLayout; layout != nil {
 		if options.Obfs != nil {
 			// sing-quic applies obfs above the dialer's socket, so the Initial
@@ -96,6 +103,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			logger.Warn("ignoring initial_layout: ", err)
 		} else {
 			outboundDialer = &layoutDialer{Dialer: outboundDialer, rewriter: quicinitial.NewRewriter(strategy)}
+			reframed = true
 		}
 	}
 	networkList := options.Network.Build()
@@ -123,7 +131,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			ConnectionReceiveWindow: options.ConnectionReceiveWindow.Value(),
 			MaxConcurrentStreams:    options.MaxConcurrentStreams,
 			InitialPacketSize:       options.InitialPacketSize,
-			DisablePathMTUDiscovery: options.DisablePathMTUDiscovery,
+			DisablePathMTUDiscovery: options.DisablePathMTUDiscovery || reframed,
 		},
 		UDPDisabled:  !common.Contains(networkList, N.NetworkUDP),
 		BBRProfile:   options.BBRProfile,
@@ -198,7 +206,7 @@ func (d *junkDialer) DialContext(ctx context.Context, network string, destinatio
 // it dials. sing-quic dials a fresh socket per port hop and carries the same
 // QUIC connection onto it, so the sockets share one re-framer: a handshake
 // still under way at a hop keeps its keys and its packet numbering. The
-// re-framer starts over when it sees a new connection's first Initial.
+// re-framer follows each connection separately, by its Initial keys.
 type layoutDialer struct {
 	N.Dialer
 	rewriter *quicinitial.Rewriter
@@ -211,7 +219,8 @@ func (d *layoutDialer) DialContext(ctx context.Context, network string, destinat
 	}
 	// The wrapper hides the socket from the QUIC stack, which would otherwise
 	// write to it directly and skip the re-framing, so the stack can't size the
-	// socket's buffers. Do it here.
+	// socket's buffers. Do it here. It also can't use ECN, GSO or batched
+	// reads on the socket, for the life of the connection.
 	qtls.SetDesiredBufferSizes(conn)
 	return quicinitial.Wrap(conn, d.rewriter), nil
 }

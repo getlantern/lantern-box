@@ -508,6 +508,8 @@ func TestParseSpecRejectsUnknownFields(t *testing.T) {
 		`true`,
 		`null`,
 		`{"frames": [{"ping": 3}]} {"not_yet_invented": 1}`,
+		`{"frames": [{"ping": 3}]} }`,
+		`{"frames": [{"ping": 3}]} ]`,
 	} {
 		_, err := ParseSpec([]byte(raw))
 		require.Error(t, err, raw)
@@ -671,4 +673,37 @@ func sealTestInitial(t *testing.T, frames []byte, size int) []byte {
 	sealed := k.seal(template, pkt, payload, h.lengthSize)
 	require.Len(t, sealed, size)
 	return sealed
+}
+
+// A packet too small to give up bytes for a longer Length field is left alone.
+func TestSpecLengthSizeLeavesATinyPacketAlone(t *testing.T) {
+	// A PING and a little padding, ahead of the rest of a full-size datagram.
+	tiny := sealTestInitial(t, []byte{framePing}, 60)
+	original := append(tiny, make([]byte, maxDatagram-len(tiny))...)
+	out := NewRewriter(Strategies["long_length"]).Outgoing(bytes.Clone(original))
+	require.Equal(t, [][]byte{original}, out)
+}
+
+// The connection dropped when a Rewriter follows too many is the one idle
+// longest, not the one that started first.
+func TestRewriterKeepsTheConnectionInUse(t *testing.T) {
+	strategy, err := compile(t, `{"frames": [{"crypto": {"count": 1}}, {"new_packet": true}, {"crypto": true}]}`)
+	require.NoError(t, err)
+	noop := func(*Initial) []byte { return nil }
+	live, err := handshake(t, noop)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(live.original), 2)
+	rewriter := NewRewriter(strategy)
+	require.Len(t, rewriter.Outgoing(bytes.Clone(live.original[0])), 2)
+	for range maxConnections + 1 {
+		other, err := handshake(t, noop)
+		require.NoError(t, err)
+		rewriter.Outgoing(bytes.Clone(other.original[0]))
+		// The live connection keeps sending between the others.
+		rewriter.Outgoing(bytes.Clone(live.original[0]))
+	}
+	var decoder Decoder
+	next, _, err := decoder.Decode(rewriter.Outgoing(bytes.Clone(live.original[1]))[0])
+	require.NoError(t, err)
+	require.Greater(t, next.PacketNumber, uint64(2), "the numbering carried on")
 }

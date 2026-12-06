@@ -775,6 +775,8 @@ An item that takes every default is written `true`, as in `{"crypto": true}` or 
 
 Whatever a layout says, every byte of the ClientHello goes out at its own offset: pieces no item names are added at the end. A layout too big for the packet leaves that packet as quic-go built it, and no datagram is grown past 1452 bytes, the most a quic-go server reads.
 
+With a layout set, the outbound turns path MTU discovery off, so packets stay at `initial_packet_size` for the whole connection. The re-framer sits between the QUIC stack and the socket, and that keeps the stack from setting Don't Fragment on it, without which discovery settles on sizes the path can't carry.
+
 A layout may grow a datagram by up to 64 bytes: extra frame headers, a decoy or padding have to go somewhere, and the first Initial is full. With the default `initial_packet_size` of 1280 that means Initial datagrams of up to 1344 bytes, which a path that carries 1280 but not 1344 will drop. Where that matters, set `initial_packet_size` to 1216 so the grown datagram stays within 1280.
 
 A layout the client can't apply in full (an unknown name, a newer `version`, any field or item it doesn't know) is ignored with a warning in the log, and the connection goes ahead without it. It is never applied in part.

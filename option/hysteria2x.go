@@ -59,6 +59,11 @@ func (l InitialLayout) MarshalJSON() ([]byte, error) {
 	if l.Name != "" || len(l.Raw) == 0 {
 		return json.Marshal(l.Name)
 	}
+	if !stdjson.Valid(l.Raw) {
+		// Nothing a reader could use, and invalid output would fail the
+		// marshalling of everything around it. Strategy refuses this too.
+		return json.Marshal("")
+	}
 	return l.Raw, nil
 }
 
@@ -68,9 +73,13 @@ func (l *InitialLayout) UnmarshalJSON(b []byte) error {
 		return json.Unmarshal(b, &l.Name)
 	}
 	// Kept compact, so that it reads back the same after being written out.
+	// What can't be compacted is kept as it is: this loader takes JSON the
+	// standard one doesn't, a trailing comma for one, and whether the layout
+	// can be used is for Strategy to say, not for the config to fail over.
 	var compact bytes.Buffer
 	if err := stdjson.Compact(&compact, b); err != nil {
-		return err
+		l.Raw = append([]byte(nil), b...)
+		return nil
 	}
 	l.Raw = compact.Bytes()
 	return nil

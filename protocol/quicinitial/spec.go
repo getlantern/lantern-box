@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"slices"
 )
@@ -191,7 +192,7 @@ func ParseSpec(raw []byte) (Spec, error) {
 	if err := decoder.Decode(&spec); err != nil {
 		return Spec{}, err
 	}
-	if decoder.More() {
+	if _, err := decoder.Token(); err != io.EOF {
 		return Spec{}, errors.New("a layout is one JSON object, with nothing after it")
 	}
 	return spec, nil

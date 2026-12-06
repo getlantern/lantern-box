@@ -45,7 +45,7 @@ type Rewriter struct {
 	strategy Strategy
 
 	mu sync.Mutex
-	// connections holds the most recently started first.
+	// connections holds the most recently used first.
 	connections []*connection
 }
 
@@ -143,6 +143,10 @@ func (r *Rewriter) payloads(c *connection, datagram []byte, h header, pkt *packe
 	// that much of its padding, which the layout was told to leave free.
 	room := min(maxGrowth, max(len(datagram), maxDatagram)-len(datagram)) - (lengthSize - h.lengthSize)
 	size := original + min(room, 0)
+	if size < minPayload {
+		// Too small to seal: header protection samples the payload.
+		return nil, false, 0
+	}
 	payloads = slices.DeleteFunc(initial.Packets, func(p []byte) bool { return len(p) == 0 })
 	switch {
 	case len(payloads) > maxPackets || len(payloads) > 1 && c.numbers.full():
@@ -225,8 +229,12 @@ func (r *Rewriter) Incoming(datagram []byte) []byte {
 // are tried first. A packet that opens only with keys from its own connection
 // ID starts a connection: a new one, or one starting over after a Retry.
 func (r *Rewriter) open(datagram []byte, h header) (*connection, *packet) {
-	for _, c := range r.connections {
+	for i, c := range r.connections {
 		if pkt, err := c.keys.open(datagram, h); err == nil {
+			// The connection in use goes to the front, so that the one dropped
+			// when there are too many is the one idle longest.
+			copy(r.connections[1:i+1], r.connections[:i])
+			r.connections[0] = c
 			return c, pkt
 		}
 	}
