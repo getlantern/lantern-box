@@ -2,6 +2,7 @@ package group
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -66,7 +67,7 @@ func (s *MutableAutoSelect) applyStickiness(
 	}
 	streakOnly := streakOnlyFor(best)
 	if c.demote == demoteHard && best.demote < demoteHard {
-		passed, hold := s.hardDemotionReleaseLocked(sticky, pool)
+		passed, hold := s.hardDemotionReleaseLocked(network, sticky, pool)
 		if hold {
 			s.logHoldLocked(network, sticky, holdHardDemotion, s.members[sticky].outcome.started, "")
 			return c, switchReason{}
@@ -206,6 +207,11 @@ func (s *MutableAutoSelect) switchSelectionLocked(network, prev, next string, wh
 	sel.tag.Store(next)
 	sel.since = time.Now()
 	sel.heldLogged = heldLog{}
+	// The releases of the selection before are over, and dials waiting on
+	// them go ahead.
+	n := streakNetFor(network)
+	maps.DeleteFunc(s.releaseAnchors, func(key releaseKey, _ releaseAnchor) bool { return key.network == n })
+	s.notifyProbesLocked()
 	if prev == "" {
 		s.logger.Info(network + " select: " + next + " (" + why.text + ")")
 		return
@@ -436,12 +442,20 @@ func rankedBefore(a, b rankedCandidate) bool {
 // probePendingLocked reports whether tag has a probe requested or running.
 func (s *MutableAutoSelect) probePendingLocked(tag string) bool {
 	state := s.members[tag]
+	return state != nil && (state.need != probeNotNeeded || s.runningProbeLocked(tag) != nil)
+}
+
+// runningProbeLocked returns tag's probe attempt still running, or nil. The
+// attempt being accepted is still in flight but finalized, so not running.
+func (s *MutableAutoSelect) runningProbeLocked(tag string) *probeAttempt {
+	state := s.members[tag]
 	if state == nil {
-		return false
+		return nil
 	}
-	// The attempt being accepted is still in flight but finalized.
-	attempt := s.inFlightProbes[state.outbound]
-	return state.need != probeNotNeeded || attempt != nil && !attempt.finalized
+	if attempt := s.inFlightProbes[state.outbound]; attempt != nil && !attempt.finalized {
+		return attempt
+	}
+	return nil
 }
 
 func (s *MutableAutoSelect) replacementProbesPendingLocked(pool []rankedCandidate) bool {
@@ -467,24 +481,34 @@ func (s *MutableAutoSelect) eligibleReplacementLocked(now time.Time, tag string)
 	return delay > 0 && consec == 0 && !gated
 }
 
-// findProbedReplacementLocked returns the highest-ranked member of
-// pool whose latest probe passed no earlier than since and
-// that has no recovery gate, or "" if there is none. A soft-demoted member is
-// returned only once every clean one has a probe outcome since since.
-func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, pool []rankedCandidate, since time.Time) string {
+// findProbedReplacementLocked returns the highest-ranked member of pool,
+// the members the TCP selection could move to, whose latest probe passed
+// no earlier than since and that has no recovery gate, or "" if there is none
+// or, with waiting set, awaitHigherRankedLocked holds it back. A soft-demoted
+// member is returned only once every clean one has a probe outcome since
+// since.
+func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, pool []rankedCandidate, since time.Time) (tag string, waiting bool) {
 	cleanUndecided := false
+	var above []string
 	for _, c := range pool {
+		o := s.currentOutcomeLocked(c.tag)
+		undecided := o == nil || o.completed.Before(since)
 		if c.demote == demoteClean {
-			state := s.members[c.tag]
-			cleanUndecided = cleanUndecided || state == nil || state.outcome == nil || state.outcome.completed.Before(since)
+			cleanUndecided = cleanUndecided || undecided
 		} else if cleanUndecided {
 			break
 		}
 		if s.eligibleReplacementLocked(now, c.tag) && s.passedSinceLocked(c.tag, since) {
-			return c.tag
+			if s.awaitHigherRankedLocked(above, N.NetworkTCP, since, false) {
+				return "", true
+			}
+			return c.tag, false
+		}
+		if undecided {
+			above = append(above, c.tag)
 		}
 	}
-	return ""
+	return "", false
 }
 
 // replacementPoolLocked returns the members network's selection could move
