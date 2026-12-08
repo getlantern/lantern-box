@@ -40,10 +40,18 @@ var frameBufs = sync.Pool{New: func() any {
 // muxConn hands yamux's data frames to the twiddle conn whole.
 //
 // yamux's send loop writes a frame's 12-byte header and its body in two
-// Writes, and twiddle seals each Write into records of its own: so every data
-// frame cost two seals and two socket writes, and the egress emitted a short
-// header record before each data record, a size pattern no browser makes.
-// muxConn holds a data header and sends it in front of the body that follows.
+// Writes, and twiddle shapes each Write into records of its own and flushes it
+// to the socket on its own. muxConn holds a data header and sends it in front
+// of the body that follows, so each frame costs one socket write, and a frame
+// that fits in one of the shaper's bulk records (about 11 KiB from the egress,
+// 13 KiB from a client) goes out as one record instead of a short header
+// record followed by a body record.
+//
+// A larger frame still ends in a short record. The shaper cuts maximum-size
+// records first and pads what is left, so a 32 KiB frame's 12 header bytes
+// become a short record after the body instead of before it, with the same
+// number of records and seals. Removing that tail is the shaper's job, in
+// twiddle.
 //
 // Only a data header with a non-zero length is held, because only it is
 // followed by a body. Window updates, pings, go-aways and empty data frames

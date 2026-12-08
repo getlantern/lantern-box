@@ -144,7 +144,7 @@ func (r *harnessRouter) RoutePacketConnectionEx(_ context.Context, conn N.Packet
 
 // TestHarnessEgress is the child: an egress that answers "stats" on stdin.
 func TestHarnessEgress(t *testing.T) {
-	if os.Getenv(envHarnessChild) == "" {
+	if os.Getenv(envHarnessChild) != "1" {
 		t.Skip("run by TestEgressHarness")
 	}
 	ctx := context.Background()
@@ -341,7 +341,7 @@ type flowCost struct {
 }
 
 func TestEgressHarness(t *testing.T) {
-	if os.Getenv(envHarness) == "" {
+	if os.Getenv(envHarness) != "1" {
 		t.Skip("set " + envHarness + "=1 to run the egress harness")
 	}
 	sessions := harnessEnvInt(t, "TWIDDLE_HARNESS_SESSIONS", 1000)
