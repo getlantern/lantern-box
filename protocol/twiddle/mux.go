@@ -55,7 +55,8 @@ var frameBufs = sync.Pool{New: func() any {
 // then that frame's body in the same pass. A send that times out after being
 // queued still has its body written, because waitForSendErr copies the body
 // rather than dropping it. TestYamuxOverMuxConnNeverSendsABareDataHeader runs
-// real yamux to catch an upgrade that breaks either.
+// real yamux to catch an upgrade that splits a frame differently; the timeout
+// path is not exercised there, so re-read waitForSendErr on a yamux bump.
 type muxConn struct {
 	net.Conn
 	mu   sync.Mutex
@@ -68,7 +69,14 @@ func (c *muxConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.held != nil {
-		buf := append(*c.held, b...)
+		buf := *c.held
+		// Grow to exactly the frame: append would round the capacity up to a
+		// size class, past maxPooledFrame, and a full-window frame's buffer
+		// would never return to the pool.
+		if need := len(buf) + len(b); cap(buf) < need {
+			buf = append(make([]byte, 0, need), buf...)
+		}
+		buf = append(buf, b...)
 		_, err := c.Conn.Write(buf)
 		if cap(buf) <= maxPooledFrame {
 			*c.held = buf[:0]

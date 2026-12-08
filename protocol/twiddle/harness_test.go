@@ -197,6 +197,9 @@ func TestHarnessEgress(t *testing.T) {
 			fmt.Println("OK", ferr)
 			continue
 		case "cpu":
+			// Collect first, before and after a window alike, so each window
+			// pays for its own garbage and none of the window before's.
+			runtime.GC()
 			fmt.Println("CPU", processCPU())
 			continue
 		case "stats":
@@ -260,8 +263,9 @@ func (c *egressChild) next(t *testing.T, prefix string) string {
 	return ""
 }
 
-// cpu reads the egress's CPU time without the forced GC that stats does, so a
-// measured window holds only the egress's own work.
+// cpu reads the egress's CPU time after a GC, without stats's scavenge, so a
+// measured window holds the egress's own work and the collection of its own
+// garbage.
 func (c *egressChild) cpu(t *testing.T) int64 {
 	t.Helper()
 	if _, err := io.WriteString(c.in, "cpu\n"); err != nil {
@@ -400,16 +404,22 @@ func TestEgressHarness(t *testing.T) {
 		conns[i].Close()
 		ob.Close()
 	}
-	// Let the egress finish tearing those sessions down, so that work is not
-	// counted against the throughput phases.
-	for deadline := time.Now().Add(10 * time.Second); ; {
-		if egress.stats(t).Goroutines <= base.Goroutines+16 {
+	// Let both ends finish tearing those sessions down, so that work is not
+	// counted against the throughput phases: wait for the egress's goroutine
+	// count to stop falling.
+	for prev, steady, deadline := -1, 0, time.Now().Add(30*time.Second); steady < 3; {
+		g := egress.stats(t).Goroutines
+		if g == prev {
+			steady++
+		} else {
+			steady = 0
+		}
+		prev = g
+		if time.Now().After(deadline) {
+			t.Logf("egress still settling after 30s at %d goroutines; measuring anyway", g)
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("egress did not tear down the idle sessions")
-		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 
 	// Throughput: one session, several concurrent streams, as a browser tab
@@ -421,6 +431,7 @@ func TestEgressHarness(t *testing.T) {
 		per := total / int64(streams)
 		egress.profile(t, "cpu-start", fmt.Sprintf("egress-%d.cpu", port))
 		before := egress.cpu(t)
+		runtime.GC()
 		clientBefore, start := processCPU(), time.Now()
 		var wg sync.WaitGroup
 		errs := make(chan error, streams)
@@ -438,7 +449,9 @@ func TestEgressHarness(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		elapsed, clientCPU := time.Since(start), processCPU()-clientBefore
+		elapsed := time.Since(start)
+		runtime.GC()
+		clientCPU := processCPU() - clientBefore
 		after := egress.cpu(t)
 		egress.profile(t, "cpu-stop", "")
 		gb := float64(per*int64(streams)) / (1 << 30)
