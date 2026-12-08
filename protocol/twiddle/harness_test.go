@@ -41,6 +41,11 @@ import (
 //
 //	TWIDDLE_HARNESS=1 go test ./protocol/twiddle -run TestEgressHarness -v -timeout 30m
 //
+// Measure on Linux, as egresses run. On macOS the loopback write and kevent
+// cost several times what they do on Linux and swamp the transport's own CPU.
+// From a Mac, cross-compile with CGO_ENABLED=0 GOOS=linux go test -c and run
+// the binary in a container.
+//
 // Optional: TWIDDLE_HARNESS_SESSIONS (default 1000), TWIDDLE_HARNESS_MB
 // (default 1024, per direction), TWIDDLE_HARNESS_STREAMS (default 4, for the
 // throughput phases), TWIDDLE_HARNESS_OUT (write the results as JSON there),
