@@ -42,10 +42,12 @@ var frameBufs = sync.Pool{New: func() any {
 // yamux's send loop writes a frame's 12-byte header and its body in two
 // Writes, and twiddle shapes each Write into records of its own and flushes it
 // to the socket on its own. muxConn holds a data header and sends it in front
-// of the body that follows, so each frame costs one socket write, and a frame
-// that fits in one of the shaper's bulk records (about 11 KiB from the egress,
-// 13 KiB from a client) goes out as one record instead of a short header
-// record followed by a body record.
+// of the body that follows, so each frame is one twiddle Write. A frame under
+// twiddle's 64 KiB write batch then costs one socket write instead of two, and
+// a frame that fits in one of the shaper's bulk records (about 11 KiB from the
+// egress, 13 KiB from a client) goes out as one record instead of a short
+// header record followed by a body record. A frame of 64 KiB or more is
+// flushed in batches whose count the header does not change.
 //
 // A larger frame still ends in a short record. The shaper cuts maximum-size
 // records first and pads what is left, so a 32 KiB frame's 12 header bytes
