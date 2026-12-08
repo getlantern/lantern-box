@@ -526,6 +526,37 @@ func TestPeekConnStopsAndIsBounded(t *testing.T) {
 	server.Close()
 }
 
+// TestPeekConnReleaseDropsTheOpening: on success the opening is never
+// replayed, so release must drop what was recorded and record nothing more,
+// or every authenticated session holds its ClientHello, and up to maxPeek, for
+// its lifetime.
+func TestPeekConnReleaseDropsTheOpening(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	pc := &peekConn{Conn: server}
+	go func() {
+		buf := make([]byte, 4096)
+		for i := 0; i < 4; i++ {
+			client.Write(buf)
+		}
+		client.Close()
+	}()
+
+	buf := make([]byte, 4096)
+	_, err := pc.Read(buf)
+	require.NoError(t, err)
+	require.NotEmpty(t, pc.replay())
+
+	pc.release()
+	require.Nil(t, pc.replay(), "release must drop the recorded opening")
+	for {
+		if _, err := pc.Read(buf); err != nil {
+			break
+		}
+	}
+	require.Nil(t, pc.replay(), "recording continued after release()")
+}
+
 // TestPeekConnReplayIsFaithful: what a prober sent must reach the cover site
 // intact, so the recorded prefix has to match the bytes byte for byte.
 func TestPeekConnReplayIsFaithful(t *testing.T) {

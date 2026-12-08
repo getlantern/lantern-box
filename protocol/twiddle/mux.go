@@ -26,10 +26,11 @@ const (
 	yamuxTypeData  = 0
 )
 
-// maxPooledFrame bounds what a pooled combine buffer may keep. A larger frame
-// is still combined, in a buffer that is then left to the GC, so one big frame
-// does not pin its size in the pool.
-const maxPooledFrame = 64<<10 + yamuxHeaderLen
+// maxPooledFrame bounds what a pooled combine buffer may keep: the largest
+// frame yamux sends under muxConfig, whose stream window is yamux's default
+// 256 KiB, so no frame it sends costs a fresh buffer. The pool is shared, so
+// this is not held per session.
+const maxPooledFrame = 256<<10 + yamuxHeaderLen
 
 var frameBufs = sync.Pool{New: func() any {
 	b := make([]byte, 0, 32<<10+yamuxHeaderLen)
@@ -49,10 +50,12 @@ var frameBufs = sync.Pool{New: func() any {
 // (SYN/FIN/RST) have no body and go out at once: holding one would stall a
 // peer that is waiting on it.
 //
-// The send loop is yamux's only writer, so the held header is always followed
-// by its own body. Should yamux drop a body -- v0.1.2 clears it when a send
-// times out -- the header goes out in front of the next write, the same bytes
-// in the same order that yamux would have written without muxConn.
+// This rests on two properties of yamux v0.1.2's sendLoop (session.go): it is
+// the only goroutine that writes to the conn, and it writes a data header and
+// then that frame's body in the same pass. A send that times out after being
+// queued still has its body written, because waitForSendErr copies the body
+// rather than dropping it. TestYamuxOverMuxConnNeverSendsABareDataHeader runs
+// real yamux to catch an upgrade that breaks either.
 type muxConn struct {
 	net.Conn
 	mu   sync.Mutex

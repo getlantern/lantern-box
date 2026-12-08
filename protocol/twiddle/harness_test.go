@@ -1,3 +1,5 @@
+//go:build unix
+
 package twiddle
 
 import (
@@ -194,6 +196,9 @@ func TestHarnessEgress(t *testing.T) {
 			}
 			fmt.Println("OK", ferr)
 			continue
+		case "cpu":
+			fmt.Println("CPU", processCPU())
+			continue
 		case "stats":
 		default:
 			return
@@ -253,6 +258,20 @@ func (c *egressChild) next(t *testing.T, prefix string) string {
 	}
 	t.Fatalf("egress exited before reporting %q: %v", prefix, c.out.Err())
 	return ""
+}
+
+// cpu reads the egress's CPU time without the forced GC that stats does, so a
+// measured window holds only the egress's own work.
+func (c *egressChild) cpu(t *testing.T) int64 {
+	t.Helper()
+	if _, err := io.WriteString(c.in, "cpu\n"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.ParseInt(c.next(t, "CPU "), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func (c *egressChild) stats(t *testing.T) egressStats {
@@ -381,6 +400,17 @@ func TestEgressHarness(t *testing.T) {
 		conns[i].Close()
 		ob.Close()
 	}
+	// Let the egress finish tearing those sessions down, so that work is not
+	// counted against the throughput phases.
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		if egress.stats(t).Goroutines <= base.Goroutines+16 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("egress did not tear down the idle sessions")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	// Throughput: one session, several concurrent streams, as a browser tab
 	// multiplexes.
@@ -389,8 +419,8 @@ func TestEgressHarness(t *testing.T) {
 	flow := func(port uint16) flowCost {
 		total := int64(mb) << 20
 		per := total / int64(streams)
-		before := egress.stats(t)
 		egress.profile(t, "cpu-start", fmt.Sprintf("egress-%d.cpu", port))
+		before := egress.cpu(t)
 		clientBefore, start := processCPU(), time.Now()
 		var wg sync.WaitGroup
 		errs := make(chan error, streams)
@@ -409,12 +439,12 @@ func TestEgressHarness(t *testing.T) {
 			}
 		}
 		elapsed, clientCPU := time.Since(start), processCPU()-clientBefore
+		after := egress.cpu(t)
 		egress.profile(t, "cpu-stop", "")
-		after := egress.stats(t)
 		gb := float64(per*int64(streams)) / (1 << 30)
 		return flowCost{
 			MBps:              float64(per*int64(streams)) / (1 << 20) / elapsed.Seconds(),
-			ServerCPUSecPerGB: float64(after.CPUNanos-before.CPUNanos) / 1e9 / gb,
+			ServerCPUSecPerGB: float64(after-before) / 1e9 / gb,
 			ClientCPUSecPerGB: float64(clientCPU) / 1e9 / gb,
 		}
 	}
