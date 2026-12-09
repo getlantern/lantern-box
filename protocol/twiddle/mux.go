@@ -33,11 +33,22 @@ func serverMuxConfig() *yamux.Config {
 // serverIdleTimeout is how long the egress waits to hear anything from a
 // client before dropping its session. Every client pings every 30s
 // (muxConfig, since yamux was introduced) and sends window updates while it
-// receives, so a live session is never silent this long: it allows three
-// missed pings. Without it, a client that vanished without closing would hold
-// its session, streams and upstream connections until TCP keepalive gave up,
-// about 16 minutes on sing-box's defaults.
+// receives, so a live session is never silent this long: it tolerates two
+// missed pings. A client that vanished without closing is dropped 79-90s
+// after it was last heard, against about 40s with the egress's own keepalive
+// (a 30s ping plus a 10s write timeout); that is the price of the goroutine
+// it saves. Without any bound it would hold its session, streams and
+// upstream connections until TCP keepalive gave up, about 16 minutes on
+// sing-box's defaults.
 const serverIdleTimeout = 90 * time.Second
+
+// closeGrace bounds how long closing an egress session may wait to write.
+// When a client vanishes with data still queued for it, yamux's send loop is
+// blocked in a socket write that will not finish for many minutes, and
+// twiddle's Close, which sends a close_notify, waits behind it. A write
+// deadline makes both fail so the session, its streams and their upstream
+// connections are released. A var so tests can shorten it.
+var closeGrace = 5 * time.Second
 
 // idleSlack is the fraction of the idle timeout by which the read deadline
 // may lag: Read pushes the deadline forward only once it is at least
@@ -131,12 +142,23 @@ func (c *muxConn) Read(b []byte) (int, error) {
 	if c.idle > 0 {
 		if now := time.Now(); now.Sub(c.extended) >= c.idle/idleSlack {
 			if err := c.Conn.SetReadDeadline(now.Add(c.idle)); err != nil {
-				return 0, err
+				// A conn that cannot take a deadline keeps working, unbounded
+				// as before this existed; a closed one fails in Read below.
+				c.idle = 0
 			}
 			c.extended = now
 		}
 	}
 	return c.Conn.Read(b)
+}
+
+// Close bounds how long an egress session's close may wait on a write: see
+// closeGrace.
+func (c *muxConn) Close() error {
+	if c.idle > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(closeGrace))
+	}
+	return c.Conn.Close()
 }
 
 func (c *muxConn) Write(b []byte) (int, error) {
