@@ -411,3 +411,13 @@ require (
 // getlantern/sing lantern/uot-batch). Later sing changes the
 // HTTP handler API sing-box-minimal 1.14.2 uses.
 replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.7
+
+// v0.1.2 plus getlantern/yamux#1: a stream's unread data sits in pooled
+// chunks freed as they drain, rather than a buffer that grew to twice the
+// window and kept its largest burst, and sendLoop pools its body buffer.
+// About half the egress memory per busy twiddle session. Nothing changes on
+// the wire. Replaces don't reach modules that import lantern-box, so
+// radiance, lantern and lantern-cloud must repeat it to get the same buffers
+// on their side; without it they build against stock yamux, which
+// interoperates. Drop once an upstream release includes it.
+replace github.com/hashicorp/yamux => github.com/getlantern/yamux v0.1.3-0.20261209132750-fc6505c7aee1
