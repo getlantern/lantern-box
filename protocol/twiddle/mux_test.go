@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// writeLog records each Write that reaches the conn under muxConn.
+// writeLog records each write that reaches the conn under muxConn.
 type writeLog struct {
 	net.Conn
 	mu     sync.Mutex
@@ -24,6 +24,11 @@ func (w *writeLog) Write(b []byte) (int, error) {
 	w.writes = append(w.writes, bytes.Clone(b))
 	w.mu.Unlock()
 	return w.Conn.Write(b)
+}
+
+// WriteBuffers logs the buffers as the one write twiddle would shape them as.
+func (w *writeLog) WriteBuffers(bufs ...[]byte) (int, error) {
+	return w.Write(bytes.Join(bufs, nil))
 }
 
 func header(typ uint8, length uint32) []byte {
