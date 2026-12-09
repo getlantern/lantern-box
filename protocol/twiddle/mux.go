@@ -19,6 +19,44 @@ func muxConfig() *yamux.Config {
 	return cfg
 }
 
+// serverMuxConfig is muxConfig without the egress's own keepalive. Each
+// keepalive is a goroutine and a timer held for the session's lifetime,
+// about 3.3 KB of an idle session's 32. What it was for -- noticing a
+// client that vanished without closing -- serverIdleTimeout does instead,
+// from the client's own keepalive pings, which the egress still answers.
+func serverMuxConfig() *yamux.Config {
+	cfg := muxConfig()
+	cfg.EnableKeepAlive = false
+	return cfg
+}
+
+// serverIdleTimeout is how long the egress waits to hear anything from a
+// client before dropping its session. Every client pings every 30s
+// (muxConfig, since yamux was introduced) and sends window updates while it
+// receives, so a live session is never silent this long: it tolerates two
+// missed pings. A client that vanished without closing is dropped 79-90s
+// after it was last heard, against about 40s with the egress's own keepalive
+// (a 30s ping plus a 10s write timeout); that is the price of the goroutine
+// it saves. Without any bound it would hold its session, streams and
+// upstream connections until TCP keepalive gave up, about 16 minutes on
+// sing-box's defaults.
+const serverIdleTimeout = 90 * time.Second
+
+// closeGrace bounds how long closing an egress session may wait to write.
+// When a client vanishes with data still queued for it, yamux's send loop is
+// blocked in a socket write that will not finish for many minutes, and
+// twiddle's Close, which sends a close_notify, waits behind it. A write
+// deadline makes both fail so the session, its streams and their upstream
+// connections are released. A var so tests can shorten it.
+var closeGrace = 5 * time.Second
+
+// idleSlack is the fraction of the idle timeout by which the read deadline
+// may lag: Read pushes the deadline forward only once it is at least
+// idle/idleSlack old, so a busy session does not reset a timer on every read.
+// The session is dropped after between 7/8 and all of the idle timeout of
+// silence.
+const idleSlack = 8
+
 // yamux v0.1.2's frame header: version, type, flags, stream ID, length.
 const (
 	yamuxHeaderLen = 12
@@ -83,9 +121,50 @@ type muxConn struct {
 	// call through the interface does not build, and allocate, a fresh slice
 	// of them per frame.
 	bufs [2][]byte
+
+	// idle, when non-zero, bounds how long Read waits to hear from the peer:
+	// past it the read fails and yamux closes the session. It also marks an
+	// egress conn for Close. Set at construction and never changed, so Read
+	// and Close, which run on different goroutines, both read it freely.
+	idle time.Duration
+	// extended is when the read deadline was last pushed forward, and
+	// unbounded records that the conn refused one. Only Read touches them,
+	// and yamux's receive loop is the conn's only reader.
+	extended  time.Time
+	unbounded bool
 }
 
 func newMuxConn(c buffersConn) *muxConn { return &muxConn{Conn: c, tw: c} }
+
+// newServerMuxConn is newMuxConn for the egress: a peer silent for idle is
+// dropped.
+func newServerMuxConn(c buffersConn, idle time.Duration) *muxConn {
+	return &muxConn{Conn: c, tw: c, idle: idle}
+}
+
+func (c *muxConn) Read(b []byte) (int, error) {
+	if c.idle > 0 && !c.unbounded {
+		if now := time.Now(); now.Sub(c.extended) >= c.idle/idleSlack {
+			if err := c.Conn.SetReadDeadline(now.Add(c.idle)); err != nil {
+				// A conn that cannot take a deadline keeps working, unbounded
+				// as before this existed; a closed one fails in Read below.
+				// Close still bounds its writes.
+				c.unbounded = true
+			}
+			c.extended = now
+		}
+	}
+	return c.Conn.Read(b)
+}
+
+// Close bounds how long an egress session's close may wait on a write: see
+// closeGrace.
+func (c *muxConn) Close() error {
+	if c.idle > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(closeGrace))
+	}
+	return c.Conn.Close()
+}
 
 func (c *muxConn) Write(b []byte) (int, error) {
 	c.mu.Lock()

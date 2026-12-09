@@ -5,9 +5,13 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	tw "github.com/getlantern/twiddle"
 	"github.com/hashicorp/yamux"
 	"github.com/stretchr/testify/require"
 )
@@ -113,4 +117,122 @@ func TestYamuxOverMuxConnNeverSendsABareDataHeader(t *testing.T) {
 		}
 	}
 	require.Greater(t, frames, 1)
+}
+
+// serverOverPipe runs a server yamux session over muxConn with the given idle
+// timeout, and a client yamux session on the far end of the pipe.
+func serverOverPipe(t *testing.T, idle time.Duration, client *yamux.Config) (server, cli *yamux.Session) {
+	t.Helper()
+	a, b := net.Pipe()
+	server, err := yamux.Server(newServerMuxConn(&writeLog{Conn: a}, idle), serverMuxConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { server.Close() })
+	cli, err = yamux.Client(b, client)
+	require.NoError(t, err)
+	t.Cleanup(func() { cli.Close() })
+	return server, cli
+}
+
+// TestServerDropsASilentClient: with no keepalive of its own, the egress
+// still drops a client that has stopped sending anything.
+func TestServerDropsASilentClient(t *testing.T) {
+	cfg := muxConfig()
+	cfg.EnableKeepAlive = false // a client that vanished sends nothing
+	server, _ := serverOverPipe(t, 200*time.Millisecond, cfg)
+	select {
+	case <-server.CloseChan():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server kept a silent client's session open past its idle timeout")
+	}
+}
+
+// TestServerKeepsAPingingClient: a client whose keepalive pings arrive within
+// the idle timeout is never dropped, however long it is otherwise idle.
+func TestServerKeepsAPingingClient(t *testing.T) {
+	cfg := muxConfig()
+	cfg.KeepAliveInterval = 40 * time.Millisecond
+	server, _ := serverOverPipe(t, 200*time.Millisecond, cfg)
+	select {
+	case <-server.CloseChan():
+		t.Fatal("the server dropped a client that was pinging within its idle timeout")
+	case <-time.After(time.Second):
+	}
+}
+
+// TestServerSendsNoKeepalive: the egress leaves pinging to the client. Its own
+// pings would add a goroutine and timer per session, and periodic traffic of
+// its own to an idle connection.
+func TestServerSendsNoKeepalive(t *testing.T) {
+	require.False(t, serverMuxConfig().EnableKeepAlive)
+	require.True(t, muxConfig().EnableKeepAlive, "clients must keep pinging: the egress's idle timeout relies on it")
+	require.Less(t, 2*muxConfig().KeepAliveInterval, serverIdleTimeout*(idleSlack-1)/idleSlack,
+		"the idle timeout must outlast two missed client pings")
+}
+
+// TestServerReleasesAVanishedClientWithDataQueued: a client that vanishes
+// while the egress still has data for it leaves yamux's send loop blocked in
+// a socket write. The idle timeout must still release the session: close
+// must not wait behind that write. net.Pipe blocks writes until the far end
+// reads, which here it never does.
+func TestServerReleasesAVanishedClientWithDataQueued(t *testing.T) {
+	defer func(g time.Duration) { closeGrace = g }(closeGrace)
+	closeGrace = 100 * time.Millisecond
+
+	a, b := net.Pipe()
+	defer b.Close()
+	sess, err := tw.DeriveSession(make([]byte, 32), make([]byte, 32), tw.TLS_AES_128_GCM_SHA256, []byte("transcript"))
+	require.NoError(t, err)
+	conn, err := tw.NewConn(a, sess, false, tw.BrowsingShaper(true))
+	require.NoError(t, err)
+	server, err := yamux.Server(newServerMuxConn(conn, 200*time.Millisecond), serverMuxConfig())
+	require.NoError(t, err)
+
+	// Opening a stream writes to the pipe, which nobody reads: the send loop
+	// is now stuck holding the twiddle conn's write lock.
+	go server.Open()
+	<-server.CloseChan() // the idle timeout fired
+
+	closed := make(chan struct{})
+	go func() { server.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("closing the session waited behind a socket write that would never finish")
+	}
+}
+
+// noDeadlineConn rejects read deadlines, as some wrapped conns do, and
+// records whether a write deadline was set.
+type noDeadlineConn struct {
+	*writeLog
+	writeDeadline atomic.Bool
+}
+
+func (*noDeadlineConn) SetReadDeadline(time.Time) error { return os.ErrInvalid }
+
+func (c *noDeadlineConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadline.Store(true)
+	return c.writeLog.SetWriteDeadline(t)
+}
+
+// TestServerMuxConnWorksWithoutReadDeadlines: a conn that cannot take a read
+// deadline loses the idle bound, not the session, and its close is still
+// bounded. Read falls back while Close runs on another goroutine, as yamux
+// does, so the race detector checks they share nothing unsynchronized.
+func TestServerMuxConnWorksWithoutReadDeadlines(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	conn := &noDeadlineConn{writeLog: &writeLog{Conn: a}}
+	c := newServerMuxConn(conn, time.Second)
+	go b.Write([]byte("hello"))
+	buf := make([]byte, 5)
+	n, err := c.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "hello", string(buf[:n]))
+
+	read := make(chan error, 1)
+	go func() { _, err := c.Read(buf); read <- err }()
+	require.NoError(t, c.Close())
+	require.Error(t, <-read)
+	require.True(t, conn.writeDeadline.Load(), "close must still bound its writes on a conn without read deadlines")
 }
