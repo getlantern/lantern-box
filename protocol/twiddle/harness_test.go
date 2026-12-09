@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -434,23 +435,52 @@ func TestEgressHarness(t *testing.T) {
 		before := egress.stats(t)
 		actx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
+		var moving atomic.Int32
+		errs := make(chan error, active)
 		aobs := make([]*Outbound, active)
 		for i := range aobs {
 			aobs[i] = newOutbound()
 			wg.Add(1)
 			go func(ob *Outbound) {
 				defer wg.Done()
-				runSlowFlow(actx, ob, port)
+				// Errors once the phase is cancelled are its teardown.
+				if err := runSlowFlow(actx, ob, port, func() { moving.Add(1) }); err != nil && actx.Err() == nil {
+					errs <- err
+				}
 			}(aobs[i])
+		}
+		stop := func() {
+			cancel()
+			for _, ob := range aobs {
+				ob.Close()
+			}
+			wg.Wait()
+		}
+		// Sample only once every session is moving data: memory is divided
+		// by active, so a transfer that failed or never started would
+		// understate the cost of one that runs.
+		for deadline := time.Now().Add(30 * time.Second); int(moving.Load()) < active; time.Sleep(50 * time.Millisecond) {
+			select {
+			case err := <-errs:
+				stop()
+				t.Fatalf("%s: a transfer failed: %v", name, err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				stop()
+				t.Fatalf("%s: %d of %d transfers moving after 30s", name, moving.Load(), active)
+			}
 		}
 		time.Sleep(3 * time.Second)
 		during := egress.stats(t)
 		egress.profile(t, "heap", name)
-		cancel()
-		for _, ob := range aobs {
-			ob.Close()
+		select {
+		case err := <-errs:
+			stop()
+			t.Fatalf("%s: a transfer failed: %v", name, err)
+		default:
 		}
-		wg.Wait()
+		stop()
 		return float64(during.live()-before.live()) / float64(active)
 	}
 	if active > 0 {
@@ -584,26 +614,34 @@ func slowRead(r io.Reader) error {
 	}
 }
 
-// runSlowFlow streams until ctx ends: on portDownload the client reads
-// slowly, on portSlowUpload it writes as fast as the tunnel takes.
-func runSlowFlow(ctx context.Context, ob *Outbound, port uint16) {
+// runSlowFlow streams until ctx ends or a transfer fails: on portDownload
+// the client reads slowly, on portSlowUpload it writes as fast as the tunnel
+// takes. moving is called once data has gone through.
+func runSlowFlow(ctx context.Context, ob *Outbound, port uint16, moving func()) error {
 	conn, err := ob.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort("192.0.2.1", port))
 	if err != nil {
-		return
+		return err
 	}
 	go func() { <-ctx.Done(); conn.Close() }()
 	if port == portDownload {
 		var hdr [8]byte
 		binary.BigEndian.PutUint64(hdr[:], 1<<40)
 		if _, err := conn.Write(hdr[:]); err != nil {
-			return
+			return err
 		}
-		slowRead(conn)
-		return
+		buf := make([]byte, slowChunk)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return err
+		}
+		moving()
+		return slowRead(conn)
 	}
-	for {
+	for first := true; ; first = false {
 		if _, err := conn.Write(harnessChunk); err != nil {
-			return
+			return err
+		}
+		if first {
+			moving()
 		}
 	}
 }
