@@ -474,13 +474,14 @@ func TestEgressHarness(t *testing.T) {
 		time.Sleep(3 * time.Second)
 		during := egress.stats(t)
 		egress.profile(t, "heap", name)
+		stop()
+		// After stop has joined every transfer, errs holds every failure from
+		// before the cancel, including one sent after the sample was taken.
 		select {
 		case err := <-errs:
-			stop()
 			t.Fatalf("%s: a transfer failed: %v", name, err)
 		default:
 		}
-		stop()
 		return float64(during.live()-before.live()) / float64(active)
 	}
 	if active > 0 {
