@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,21 +201,38 @@ func TestServerReleasesAVanishedClientWithDataQueued(t *testing.T) {
 	}
 }
 
-// noDeadlineConn rejects read deadlines, as some wrapped conns do.
-type noDeadlineConn struct{ *writeLog }
+// noDeadlineConn rejects read deadlines, as some wrapped conns do, and
+// records whether a write deadline was set.
+type noDeadlineConn struct {
+	*writeLog
+	writeDeadline atomic.Bool
+}
 
-func (noDeadlineConn) SetReadDeadline(time.Time) error { return os.ErrInvalid }
+func (*noDeadlineConn) SetReadDeadline(time.Time) error { return os.ErrInvalid }
+
+func (c *noDeadlineConn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadline.Store(true)
+	return c.writeLog.SetWriteDeadline(t)
+}
 
 // TestServerMuxConnWorksWithoutReadDeadlines: a conn that cannot take a read
-// deadline loses the idle bound, not the session.
+// deadline loses the idle bound, not the session, and its close is still
+// bounded. Read falls back while Close runs on another goroutine, as yamux
+// does, so the race detector checks they share nothing unsynchronized.
 func TestServerMuxConnWorksWithoutReadDeadlines(t *testing.T) {
 	a, b := net.Pipe()
-	defer a.Close()
 	defer b.Close()
-	c := newServerMuxConn(noDeadlineConn{&writeLog{Conn: a}}, time.Second)
+	conn := &noDeadlineConn{writeLog: &writeLog{Conn: a}}
+	c := newServerMuxConn(conn, time.Second)
 	go b.Write([]byte("hello"))
 	buf := make([]byte, 5)
 	n, err := c.Read(buf)
 	require.NoError(t, err)
 	require.Equal(t, "hello", string(buf[:n]))
+
+	read := make(chan error, 1)
+	go func() { _, err := c.Read(buf); read <- err }()
+	require.NoError(t, c.Close())
+	require.Error(t, <-read)
+	require.True(t, conn.writeDeadline.Load(), "close must still bound its writes on a conn without read deadlines")
 }

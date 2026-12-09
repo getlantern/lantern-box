@@ -123,11 +123,15 @@ type muxConn struct {
 	bufs [2][]byte
 
 	// idle, when non-zero, bounds how long Read waits to hear from the peer:
-	// past it the read fails and yamux closes the session. extended is when
-	// the read deadline was last pushed forward. Only Read touches it, and
-	// yamux's receive loop is the conn's only reader.
-	idle     time.Duration
-	extended time.Time
+	// past it the read fails and yamux closes the session. It also marks an
+	// egress conn for Close. Set at construction and never changed, so Read
+	// and Close, which run on different goroutines, both read it freely.
+	idle time.Duration
+	// extended is when the read deadline was last pushed forward, and
+	// unbounded records that the conn refused one. Only Read touches them,
+	// and yamux's receive loop is the conn's only reader.
+	extended  time.Time
+	unbounded bool
 }
 
 func newMuxConn(c buffersConn) *muxConn { return &muxConn{Conn: c, tw: c} }
@@ -139,12 +143,13 @@ func newServerMuxConn(c buffersConn, idle time.Duration) *muxConn {
 }
 
 func (c *muxConn) Read(b []byte) (int, error) {
-	if c.idle > 0 {
+	if c.idle > 0 && !c.unbounded {
 		if now := time.Now(); now.Sub(c.extended) >= c.idle/idleSlack {
 			if err := c.Conn.SetReadDeadline(now.Add(c.idle)); err != nil {
 				// A conn that cannot take a deadline keeps working, unbounded
 				// as before this existed; a closed one fails in Read below.
-				c.idle = 0
+				// Close still bounds its writes.
+				c.unbounded = true
 			}
 			c.extended = now
 		}
