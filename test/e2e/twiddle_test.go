@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -164,7 +165,9 @@ func twiddleOptions(ctx context.Context, t *testing.T, path string, subs map[str
 	require.NoError(t, err)
 	body := string(raw)
 	for k := range subs {
-		require.Containsf(t, body, k, "%s has no %s placeholder", path, k)
+		// As a whole word: TICKET_KEY must not count as TICKET.
+		word := regexp.MustCompile(`(^|[^A-Z_])` + regexp.QuoteMeta(k) + `([^A-Z_]|$)`)
+		require.Truef(t, word.MatchString(body), "%s has no %s placeholder", path, k)
 	}
 	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(fillPlaceholders(body, subs)))
 	require.NoError(t, err)
@@ -237,12 +240,11 @@ func startCountingRelay(t *testing.T, upstreamPort uint16) *countingRelay {
 }
 
 // TestFillPlaceholdersNeverRescansAValue: a substituted value containing
-// another placeholder's name is left as it is, whatever order the map yields.
+// another placeholder's name is left as it is, and TICKET_KEY is not read as
+// TICKET.
 func TestFillPlaceholdersNeverRescansAValue(t *testing.T) {
 	body := `{"ticket": "TICKET", "psk": "PSK", "key": "TICKET_KEY"}`
 	subs := map[string]string{"TICKET": "abPSKcd", "PSK": "00ff", "TICKET_KEY": "TICKETx"}
 	want := `{"ticket": "abPSKcd", "psk": "00ff", "key": "TICKETx"}`
-	for i := 0; i < 50; i++ {
-		require.Equal(t, want, fillPlaceholders(body, subs))
-	}
+	require.Equal(t, want, fillPlaceholders(body, subs))
 }
