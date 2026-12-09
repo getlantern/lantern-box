@@ -412,4 +412,4 @@ require (
 // HTTP handler API sing-box-minimal 1.14.2 uses.
 replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.7
 
-replace github.com/hashicorp/yamux => github.com/getlantern/yamux v0.1.3-0.20261209130434-c176c20f6669
+replace github.com/hashicorp/yamux => github.com/getlantern/yamux v0.1.3-0.20261209132750-fc6505c7aee1
