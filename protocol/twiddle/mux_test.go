@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/yamux"
 	"github.com/stretchr/testify/require"
@@ -113,4 +114,54 @@ func TestYamuxOverMuxConnNeverSendsABareDataHeader(t *testing.T) {
 		}
 	}
 	require.Greater(t, frames, 1)
+}
+
+// serverOverPipe runs a server yamux session over muxConn with the given idle
+// timeout, and a client yamux session on the far end of the pipe.
+func serverOverPipe(t *testing.T, idle time.Duration, client *yamux.Config) (server, cli *yamux.Session) {
+	t.Helper()
+	a, b := net.Pipe()
+	server, err := yamux.Server(newServerMuxConn(&writeLog{Conn: a}, idle), serverMuxConfig())
+	require.NoError(t, err)
+	t.Cleanup(func() { server.Close() })
+	cli, err = yamux.Client(b, client)
+	require.NoError(t, err)
+	t.Cleanup(func() { cli.Close() })
+	return server, cli
+}
+
+// TestServerDropsASilentClient: with no keepalive of its own, the egress
+// still drops a client that has stopped sending anything.
+func TestServerDropsASilentClient(t *testing.T) {
+	cfg := muxConfig()
+	cfg.EnableKeepAlive = false // a client that vanished sends nothing
+	server, _ := serverOverPipe(t, 200*time.Millisecond, cfg)
+	select {
+	case <-server.CloseChan():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server kept a silent client's session open past its idle timeout")
+	}
+}
+
+// TestServerKeepsAPingingClient: a client whose keepalive pings arrive within
+// the idle timeout is never dropped, however long it is otherwise idle.
+func TestServerKeepsAPingingClient(t *testing.T) {
+	cfg := muxConfig()
+	cfg.KeepAliveInterval = 40 * time.Millisecond
+	server, _ := serverOverPipe(t, 200*time.Millisecond, cfg)
+	select {
+	case <-server.CloseChan():
+		t.Fatal("the server dropped a client that was pinging within its idle timeout")
+	case <-time.After(time.Second):
+	}
+}
+
+// TestServerSendsNoKeepalive: the egress leaves pinging to the client. Its own
+// pings would add a goroutine and timer per session, and periodic traffic of
+// its own to an idle connection.
+func TestServerSendsNoKeepalive(t *testing.T) {
+	require.False(t, serverMuxConfig().EnableKeepAlive)
+	require.True(t, muxConfig().EnableKeepAlive, "clients must keep pinging: the egress's idle timeout relies on it")
+	require.Less(t, 2*muxConfig().KeepAliveInterval, serverIdleTimeout*(idleSlack-1)/idleSlack,
+		"the idle timeout must outlast two missed client pings")
 }
