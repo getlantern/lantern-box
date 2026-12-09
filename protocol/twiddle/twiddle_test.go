@@ -26,6 +26,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/require"
 
+	"github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
 	tw "github.com/getlantern/twiddle"
 )
@@ -85,17 +86,39 @@ func (r *echoRouter) RoutePacketConnectionEx(_ context.Context, conn N.PacketCon
 	}
 }
 
+// versions are the protocol types, each with its constructors.
+var versions = []struct {
+	typ      string
+	inbound  func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleInboundOptions) (adapter.Inbound, error)
+	outbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error)
+}{
+	{constant.TypeTwiddle, NewInbound, NewOutbound},
+	{constant.TypeTwiddle2, NewInbound2, NewOutbound2},
+}
+
 func TestOutboundRoutesTCPAndUDP(t *testing.T) {
-	for _, mode := range []string{"tcp", "udp", "packet"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, v := range versions {
+		for _, mode := range []string{"tcp", "udp", "packet"} {
+			t.Run(v.typ+"/"+mode, func(t *testing.T) { testOutboundRoutes(t, v.inbound, v.outbound, v.typ, mode) })
+		}
+	}
+}
+
+func testOutboundRoutes(t *testing.T,
+	newInbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleInboundOptions) (adapter.Inbound, error),
+	newOutbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error),
+	typ, mode string) {
+	{
+		{
 			ctx := context.Background()
 			key, ticket, psk := creds(t)
 			router := &echoRouter{routed: make(chan adapter.InboundContext, 1)}
 			logger := log.NewNOPFactory().Logger()
-			ib, err := NewInbound(ctx, router, logger, "in", option.TwiddleInboundOptions{
+			ib, err := newInbound(ctx, router, logger, "in", option.TwiddleInboundOptions{
 				TicketKey: key, MasqueradeUpstream: "www.cloudflare.com:443",
 			})
 			require.NoError(t, err)
+			require.Equal(t, typ, ib.Type())
 			t.Cleanup(func() { ib.Close() })
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
@@ -127,11 +150,12 @@ func TestOutboundRoutesTCPAndUDP(t *testing.T) {
 					t.Error("inbound did not close")
 				}
 			})
-			ob, err := NewOutbound(ctx, nil, logger, "out", option.TwiddleOutboundOptions{
+			ob, err := newOutbound(ctx, nil, logger, "out", option.TwiddleOutboundOptions{
 				ServerOptions: boxoption.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(listener.Addr().(*net.TCPAddr).Port)},
 				Ticket:        ticket, PSK: psk, CoverSNI: "www.cloudflare.com",
 			})
 			require.NoError(t, err)
+			require.Equal(t, typ, ob.Type())
 			out := ob.(*Outbound)
 			require.Contains(t, out.Network(), N.NetworkUDP)
 			destination := M.ParseSocksaddr("192.0.2.1:53")
@@ -173,12 +197,57 @@ func TestOutboundRoutesTCPAndUDP(t *testing.T) {
 			select {
 			case metadata := <-router.routed:
 				require.Equal(t, destination, metadata.Destination)
+				require.Equal(t, typ, metadata.InboundType)
 				if mode != "tcp" {
 					require.Equal(t, N.NetworkUDP, metadata.Network)
 				}
 			case <-time.After(time.Second):
 				t.Fatal("connection never reached router")
 			}
+		}
+	}
+}
+
+// TestVersionsDoNotInteroperate: twiddle2 changes the wire, so a client of
+// one type must fail against an egress of the other rather than limp along.
+func TestVersionsDoNotInteroperate(t *testing.T) {
+	for _, pair := range [][2]int{{0, 1}, {1, 0}} {
+		in, out := versions[pair[0]], versions[pair[1]]
+		t.Run(out.typ+"->"+in.typ, func(t *testing.T) {
+			ctx := context.Background()
+			key, ticket, psk := creds(t)
+			logger := log.NewNOPFactory().Logger()
+			ib, err := in.inbound(ctx, &echoRouter{routed: make(chan adapter.InboundContext, 1)}, logger, "in",
+				option.TwiddleInboundOptions{TicketKey: key, MasqueradeUpstream: "www.cloudflare.com:443"})
+			require.NoError(t, err)
+			t.Cleanup(func() { ib.Close() })
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { listener.Close() })
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				ib.(*Inbound).NewConnection(ctx, conn, adapter.InboundContext{}, func(error) {})
+			}()
+			ob, err := out.outbound(ctx, nil, logger, "out", option.TwiddleOutboundOptions{
+				ServerOptions: boxoption.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(listener.Addr().(*net.TCPAddr).Port)},
+				Ticket:        ticket, PSK: psk, CoverSNI: "www.cloudflare.com",
+				ConnectTimeout: "3s",
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { ob.(*Outbound).Close() })
+			conn, err := ob.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr("192.0.2.1:80"))
+			if err == nil {
+				defer conn.Close()
+				require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+				_, err = conn.Write([]byte("ping"))
+				if err == nil {
+					_, err = io.ReadFull(conn, make([]byte, 4))
+				}
+			}
+			require.Error(t, err)
 		})
 	}
 }

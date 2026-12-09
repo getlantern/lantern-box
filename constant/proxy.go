@@ -9,6 +9,7 @@ const (
 	TypeReflex     = "reflex"
 	TypeSamizdat   = "samizdat"
 	TypeTwiddle    = "twiddle"
+	TypeTwiddle2   = "twiddle2"
 	TypeUnbounded  = "unbounded"
 	TypeWATER      = "water"
 )

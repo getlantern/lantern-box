@@ -30,6 +30,7 @@ import (
 
 func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.TwiddleInboundOptions](registry, constant.TypeTwiddle, NewInbound)
+	inbound.Register[option.TwiddleInboundOptions](registry, constant.TypeTwiddle2, NewInbound2)
 }
 
 type Inbound struct {
@@ -40,9 +41,23 @@ type Inbound struct {
 	listener           *listener.Listener
 	cfg                tw.ServerConfig
 	masqueradeUpstream string
+	typ                string
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
+	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle, nil)
+}
+
+// NewInbound2 is twiddle2: twiddle with start shaping. See startModel.
+func NewInbound2(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
+	model, err := startModel()
+	if err != nil {
+		return nil, err
+	}
+	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle2, model)
+}
+
+func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions, typ string, model tw.StartModel) (adapter.Inbound, error) {
 	raw, err := hex.DecodeString(options.TicketKey)
 	if err != nil {
 		return nil, fmt.Errorf("twiddle: bad ticket_key: %w", err)
@@ -78,7 +93,7 @@ func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 	}
 
 	ib := &Inbound{
-		Adapter: inbound.NewAdapter(constant.TypeTwiddle, tag),
+		Adapter: inbound.NewAdapter(typ, tag),
 		ctx:     ctx,
 		logger:  lg,
 		router:  uotrouter.New(router, lg),
@@ -88,8 +103,11 @@ func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 			MaxAge:    maxAge,
 			Replay:    tw.NewReplayCache(0, maxAge),
 			Shaper:    tw.BrowsingShaper(true),
+
+			StartShaping: model,
 		},
 		masqueradeUpstream: options.MasqueradeUpstream,
+		typ:                typ,
 	}
 	ib.listener = listener.New(listener.Options{
 		Context: ctx, Logger: lg, Network: []string{N.NetworkTCP},
@@ -194,7 +212,7 @@ func (i *Inbound) routeStream(ctx context.Context, stream net.Conn, metadata ada
 
 	md := metadata
 	md.Inbound = i.Tag()
-	md.InboundType = constant.TypeTwiddle
+	md.InboundType = i.typ
 	md.Destination = destination
 	i.router.RouteConnectionEx(ctx, stream, md, nil)
 }
