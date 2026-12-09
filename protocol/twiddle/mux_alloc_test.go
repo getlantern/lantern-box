@@ -39,7 +39,7 @@ func TestMuxConnFramesCostNoAllocation(t *testing.T) {
 		}
 		send()
 		if allocs := testing.AllocsPerRun(20, send); allocs != 0 {
-			t.Errorf("a %d-byte frame allocates %.1f times; want none", size, allocs)
+			t.Errorf("a %d-byte frame allocates %.1f times on its way through muxConn and twiddle's seal path; want none (after a twiddle bump, check twiddle's own allocation tests first)", size, allocs)
 		}
 	}
 }

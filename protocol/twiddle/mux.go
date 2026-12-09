@@ -71,7 +71,11 @@ type buffersConn interface {
 // real yamux to catch an upgrade that splits a frame differently; the timeout
 // path is not exercised there, so re-read waitForSendErr on a yamux bump.
 type muxConn struct {
-	buffersConn
+	net.Conn
+	// tw is the same conn as Conn. It is a named field, not embedded, so
+	// WriteBuffers is not promoted: a caller using it directly would bypass mu
+	// and could overtake a held header.
+	tw   buffersConn
 	mu   sync.Mutex
 	held bool
 	hdr  [yamuxHeaderLen]byte
@@ -81,7 +85,7 @@ type muxConn struct {
 	bufs [2][]byte
 }
 
-func newMuxConn(c buffersConn) *muxConn { return &muxConn{buffersConn: c} }
+func newMuxConn(c buffersConn) *muxConn { return &muxConn{Conn: c, tw: c} }
 
 func (c *muxConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
@@ -89,7 +93,7 @@ func (c *muxConn) Write(b []byte) (int, error) {
 	if c.held {
 		c.held = false
 		c.bufs = [2][]byte{c.hdr[:], b}
-		_, err := c.buffersConn.WriteBuffers(c.bufs[:]...)
+		_, err := c.tw.WriteBuffers(c.bufs[:]...)
 		c.bufs[1] = nil // do not keep the caller's body alive
 		if err != nil {
 			return 0, err
@@ -102,5 +106,5 @@ func (c *muxConn) Write(b []byte) (int, error) {
 		c.held = true
 		return len(b), nil
 	}
-	return c.buffersConn.Write(b)
+	return c.Conn.Write(b)
 }
