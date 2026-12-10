@@ -94,7 +94,7 @@ var versions = []struct {
 }{
 	{constant.TypeTwiddle, constant.TypeTwiddle, NewInbound, NewOutbound},
 	{constant.TypeTwiddle2, constant.TypeTwiddle2, NewInbound2, NewOutbound2},
-	{constant.TypeTwiddle2 + "-schedule", constant.TypeTwiddle2, inboundShaping("schedule"), outboundShaping("schedule")},
+	{constant.TypeTwiddle2 + "-sizes", constant.TypeTwiddle2, inboundShaping("sizes"), outboundShaping("sizes")},
 }
 
 func inboundShaping(mode string) func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleInboundOptions) (adapter.Inbound, error) {

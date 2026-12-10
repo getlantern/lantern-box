@@ -28,10 +28,10 @@ func startModel(typ, mode string) (tw.StartModel, tw.StartMode, error) {
 	}
 	var m tw.StartMode
 	switch mode {
-	case "", "sizes":
-		m = tw.StartSizes
-	case "schedule":
+	case "", "schedule":
 		m = tw.StartSchedule
+	case "sizes":
+		m = tw.StartSizes
 	default:
 		return nil, 0, fmt.Errorf("twiddle: unknown start_shaping %q", mode)
 	}
