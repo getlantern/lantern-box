@@ -8,6 +8,7 @@ import (
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/service"
 
+	lAdapter "github.com/getlantern/lantern-box/adapter"
 	isync "github.com/getlantern/lantern-box/internal/sync"
 )
 
@@ -56,6 +57,9 @@ func (i *Injector) shouldInject(tag string) bool {
 // client info through i. It must be called after the registries are added to
 // ctx (e.g. by box.Context) and before box.New. It returns an error if ctx has
 // no outbound registry or already has an Injector installed.
+//
+// Install also registers the unbounded outbound's SOCKS5 credentials, built
+// from i's client info, in ctx as an [lAdapter.UnboundedCredentialsFn].
 func (i *Injector) Install(ctx context.Context) error {
 	registry := service.FromContext[adapter.OutboundRegistry](ctx)
 	if registry == nil {
@@ -70,5 +74,8 @@ func (i *Injector) Install(ctx context.Context) error {
 		OutboundRegistry: registry,
 		injector:         i,
 	})
+	if creds := unboundedCredentials(i.getInfo); creds != nil {
+		service.MustRegister[lAdapter.UnboundedCredentialsFn](ctx, creds)
+	}
 	return nil
 }

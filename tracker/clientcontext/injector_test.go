@@ -79,3 +79,17 @@ func TestInstall(t *testing.T) {
 	_, ok := service.FromContext[adapter.OutboundRegistry](ctx).CreateOptions(lconstant.TypeSamizdat)
 	assert.True(t, ok)
 }
+
+func TestInstall_RegistersUnboundedCredentials(t *testing.T) {
+	info := ClientInfo{DeviceID: "dev-1", CountryCode: "IR"}
+	ctx := box.BaseContext()
+	require.NoError(t, NewInjector(func() ClientInfo { return info }).Install(ctx))
+
+	creds := service.FromContext[lAdapter.UnboundedCredentialsFn](ctx)
+	require.NotNil(t, creds)
+	user, pass := creds()
+	assert.Equal(t, "dev-1", user)
+	var got ClientInfo
+	require.NoError(t, json.Unmarshal([]byte(pass), &got))
+	assert.Equal(t, info, got)
+}
