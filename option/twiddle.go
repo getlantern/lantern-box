@@ -14,6 +14,9 @@ type TwiddleInboundOptions struct {
 
 	// TicketKey is the server's long-term ticket-encryption key, 32 bytes
 	// hex-encoded. Clients never hold it; they hold only tickets it issued.
+	// Each inbound needs its own: inbounds do not share replay protection,
+	// so a ticket seen by one would be accepted again by another with the
+	// same key.
 	TicketKey string `json:"ticket_key"`
 
 	// MasqueradeUpstream is the real cover site unauthenticated connections are

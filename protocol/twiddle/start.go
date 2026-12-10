@@ -16,7 +16,9 @@ import (
 // compare the two. They are not compatible on the wire: both ends of a
 // connection must use the same type. The model's draws are part of twiddle2's
 // wire protocol, so a twiddle update that changes them needs a new type here
-// too.
+// too: TestStartScheduleIsPinned fails when one does. So does a new mode,
+// since a client that does not know a mode fails to build the outbound, and
+// clients advertise only the type.
 //
 // mode is the start_shaping option. For twiddle, typ, it must be empty.
 func startModel(typ, mode string) (tw.StartModel, tw.StartMode, error) {

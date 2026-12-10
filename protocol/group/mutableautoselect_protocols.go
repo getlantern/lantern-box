@@ -33,6 +33,12 @@ func behaviorFor(outboundType string) protocolBehavior {
 	switch outboundType {
 	case lConst.TypeOutline:
 		return protocolBehavior{probeTimeout: 10000 * time.Millisecond}
+	case lConst.TypeTwiddle2:
+		// Start shaping takes turns on the first packets of every new tunnel,
+		// about four extra round trips on a probe: at Iran's 300ms that is
+		// over a second more than twiddle needs, and with the default a route
+		// twiddle passes would fail twiddle2, skewing the bandit's comparison.
+		return protocolBehavior{probeTimeout: 5000 * time.Millisecond}
 	case C.TypeTor:
 		return protocolBehavior{excludeFromPool: true}
 	case lConst.TypeUnbounded:

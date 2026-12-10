@@ -123,103 +123,99 @@ func testOutboundRoutes(t *testing.T,
 	newInbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleInboundOptions) (adapter.Inbound, error),
 	newOutbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error),
 	typ, mode string) {
-	{
-		{
-			ctx := context.Background()
-			key, ticket, psk := creds(t)
-			router := &echoRouter{routed: make(chan adapter.InboundContext, 1)}
-			logger := log.NewNOPFactory().Logger()
-			ib, err := newInbound(ctx, router, logger, "in", option.TwiddleInboundOptions{
-				TicketKey: key, MasqueradeUpstream: "www.cloudflare.com:443",
-			})
-			require.NoError(t, err)
-			require.Equal(t, typ, ib.Type())
-			t.Cleanup(func() { ib.Close() })
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, err)
-			t.Cleanup(func() { listener.Close() })
-			finished := make(chan struct{})
-			// serving holds the tunnel open for the body of the test. Under
-			// muxing NewConnection hands the session to a goroutine and
-			// returns at once, so a bare `defer conn.Close()` would tear the
-			// tunnel down before the client could open a stream on it -- and a
-			// deadline on conn would now bound the whole session rather than
-			// one connection.
-			serving := make(chan struct{})
-			go func() {
-				defer close(finished)
-				conn, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				defer conn.Close()
-				ib.(*Inbound).NewConnection(ctx, conn, adapter.InboundContext{}, func(error) {})
-				<-serving
-			}()
-			t.Cleanup(func() {
-				close(serving)
-				listener.Close()
-				select {
-				case <-finished:
-				case <-time.After(12 * time.Second):
-					t.Error("inbound did not close")
-				}
-			})
-			ob, err := newOutbound(ctx, nil, logger, "out", option.TwiddleOutboundOptions{
-				ServerOptions: boxoption.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(listener.Addr().(*net.TCPAddr).Port)},
-				Ticket:        ticket, PSK: psk, CoverSNI: "www.cloudflare.com",
-			})
-			require.NoError(t, err)
-			require.Equal(t, typ, ob.Type())
-			out := ob.(*Outbound)
-			require.Contains(t, out.Network(), N.NetworkUDP)
-			destination := M.ParseSocksaddr("192.0.2.1:53")
-			payloads := [][]byte{[]byte("first datagram"), bytes.Repeat([]byte{0xab}, 4096)}
-			if mode == "packet" {
-				conn, err := out.ListenPacket(ctx, destination)
-				require.NoError(t, err)
-				defer conn.Close()
-				require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-				for i, target := range []M.Socksaddr{destination, M.ParseSocksaddr("[2001:db8::1]:5353"), M.ParseSocksaddr("192.0.2.2:443")} {
-					payload := payloads[i%len(payloads)]
-					_, err = conn.WriteTo(payload, target)
-					require.NoError(t, err)
-					response := make([]byte, 8192)
-					n, source, err := conn.ReadFrom(response)
-					require.NoError(t, err)
-					require.Equal(t, target.String(), source.String())
-					require.Equal(t, payload, response[:n])
-				}
-			} else {
-				conn, err := out.DialContext(ctx, mode, destination)
-				require.NoError(t, err)
-				defer conn.Close()
-				require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-				for _, payload := range payloads {
-					_, err = conn.Write(payload)
-					require.NoError(t, err)
-					response := make([]byte, 8192)
-					var n int
-					if mode == "tcp" {
-						n, err = io.ReadFull(conn, response[:len(payload)])
-					} else {
-						n, err = conn.Read(response)
-					}
-					require.NoError(t, err)
-					require.Equal(t, payload, response[:n])
-				}
-			}
-			select {
-			case metadata := <-router.routed:
-				require.Equal(t, destination, metadata.Destination)
-				require.Equal(t, typ, metadata.InboundType)
-				if mode != "tcp" {
-					require.Equal(t, N.NetworkUDP, metadata.Network)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("connection never reached router")
-			}
+	ctx := context.Background()
+	key, ticket, psk := creds(t)
+	router := &echoRouter{routed: make(chan adapter.InboundContext, 1)}
+	logger := log.NewNOPFactory().Logger()
+	ib, err := newInbound(ctx, router, logger, "in", option.TwiddleInboundOptions{
+		TicketKey: key, MasqueradeUpstream: "www.cloudflare.com:443",
+	})
+	require.NoError(t, err)
+	require.Equal(t, typ, ib.Type())
+	t.Cleanup(func() { ib.Close() })
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { listener.Close() })
+	finished := make(chan struct{})
+	// serving holds the tunnel open for the body of the test. Under
+	// muxing NewConnection hands the session to a goroutine and
+	// returns at once, so a bare `defer conn.Close()` would tear the
+	// tunnel down before the client could open a stream on it -- and a
+	// deadline on conn would now bound the whole session rather than
+	// one connection.
+	serving := make(chan struct{})
+	go func() {
+		defer close(finished)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
 		}
+		defer conn.Close()
+		ib.(*Inbound).NewConnection(ctx, conn, adapter.InboundContext{}, func(error) {})
+		<-serving
+	}()
+	t.Cleanup(func() {
+		close(serving)
+		listener.Close()
+		select {
+		case <-finished:
+		case <-time.After(12 * time.Second):
+			t.Error("inbound did not close")
+		}
+	})
+	ob, err := newOutbound(ctx, nil, logger, "out", option.TwiddleOutboundOptions{
+		ServerOptions: boxoption.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(listener.Addr().(*net.TCPAddr).Port)},
+		Ticket:        ticket, PSK: psk, CoverSNI: "www.cloudflare.com",
+	})
+	require.NoError(t, err)
+	require.Equal(t, typ, ob.Type())
+	out := ob.(*Outbound)
+	require.Contains(t, out.Network(), N.NetworkUDP)
+	destination := M.ParseSocksaddr("192.0.2.1:53")
+	payloads := [][]byte{[]byte("first datagram"), bytes.Repeat([]byte{0xab}, 4096)}
+	if mode == "packet" {
+		conn, err := out.ListenPacket(ctx, destination)
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+		for i, target := range []M.Socksaddr{destination, M.ParseSocksaddr("[2001:db8::1]:5353"), M.ParseSocksaddr("192.0.2.2:443")} {
+			payload := payloads[i%len(payloads)]
+			_, err = conn.WriteTo(payload, target)
+			require.NoError(t, err)
+			response := make([]byte, 8192)
+			n, source, err := conn.ReadFrom(response)
+			require.NoError(t, err)
+			require.Equal(t, target.String(), source.String())
+			require.Equal(t, payload, response[:n])
+		}
+	} else {
+		conn, err := out.DialContext(ctx, mode, destination)
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+		for _, payload := range payloads {
+			_, err = conn.Write(payload)
+			require.NoError(t, err)
+			response := make([]byte, 8192)
+			var n int
+			if mode == "tcp" {
+				n, err = io.ReadFull(conn, response[:len(payload)])
+			} else {
+				n, err = conn.Read(response)
+			}
+			require.NoError(t, err)
+			require.Equal(t, payload, response[:n])
+		}
+	}
+	select {
+	case metadata := <-router.routed:
+		require.Equal(t, destination, metadata.Destination)
+		require.Equal(t, typ, metadata.InboundType)
+		if mode != "tcp" {
+			require.Equal(t, N.NetworkUDP, metadata.Network)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("connection never reached router")
 	}
 }
 
