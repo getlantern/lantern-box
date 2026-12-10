@@ -269,8 +269,8 @@ github.com/gaukas/wazerofs v0.1.0 h1:wIkW1bAxSnpaaVkQ5LOb1tm1BXdVap3eKjJpVWIqt2E
 github.com/gaukas/wazerofs v0.1.0/go.mod h1:+JECB9Fwt0taPqSgHckG9lmT3tcoVK+9VJozTsq9UlI=
 github.com/getlantern/algeneva v0.0.0-20260731172949-952f13725b7b h1:3wQsYZSl/UvtjfVZL4GilBWSIlOPLvtRueHxUM0GD4w=
 github.com/getlantern/algeneva v0.0.0-20260731172949-952f13725b7b/go.mod h1:PrNR8tMXO26YNs8K9653XCUH7u2Kv4OdfFC3Ke1GsX0=
-github.com/getlantern/broflake v0.0.0-20261210021434-ba728688e916 h1:nKAFHdfeGYc+b2yeReTOBuxar3nyrygvskAfnQRrvF0=
-github.com/getlantern/broflake v0.0.0-20261210021434-ba728688e916/go.mod h1:zWl6uq4JmhRaBTL4DqTmk8H/2qFp9hgMpB/jV9VPuHk=
+github.com/getlantern/broflake v0.0.0-20261210155825-5fddb767f31c h1:kZzQK8No5BpPUKjq0K5ulegjEUXsinKzvyUBUwuP31U=
+github.com/getlantern/broflake v0.0.0-20261210155825-5fddb767f31c/go.mod h1:QGN373QjIQhIQgvLIeDNC9e+n/1b8Xucgn1whUPpMCA=
 github.com/getlantern/context v0.0.0-20190109183933-c447772a6520/go.mod h1:L+mq6/vvYHKjCX2oez0CgEAJmbq1fbb/oNJIWQkBybY=
 github.com/getlantern/context v0.0.0-20220418194847-3d5e7a086201 h1:oEZYEpZo28Wdx+5FZo4aU7JFXu0WG/4wJWese5reQSA=
 github.com/getlantern/context v0.0.0-20220418194847-3d5e7a086201/go.mod h1:Y9WZUHEb+mpra02CbQ/QczLUe6f0Dezxaw5DCJlJQGo=
@@ -303,8 +303,8 @@ github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded h1:vH2G0xioKMdV6N
 github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
 github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0 h1:IOeskcllZ3xMJiegEL9IWhfaGOFBtEc00JssXZjZjgY=
 github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0/go.mod h1:H5zW4RxReF/kINrgQoE1hsTJKZACCyUxXjLNz2Zw2sI=
-github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e h1:YuyL8jSRYD782QtcnRgkK1ZRXHQqgq+Ju1H1tSh6PWo=
-github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e/go.mod h1:GkPT5P9JoOTIRXRmFWxYgu1hhXgTFFTNc2hoG7WQc3g=
+github.com/getlantern/semconv v0.0.0-20261210021434-8d9232d928cd h1:gOYNZ64FL7S4Q1asjagiADSDsjWLpPRhqywfvDtaQIk=
+github.com/getlantern/semconv v0.0.0-20261210021434-8d9232d928cd/go.mod h1:GkPT5P9JoOTIRXRmFWxYgu1hhXgTFFTNc2hoG7WQc3g=
 github.com/getlantern/sing v0.9.7-lantern.7 h1:7mCz08uphN3zpl1h+svQBxbpEl2rxqf/xeHqW+bdisM=
 github.com/getlantern/sing v0.9.7-lantern.7/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
 github.com/getlantern/sing-box-minimal v1.14.2-lantern.5 h1:KXmIBAgsDblO+7xRoYc63PqNSV4VJbgrxV6BeraeX3E=
