@@ -88,18 +88,33 @@ func (r *echoRouter) RoutePacketConnectionEx(_ context.Context, conn N.PacketCon
 
 // versions are the protocol types, each with its constructors.
 var versions = []struct {
-	typ      string
-	inbound  func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleInboundOptions) (adapter.Inbound, error)
-	outbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error)
+	name, typ string
+	inbound   func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleInboundOptions) (adapter.Inbound, error)
+	outbound  func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error)
 }{
-	{constant.TypeTwiddle, NewInbound, NewOutbound},
-	{constant.TypeTwiddle2, NewInbound2, NewOutbound2},
+	{constant.TypeTwiddle, constant.TypeTwiddle, NewInbound, NewOutbound},
+	{constant.TypeTwiddle2, constant.TypeTwiddle2, NewInbound2, NewOutbound2},
+	{constant.TypeTwiddle2 + "-schedule", constant.TypeTwiddle2, inboundShaping("schedule"), outboundShaping("schedule")},
+}
+
+func inboundShaping(mode string) func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleInboundOptions) (adapter.Inbound, error) {
+	return func(ctx context.Context, r adapter.Router, lg log.ContextLogger, tag string, o option.TwiddleInboundOptions) (adapter.Inbound, error) {
+		o.StartShaping = mode
+		return NewInbound2(ctx, r, lg, tag, o)
+	}
+}
+
+func outboundShaping(mode string) func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error) {
+	return func(ctx context.Context, r adapter.Router, lg log.ContextLogger, tag string, o option.TwiddleOutboundOptions) (adapter.Outbound, error) {
+		o.StartShaping = mode
+		return NewOutbound2(ctx, r, lg, tag, o)
+	}
 }
 
 func TestOutboundRoutesTCPAndUDP(t *testing.T) {
 	for _, v := range versions {
 		for _, mode := range []string{"tcp", "udp", "packet"} {
-			t.Run(v.typ+"/"+mode, func(t *testing.T) { testOutboundRoutes(t, v.inbound, v.outbound, v.typ, mode) })
+			t.Run(v.name+"/"+mode, func(t *testing.T) { testOutboundRoutes(t, v.inbound, v.outbound, v.typ, mode) })
 		}
 	}
 }
@@ -211,9 +226,9 @@ func testOutboundRoutes(t *testing.T,
 // TestVersionsDoNotInteroperate: twiddle2 changes the wire, so a client of
 // one type must fail against an egress of the other rather than limp along.
 func TestVersionsDoNotInteroperate(t *testing.T) {
-	for _, pair := range [][2]int{{0, 1}, {1, 0}} {
+	for _, pair := range [][2]int{{0, 1}, {1, 0}, {0, 2}, {2, 0}, {1, 2}, {2, 1}} {
 		in, out := versions[pair[0]], versions[pair[1]]
-		t.Run(out.typ+"->"+in.typ, func(t *testing.T) {
+		t.Run(out.name+"->"+in.name, func(t *testing.T) {
 			ctx := context.Background()
 			key, ticket, psk := creds(t)
 			logger := log.NewNOPFactory().Logger()
@@ -1448,5 +1463,58 @@ func TestDialAfterCloseDoesNotResurrectTheOutbound(t *testing.T) {
 	}
 	if n := atomic.LoadInt64(&accepted); n != 0 {
 		t.Errorf("a closed outbound opened %d connections", n)
+	}
+}
+
+func TestStartShapingOption(t *testing.T) {
+	ctx := context.Background()
+	logger := log.NewNOPFactory().Logger()
+	key, ticket, psk := creds(t)
+	in := option.TwiddleInboundOptions{TicketKey: key, MasqueradeUpstream: "www.cloudflare.com:443"}
+	out := option.TwiddleOutboundOptions{
+		ServerOptions: boxoption.ServerOptions{Server: "127.0.0.1", ServerPort: 1},
+		Ticket:        ticket, PSK: psk, CoverSNI: "www.cloudflare.com",
+	}
+	for _, tc := range []struct {
+		name        string
+		mode        string
+		v1, v2Error bool
+	}{
+		{"unset", "", false, false},
+		{"sizes", "sizes", true, false},
+		{"schedule", "schedule", true, false},
+		{"unknown", "lockstep", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in.StartShaping, out.StartShaping = tc.mode, tc.mode
+			check := func(err error, want bool) {
+				t.Helper()
+				if want {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			ib, err := NewInbound(ctx, &echoRouter{}, logger, "in", in)
+			check(err, tc.v1)
+			if err == nil {
+				ib.Close()
+			}
+			ob, err := NewOutbound(ctx, nil, logger, "out", out)
+			check(err, tc.v1)
+			if err == nil {
+				ob.(*Outbound).Close()
+			}
+			ib, err = NewInbound2(ctx, &echoRouter{}, logger, "in", in)
+			check(err, tc.v2Error)
+			if err == nil {
+				ib.Close()
+			}
+			ob, err = NewOutbound2(ctx, nil, logger, "out", out)
+			check(err, tc.v2Error)
+			if err == nil {
+				ob.(*Outbound).Close()
+			}
+		})
 	}
 }

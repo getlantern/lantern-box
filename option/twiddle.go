@@ -31,6 +31,14 @@ type TwiddleInboundOptions struct {
 	// MasqueradeUpstream. When MasqueradeUpstream uses a DNS name, the two must
 	// match; an explicit cover is reserved for upstream IP addresses.
 	CoverHost string `json:"cover_host,omitempty"`
+
+	// StartShaping is twiddle2's start-shaping mode, which both ends must
+	// share: "sizes" (the default) draws each of a connection's first packets'
+	// sizes from a model of real TLS, at the cost of padding alone; "schedule"
+	// draws their directions too, and both ends take turns on it, which
+	// matches real TLS more closely but slows a connection's first round
+	// trips. twiddle rejects it.
+	StartShaping string `json:"start_shaping,omitempty"`
 }
 
 // TwiddleOutboundOptions configures the twiddle client.
@@ -101,4 +109,12 @@ type TwiddleOutboundOptions struct {
 	DisableFullHandshake bool `json:"disable_full_handshake,omitempty"`
 
 	ConnectTimeout string `json:"connect_timeout,omitempty"`
+
+	// StartShaping is twiddle2's start-shaping mode, which both ends must
+	// share: "sizes" (the default) draws each of a connection's first packets'
+	// sizes from a model of real TLS, at the cost of padding alone; "schedule"
+	// draws their directions too, and both ends take turns on it, which
+	// matches real TLS more closely but slows a connection's first round
+	// trips. twiddle rejects it.
+	StartShaping string `json:"start_shaping,omitempty"`
 }

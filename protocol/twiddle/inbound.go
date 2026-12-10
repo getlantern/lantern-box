@@ -45,19 +45,19 @@ type Inbound struct {
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
-	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle, nil)
+	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle)
 }
 
 // NewInbound2 is twiddle2: twiddle with start shaping. See startModel.
 func NewInbound2(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
-	model, err := startModel()
+	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle2)
+}
+
+func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions, typ string) (adapter.Inbound, error) {
+	model, mode, err := startModel(typ, options.StartShaping)
 	if err != nil {
 		return nil, err
 	}
-	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle2, model)
-}
-
-func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions, typ string, model tw.StartModel) (adapter.Inbound, error) {
 	raw, err := hex.DecodeString(options.TicketKey)
 	if err != nil {
 		return nil, fmt.Errorf("twiddle: bad ticket_key: %w", err)
@@ -105,6 +105,7 @@ func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 			Shaper:    tw.BrowsingShaper(true),
 
 			StartShaping: model,
+			StartMode:    mode,
 		},
 		masqueradeUpstream: options.MasqueradeUpstream,
 		typ:                typ,

@@ -1,8 +1,12 @@
 package twiddle
 
 import (
+	"fmt"
+
 	tw "github.com/getlantern/twiddle"
 	"github.com/getlantern/twiddle/shapingmodel"
+
+	"github.com/getlantern/lantern-box/constant"
 )
 
 // startModel is the model twiddle2 shapes each connection's first packets
@@ -13,6 +17,24 @@ import (
 // connection must use the same type. The model's draws are part of twiddle2's
 // wire protocol, so a twiddle update that changes them needs a new type here
 // too.
-func startModel() (tw.StartModel, error) {
-	return shapingmodel.Default()
+//
+// mode is the start_shaping option. For twiddle, typ, it must be empty.
+func startModel(typ, mode string) (tw.StartModel, tw.StartMode, error) {
+	if typ != constant.TypeTwiddle2 {
+		if mode != "" {
+			return nil, 0, fmt.Errorf("twiddle: start_shaping is for %s, not %s", constant.TypeTwiddle2, typ)
+		}
+		return nil, 0, nil
+	}
+	var m tw.StartMode
+	switch mode {
+	case "", "sizes":
+		m = tw.StartSizes
+	case "schedule":
+		m = tw.StartSchedule
+	default:
+		return nil, 0, fmt.Errorf("twiddle: unknown start_shaping %q", mode)
+	}
+	model, err := shapingmodel.Default()
+	return model, m, err
 }

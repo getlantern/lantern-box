@@ -65,19 +65,19 @@ type Outbound struct {
 const maxCredPool = 32
 
 func NewOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleOutboundOptions) (adapter.Outbound, error) {
-	return newOutbound(ctx, router, lg, tag, options, constant.TypeTwiddle, nil)
+	return newOutbound(ctx, router, lg, tag, options, constant.TypeTwiddle)
 }
 
 // NewOutbound2 is twiddle2: twiddle with start shaping. See startModel.
 func NewOutbound2(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleOutboundOptions) (adapter.Outbound, error) {
-	model, err := startModel()
+	return newOutbound(ctx, router, lg, tag, options, constant.TypeTwiddle2)
+}
+
+func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleOutboundOptions, typ string) (adapter.Outbound, error) {
+	model, mode, err := startModel(typ, options.StartShaping)
 	if err != nil {
 		return nil, err
 	}
-	return newOutbound(ctx, router, lg, tag, options, constant.TypeTwiddle2, model)
-}
-
-func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleOutboundOptions, typ string, model tw.StartModel) (adapter.Outbound, error) {
 	ticket, err := base64.StdEncoding.DecodeString(options.Ticket)
 	if err != nil {
 		return nil, fmt.Errorf("twiddle: bad ticket: %w", err)
@@ -173,6 +173,7 @@ func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogge
 			Contacts: contacts,
 
 			StartShaping: model,
+			StartMode:    mode,
 		},
 	}
 	o.uotClient = &uot.Client{Dialer: (*uotDialer)(o), Version: uot.Version}
