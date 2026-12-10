@@ -1,12 +1,10 @@
 package group
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -17,20 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/lantern-box/adapter"
+	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 )
 
 func probeResponderConn() net.Conn {
-	client, server := net.Pipe()
-	go func() {
-		defer server.Close()
-		req, err := http.ReadRequest(bufio.NewReader(server))
-		if err != nil {
-			return
-		}
-		io.Copy(io.Discard, req.Body)
-		io.WriteString(server, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-	}()
-	return client
+	return slowProbeResponderConn(0)
 }
 
 // newConfirmationTestMUR selects a and suppresses ladder probes.
@@ -43,7 +32,7 @@ func newConfirmationTestMUR(t *testing.T, tags ...string) (*MutableAutoSelect, m
 	for i, tag := range tags {
 		recordSuccess(s, tag, uint32(10*(i+1)))
 	}
-	s.stickyTag.tcp.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
 	return s, obs
 }
 
@@ -67,15 +56,15 @@ func TestDialContext_FailedConfirmationSwitchesToFallback(t *testing.T) {
 		conn.Close()
 		synctest.Wait()
 
-		assert.Equal(t, "b", loadString(&s.stickyTag.tcp), "a failed confirmation, so b serves subsequent dials")
-		assert.EqualValues(t, 2, aDials.Load(), "the failed dial plus one confirmation probe")
+		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag), "a failed confirmation twice, so b serves subsequent dials")
+		assert.EqualValues(t, 3, aDials.Load(), "the failed dial plus two confirmation probes")
 
 		conn, err = s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		require.NoError(t, err)
 		conn.Close()
 		synctest.Wait()
-		assert.Equal(t, "b", loadString(&s.stickyTag.tcp), "gated a must not win back on delay")
-		assert.EqualValues(t, 2, aDials.Load(), "the next dial goes straight to b")
+		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag), "gated a must not win back on delay")
+		assert.EqualValues(t, 3, aDials.Load(), "the next dial goes straight to b")
 	})
 }
 
@@ -98,16 +87,15 @@ func TestDialContext_PassingConfirmationKeepsSelection(t *testing.T) {
 		conn.Close()
 		synctest.Wait()
 
-		assert.Equal(t, "a", loadString(&s.stickyTag.tcp))
-		h, _ := s.peekHistoryLocked("a")
-		assert.False(t, h.hasRecoveryGate())
+		assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
+		assert.False(t, s.hasRecoveryGate("a"))
 	})
 }
 
 func TestDialContext_UDPFailureDoesNotSwitch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b")
-		s.stickyTag.udp.Store("a")
+		s.selections[ledger.UDP].tag.Store("a")
 		obs["a"].dial = func(context.Context) (net.Conn, error) {
 			return nil, errors.New("dial refused")
 		}
@@ -120,8 +108,8 @@ func TestDialContext_UDPFailureDoesNotSwitch(t *testing.T) {
 		conn.Close()
 		synctest.Wait()
 
-		assert.Equal(t, "a", loadString(&s.stickyTag.udp))
-		assert.Equal(t, "a", loadString(&s.stickyTag.tcp))
+		assert.Equal(t, "a", loadString(&s.selections[ledger.UDP].tag))
+		assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
 	})
 }
 
@@ -132,7 +120,13 @@ func TestTrySwitchAfterConfirmedFailure(t *testing.T) {
 		want  string
 	}{
 		{"validated fallback", func(*MutableAutoSelect) {}, "b"},
-		{"current selection changed", func(s *MutableAutoSelect) { s.stickyTag.tcp.Store("c") }, ""},
+		// c outranks b, so only the named fallback's answer picks b.
+		{"named fallback answered", func(s *MutableAutoSelect) {
+			recordSuccess(s, "c", 5)
+			s.noteUserResponse(s.originAt("b", s.networkGeneration.Load()), "tcp", "", time.Now(), time.Now())
+		}, "b"},
+		{"named fallback never answered", func(s *MutableAutoSelect) { recordSuccess(s, "c", 5) }, "c"},
+		{"current selection changed", func(s *MutableAutoSelect) { s.selections[ledger.TCP].tag.Store("c") }, ""},
 		{"newer probe passed", func(s *MutableAutoSelect) { seedProbe(s, "a", true, 10) }, ""},
 		{"fallback failed its last probe", func(s *MutableAutoSelect) {
 			seedProbe(s, "b", false, 0)
@@ -162,17 +156,16 @@ func TestTrySwitchAfterConfirmedFailure(t *testing.T) {
 				s, _ := newConfirmationTestMUR(t, "a", "b", "c")
 				seedProbe(s, "a", false, 0)
 				tt.setup(s)
-				before := loadString(&s.stickyTag.tcp)
+				before := loadString(&s.selections[ledger.TCP].tag)
 				switchAfterConfirmedFailure(s, "a", "b")
 
-				h, _ := s.peekHistoryLocked("a")
 				if tt.want != "" {
-					assert.Equal(t, tt.want, loadString(&s.stickyTag.tcp))
-					assert.True(t, h.hasRecoveryGate())
+					assert.Equal(t, tt.want, loadString(&s.selections[ledger.TCP].tag))
+					assert.True(t, s.hasRecoveryGate("a"))
 					assert.Equal(t, tt.want, s.lastConfirmedFailureSwitch.selectedTag)
 				} else {
-					assert.Equal(t, before, loadString(&s.stickyTag.tcp))
-					assert.False(t, h.hasRecoveryGate())
+					assert.Equal(t, before, loadString(&s.selections[ledger.TCP].tag))
+					assert.False(t, s.hasRecoveryGate("a"))
 				}
 			})
 		})
@@ -181,7 +174,7 @@ func TestTrySwitchAfterConfirmedFailure(t *testing.T) {
 
 func TestRecoveryGate_SelectionAndClearing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b")
+		s, _ := newConfirmationTestMUR(t, "a", "b")
 		s.access.Lock()
 		s.historyForLocked("a").startRecoveryGate(time.Now())
 		s.access.Unlock()
@@ -192,28 +185,30 @@ func TestRecoveryGate_SelectionAndClearing(t *testing.T) {
 
 		s.access.Lock()
 		delete(s.histories, "b")
+		b := s.members["b"]
+		delete(s.members, "b")
 		s.access.Unlock()
-		s.members.Delete("b")
-		s.stickyTag.tcp.Store("")
+		s.selections[ledger.TCP].tag.Store("")
 		o, _, err = s.selectOutbound("tcp", "")
 		require.NoError(t, err)
 		assert.Equal(t, "a", o.Tag(), "a gated member still serves when nothing else is available")
 
-		s.members.Store("b", obs["b"])
+		s.access.Lock()
+		s.members["b"] = b
+		s.access.Unlock()
 		recordSuccess(s, "b", 200)
 		o, _, err = s.selectOutbound("tcp", "")
 		require.NoError(t, err)
 		assert.Equal(t, "b", o.Tag(), "the gated sticky yields when an ungated member returns")
 
-		h, _ := s.peekHistoryLocked("a")
 		time.Sleep(recoveryGateMinDuration - time.Second)
 		seedProbe(s, "a", true, 10)
-		assert.True(t, h.hasRecoveryGate(), "a probe success before the minimum duration does not clear the gate")
+		assert.True(t, s.hasRecoveryGate("a"), "a probe success before the minimum duration does not clear the gate")
 		time.Sleep(time.Second)
 		seedProbe(s, "a", false, 0)
-		assert.True(t, h.hasRecoveryGate(), "elapsed time and failed probes do not clear the gate")
+		assert.True(t, s.hasRecoveryGate("a"), "elapsed time and failed probes do not clear the gate")
 		seedProbe(s, "a", true, 10)
-		assert.False(t, h.hasRecoveryGate(), "a probe success after the minimum duration clears the gate")
+		assert.False(t, s.hasRecoveryGate("a"), "a probe success after the minimum duration clears the gate")
 		o, _, err = s.selectOutbound("tcp", "")
 		require.NoError(t, err)
 		assert.Equal(t, "a", o.Tag(), "a recovered member can win on delay again")
@@ -223,14 +218,14 @@ func TestRecoveryGate_SelectionAndClearing(t *testing.T) {
 func TestRecoveryGate_FallbackDemotionDoesNotRestoreFailedMember(t *testing.T) {
 	s, _ := newConfirmationTestMUR(t, "a", "b")
 	recordSuccess(s, "b", 200)
-	s.recordUserFailure("a", adapter.UserFailureDial, s.networkGeneration.Load())
+	s.recordUserFailure(s.originAt("a", s.networkGeneration.Load()), adapter.UserFailureDial, time.Time{}, "tcp", nil)
 	seedProbe(s, "a", false, 0)
 	switchAfterConfirmedFailure(s, "a", "b")
-	require.Equal(t, "b", loadString(&s.stickyTag.tcp))
+	require.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
 
 	s.hist.userFailureDedupeWindow = 0
 	for range s.hist.softFailLimit {
-		s.recordUserFailure("b", adapter.UserFailureStall, s.networkGeneration.Load())
+		s.recordUserFailure(s.originAt("b", s.networkGeneration.Load()), adapter.UserFailureStall, time.Time{}, "tcp", nil)
 	}
 	o, _, err := s.selectOutbound("tcp", "")
 	require.NoError(t, err)
@@ -261,7 +256,7 @@ func TestSplitHealthyFor_RecoveryGate(t *testing.T) {
 				{outbound: &mockOutbound{networks: []string{"tcp"}}, tag: "a", hasRecoveryGate: true, demote: tt.aDemote},
 				{outbound: &mockOutbound{networks: []string{tt.bNetwork}}, tag: "b", hasRecoveryGate: tt.bGated, demote: tt.bDemote},
 			}
-			pool, forNetwork := s.splitHealthyForLocked(ranked, "tcp")
+			pool, forNetwork := s.splitHealthyForLocked(ranked, "tcp", time.Now())
 			require.NotEmpty(t, pool)
 			assert.Equal(t, tt.want, pool[0].tag)
 			assert.Len(t, forNetwork, tt.wantMembers)
@@ -272,14 +267,14 @@ func TestSplitHealthyFor_RecoveryGate(t *testing.T) {
 func TestRecoveryGate_HardDemotedFallbackRestoresFailedMember(t *testing.T) {
 	s, _ := newConfirmationTestMUR(t, "a", "b")
 	recordSuccess(s, "b", 200)
-	s.recordUserFailure("a", adapter.UserFailureDial, s.networkGeneration.Load())
+	s.recordUserFailure(s.originAt("a", s.networkGeneration.Load()), adapter.UserFailureDial, time.Time{}, "tcp", nil)
 	seedProbe(s, "a", false, 0)
 	switchAfterConfirmedFailure(s, "a", "b")
-	require.Equal(t, "b", loadString(&s.stickyTag.tcp))
+	require.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
 
 	s.hist.userFailureDedupeWindow = 0
 	for range s.hist.consecutiveFailLimit {
-		s.recordUserFailure("b", adapter.UserFailureStall, s.networkGeneration.Load())
+		s.recordUserFailure(s.originAt("b", s.networkGeneration.Load()), adapter.UserFailureStall, time.Time{}, "tcp", nil)
 	}
 	o, _, err := s.selectOutbound("tcp", "")
 	require.NoError(t, err)
@@ -292,7 +287,7 @@ func TestRecoveryGate_FastFailover(t *testing.T) {
 	o, _, err := s.selectOutbound("tcp", "a")
 	require.NoError(t, err)
 	assert.Equal(t, "c", o.Tag())
-	assert.Equal(t, "a", loadString(&s.stickyTag.tcp))
+	assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
 
 	s.historyForLocked("c").startRecoveryGate(time.Now())
 	o, _, err = s.selectOutbound("tcp", "a")
@@ -302,14 +297,17 @@ func TestRecoveryGate_FastFailover(t *testing.T) {
 
 func TestDataPlaneFailure_ConfirmsSelection(t *testing.T) {
 	tests := []struct {
-		name     string
-		firstA   func() net.Conn
-		probeOK  bool
-		drive    func(conn net.Conn)
+		name    string
+		firstA  func() net.Conn
+		probeOK bool
+		drive   func(conn net.Conn)
+		// wantKind is the charged failure, or "" for none.
 		wantKind adapter.UserFailureKind
 		switched bool
 	}{
 		{
+			// The early confirmation moves the selection off a before its
+			// no-response timer fires, so that is not charged to it.
 			name:   "no response, probe fails",
 			firstA: blackholeConn,
 			drive: func(conn net.Conn) {
@@ -317,7 +315,6 @@ func TestDataPlaneFailure_ConfirmsSelection(t *testing.T) {
 				go io.ReadFull(conn, make([]byte, 1))
 				time.Sleep(defaultFirstResponseTimeout)
 			},
-			wantKind: adapter.UserFailureNoResponse,
 			switched: true,
 		},
 		{
@@ -341,6 +338,7 @@ func TestDataPlaneFailure_ConfirmsSelection(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, obs := newConfirmationTestMUR(t, "a", "b")
 				s.cfg.dataPlaneFirstResponseTimeout = defaultFirstResponseTimeout
+				obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
 				var aDials atomic.Int32
 				obs["a"].dial = func(context.Context) (net.Conn, error) {
 					if aDials.Add(1) == 1 {
@@ -359,16 +357,24 @@ func TestDataPlaneFailure_ConfirmsSelection(t *testing.T) {
 				synctest.Wait()
 
 				uf, _ := userFailures(s, "a")
-				require.Len(t, uf, 1)
-				assert.Equal(t, tt.wantKind, uf[0].Kind)
-				assert.EqualValues(t, 2, aDials.Load(), "one user dial plus one confirmation probe")
-				h, _ := s.peekHistoryLocked("a")
-				if tt.switched {
-					assert.Equal(t, "b", loadString(&s.stickyTag.tcp))
-					assert.True(t, h.hasRecoveryGate())
+				if tt.wantKind == "" {
+					require.Empty(t, uf)
 				} else {
-					assert.Equal(t, "a", loadString(&s.stickyTag.tcp))
-					assert.False(t, h.hasRecoveryGate())
+					require.Len(t, uf, 1)
+					assert.Equal(t, tt.wantKind, uf[0].Kind)
+				}
+				wantDials := 2
+				if tt.switched {
+					wantDials = 3
+				}
+				assert.EqualValues(t, wantDials, aDials.Load(), "one user dial plus a confirmation probe, and another after a failure")
+
+				if tt.switched {
+					assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
+					assert.True(t, s.hasRecoveryGate("a"))
+				} else {
+					assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
+					assert.False(t, s.hasRecoveryGate("a"))
 				}
 			})
 		})
@@ -393,24 +399,25 @@ func TestMakeHooks_ConfirmsOnlyPrimaryTCPResetOrNoResponse(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, obs := newConfirmationTestMUR(t, "a", "b")
-				s.stickyTag.udp.Store("a")
+				s.selections[ledger.UDP].tag.Store("a")
 				var aDials atomic.Int32
 				obs["a"].dial = func(context.Context) (net.Conn, error) {
 					aDials.Add(1)
 					return nil, errors.New("dial timeout")
 				}
+				obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
 
-				s.makeHooks("a", tt.network, tt.route, s.networkGeneration.Load()).onFailure(tt.kind)
+				s.makeHooks(s.originAt("a", s.networkGeneration.Load()).on(tt.route), tt.network).failure(tt.kind, nil, time.Now())
 				synctest.Wait()
 
 				uf, _ := userFailures(s, "a")
 				require.Len(t, uf, 1, "every case is a recorded failure")
 				if tt.confirms {
-					assert.EqualValues(t, 1, aDials.Load(), "one confirmation probe")
-					assert.Equal(t, "b", loadString(&s.stickyTag.tcp))
+					assert.EqualValues(t, 2, aDials.Load(), "two failed confirmation probes")
+					assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag))
 				} else {
 					assert.Zero(t, aDials.Load(), "no confirmation probe")
-					assert.Equal(t, "a", loadString(&s.stickyTag.tcp))
+					assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
 				}
 			})
 		})
@@ -442,16 +449,16 @@ func TestTrySwitchAfterConfirmedFailure_ChoosesValidatedAlternate(t *testing.T) 
 				seedProbe(s, "a", false, 0)
 				tt.setup(s)
 				switchAfterConfirmedFailure(s, "a", "")
-				assert.Equal(t, tt.want, loadString(&s.stickyTag.tcp))
+				assert.Equal(t, tt.want, loadString(&s.selections[ledger.TCP].tag))
 			})
 		})
 	}
 }
 
-func (h *localHistory) hasRecoveryGate() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return !h.recoveryGateStartedAt.IsZero()
+func (s *MutableAutoSelect) hasRecoveryGate(tag string) bool {
+	s.access.Lock()
+	defer s.access.Unlock()
+	return !s.histories[tag].recoveryGateStartedAt.IsZero()
 }
 
 // blackholeConn accepts writes and never replies.
@@ -459,4 +466,87 @@ func blackholeConn() net.Conn {
 	client, server := net.Pipe()
 	go io.Copy(io.Discard, server)
 	return client
+}
+
+func TestConfirmation_SwitchesToASoftDemotedMemberWhenEveryCleanOneFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
+		down := func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
+		obs["a"].dial, obs["b"].dial = down, down
+		obs["c"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+		generation := s.networkGeneration.Load()
+		for range s.hist.softFailLimit {
+			require.True(t, s.recordUserFailure(s.originAt("c", generation), adapter.UserFailureDial, time.Now(), "tcp", nil))
+			time.Sleep(s.hist.userFailureDedupeWindow + time.Second)
+		}
+		s.requestFailureConfirmation(s.originAt("a", generation), "")
+		time.Sleep(confirmStrikeWindow)
+		synctest.Wait()
+		assert.Equal(t, "c", loadString(&s.selections[ledger.TCP].tag), "c is the only member that passes")
+		s.access.Lock()
+		defer s.access.Unlock()
+		assert.False(t, s.outageSuspectedLocked(), "c passing shows the device's network is up")
+	})
+}
+
+func TestFindProbedReplacement_SoftMemberWaitsForEveryCleanOne(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
+		obs["b"].dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
+		obs["c"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+		generation := s.networkGeneration.Load()
+		for range s.hist.softFailLimit {
+			require.True(t, s.recordUserFailure(s.originAt("c", generation), adapter.UserFailureDial, time.Now(), "tcp", nil))
+			time.Sleep(s.hist.userFailureDedupeWindow + time.Second)
+		}
+		since := time.Now()
+		probe := func(tag string) {
+			s.access.Lock()
+			s.requestProbesLocked([]string{tag}, probeForced, false)
+			s.dispatchProbesLocked()
+			s.access.Unlock()
+			time.Sleep(time.Second)
+			synctest.Wait()
+		}
+		probe("c")
+		s.access.Lock()
+		now := time.Now()
+		assert.Empty(t, s.findProbedReplacementLocked(now, s.replacementPoolLocked(now, "tcp", "a"), since), "b hasn't been probed since")
+		s.access.Unlock()
+		probe("b")
+		s.access.Lock()
+		defer s.access.Unlock()
+		now = time.Now()
+		assert.Equal(t, "c", s.findProbedReplacementLocked(now, s.replacementPoolLocked(now, "tcp", "a"), since), "every clean member failed")
+	})
+}
+
+func TestConfirmation_NoSwitchToASoftMemberPastRetention(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
+		// More than switchPenaltyAltFactor times faster than the others, so c
+		// stays soft past softFailLimit.
+		recordSuccess(s, "c", 2)
+		down := func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
+		obs["a"].dial, obs["b"].dial = down, down
+		obs["c"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+		generation := s.networkGeneration.Load()
+		for range s.hist.softFailLimit + 1 {
+			require.True(t, s.recordUserFailure(s.originAt("c", generation), adapter.UserFailureDial, time.Now(), "tcp", nil))
+			time.Sleep(s.hist.userFailureDedupeWindow + time.Second)
+		}
+		s.access.Lock()
+		var cDemote demoteLevel
+		for _, c := range s.rankLocked(time.Now()) {
+			if c.tag == "c" {
+				cDemote = c.demote
+			}
+		}
+		s.access.Unlock()
+		require.Equal(t, demoteSoft, cDemote)
+		s.requestFailureConfirmation(s.originAt("a", generation), "")
+		time.Sleep(confirmStrikeWindow)
+		synctest.Wait()
+		assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "applyStickiness would release c past retention at once")
+	})
 }
