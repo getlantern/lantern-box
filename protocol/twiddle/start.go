@@ -10,7 +10,7 @@ import (
 )
 
 // startModel is the model twiddle2 shapes each connection's first packets
-// from, which twiddle ships alongside the transport that uses it.
+// after the opening from, which twiddle ships alongside the transport that uses it.
 //
 // twiddle2 is twiddle with start shaping, under its own type so the bandit can
 // compare the two. They are not compatible on the wire: both ends of a

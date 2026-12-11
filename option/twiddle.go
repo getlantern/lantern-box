@@ -37,10 +37,11 @@ type TwiddleInboundOptions struct {
 
 	// StartShaping is twiddle2's start-shaping mode, which both ends must
 	// share: "schedule" (the default) draws the sizes and directions of a
-	// connection's first packets from a model of real TLS, and both ends take
-	// turns on it, which adds a few round trips to a new tunnel; "sizes" draws
-	// only the sizes of the packets each end sends, at the cost of padding
-	// alone, and matches real TLS much less closely. twiddle rejects it.
+	// connection's first packets after the opening from a model of real TLS,
+	// and both ends take turns on it, which adds a few round trips to a new
+	// tunnel; "sizes" draws only the sizes of the packets each end sends, at
+	// the cost of padding alone, and matches real TLS much less closely.
+	// twiddle rejects it.
 	StartShaping string `json:"start_shaping,omitempty"`
 }
 
@@ -115,9 +116,10 @@ type TwiddleOutboundOptions struct {
 
 	// StartShaping is twiddle2's start-shaping mode, which both ends must
 	// share: "schedule" (the default) draws the sizes and directions of a
-	// connection's first packets from a model of real TLS, and both ends take
-	// turns on it, which adds a few round trips to a new tunnel; "sizes" draws
-	// only the sizes of the packets each end sends, at the cost of padding
-	// alone, and matches real TLS much less closely. twiddle rejects it.
+	// connection's first packets after the opening from a model of real TLS,
+	// and both ends take turns on it, which adds a few round trips to a new
+	// tunnel; "sizes" draws only the sizes of the packets each end sends, at
+	// the cost of padding alone, and matches real TLS much less closely.
+	// twiddle rejects it.
 	StartShaping string `json:"start_shaping,omitempty"`
 }
