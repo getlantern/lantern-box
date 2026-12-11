@@ -209,6 +209,7 @@ func TestSubmitReportsHTTPFailures(t *testing.T) {
 
 func TestAPIErrorRetryability(t *testing.T) {
 	for status, retryable := range map[int]bool{
+		http.StatusRequestTimeout:      true,
 		http.StatusTooManyRequests:     true,
 		http.StatusInternalServerError: true,
 		http.StatusBadGateway:          true,

@@ -102,8 +102,8 @@ func (s *state) spend(digest string) {
 
 // updateState applies update to the state file at path, then applies the
 // state's retention. The result goes to a synced temporary file that replaces
-// the file, durably before updateState returns where the platform allows. An
-// existing file it cannot read or decode is left alone.
+// the file, durably before updateState returns. An existing file it cannot
+// read or decode is left alone.
 func updateState(path string, update func(*state)) error {
 	stateMu.Lock()
 	defer stateMu.Unlock()

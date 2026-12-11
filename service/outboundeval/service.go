@@ -55,10 +55,8 @@ func RegisterService(registry *boxService.Registry) {
 	boxService.Register[option.OutboundEvalServiceOptions](registry, constant.TypeOutboundEval, NewService)
 }
 
-// Service is the measurement runner. It runs at most one assignment and then
-// stops: once its report is accepted, once the server refuses its token or the
-// assignment, once the assignment fails the service's own validation, or once
-// the assignment expires.
+// Service is the measurement runner. Each start runs at most one assignment and
+// then stops.
 type Service struct {
 	boxService.Adapter
 

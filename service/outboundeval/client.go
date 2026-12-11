@@ -45,11 +45,11 @@ func (e apiError) Error() string {
 	return fmt.Sprintf("control API returned HTTP status %d", e.status)
 }
 
-// retryable reports whether the same request may succeed unchanged later. A
-// 4xx other than 429 takes a different request, or a credential the runner
-// does not yet hold.
+// retryable reports whether the same request may succeed unchanged later: a
+// 408, 429 or 5xx. Any other refusal needs a different request.
 func (e apiError) retryable() bool {
-	return e.status == http.StatusTooManyRequests || e.status >= http.StatusInternalServerError
+	return e.status == http.StatusRequestTimeout || e.status == http.StatusTooManyRequests ||
+		e.status >= http.StatusInternalServerError
 }
 
 // final reports whether the server has refused a bearer-authenticated request

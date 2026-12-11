@@ -590,7 +590,7 @@ func TestRunCycleErrors(t *testing.T) {
 		"bad request":        {acquireStatus: http.StatusBadRequest, want: apiError{status: http.StatusBadRequest}},
 		"server trouble":     {acquireStatus: http.StatusInternalServerError, want: apiError{status: http.StatusInternalServerError}},
 		"rate limited":       {acquireStatus: http.StatusTooManyRequests, want: apiError{status: http.StatusTooManyRequests}},
-		"submit refused":     {submitStatus: http.StatusBadRequest, want: apiError{status: http.StatusBadRequest}},
+		"submit refused":     {submitStatus: http.StatusBadRequest, want: errReportRefused},
 		"submit conflict":    {submitStatus: http.StatusConflict, want: apiError{status: http.StatusConflict}},
 		"assignment without a pair": {
 			assignment: func() Assignment {
@@ -1344,40 +1344,35 @@ func TestRunRetiresProgressPastItsRetention(t *testing.T) {
 	})
 }
 
-func TestRunMeasuresAgainAfterARefusedReport(t *testing.T) {
+func TestRunStopsOnceItsReportIsRefused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		statePath := filepath.Join(t.TempDir(), "state")
 		api := newControlAPI()
 		handler := api.handler(t)
 		var acquired, submitted atomic.Int64
-		s := startConfiguredRunner(t, func(w http.ResponseWriter, r *http.Request) {
+		s := startTestRunnerAt(t, statePath, func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/assignments":
-				if acquired.Add(1) == 2 {
-					_, saved, err := loadToken(statePath, testOptions().Token)
-					if assert.NoError(t, err) && assert.NotNil(t, saved) {
-						assert.Nil(t, saved.Report, "a restart must not resubmit a refused report")
-					}
-				}
+				acquired.Add(1)
 			case "/reports":
-				if submitted.Add(1) == 1 {
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
+				submitted.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				return
 			}
 			handler(w, r)
-		}, func(s *Service) { s.options.StatePath = statePath })
+		})
 
 		select {
 		case <-s.done:
 		case <-time.After(time.Minute):
-			t.Fatal("the runner did not finish")
+			t.Fatal("the runner did not stop")
 		}
-		assert.EqualValues(t, 2, acquired.Load())
-		assert.EqualValues(t, 2, submitted.Load())
-		recorded, err := tokenRecorded(statePath, s.options.Token)
+		assert.EqualValues(t, 1, acquired.Load(), "a refused report must not be measured again")
+		assert.EqualValues(t, 1, submitted.Load())
+		spent, saved, err := loadToken(statePath, s.options.Token)
 		require.NoError(t, err)
-		assert.True(t, recorded)
+		assert.True(t, spent)
+		assert.Nil(t, saved)
 	})
 }
 

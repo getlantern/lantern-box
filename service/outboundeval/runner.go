@@ -25,6 +25,10 @@ var (
 	// errStateUnsaved means the state file could not take the service's
 	// progress, so a restart could not tell what it already spent.
 	errStateUnsaved = errors.New("outbound evaluation progress could not be saved")
+	// errReportRefused means the server refused a report for good. The server
+	// checks a report's shape deterministically, so a report measured again
+	// would be refused the same way.
+	errReportRefused = errors.New("outbound evaluation report refused")
 )
 
 func (s *Service) run() {
@@ -197,6 +201,8 @@ func (s *Service) settled(err error) bool {
 	// Attestation is not bearer-authenticated, so its refusals say nothing about the runner or report token.
 	case !errors.Is(err, errUnattestedWindow) && errors.As(err, &status) && status.final():
 		s.logger.Info("outbound evaluation assignment finished or its token was refused: ", err)
+	case errors.Is(err, errReportRefused):
+		s.logger.Warn("outbound evaluation report refused: ", err)
 	case errors.Is(err, ErrInvalidContract):
 		s.logger.Warn("outbound evaluation assignment refused: ", err)
 	default:
@@ -225,9 +231,8 @@ func (s *Service) runCycle() error {
 	var answer apiError
 	if err == nil || errors.As(err, &answer) && !answer.retryable() {
 		s.report = nil
-		// A final refusal spends the token instead, which drops the report.
-		if err != nil && !answer.final() {
-			s.saveProgress()
+		if err != nil {
+			return fmt.Errorf("%w: %w", errReportRefused, err)
 		}
 	}
 	return err
