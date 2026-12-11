@@ -34,6 +34,7 @@ import (
 
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.TwiddleOutboundOptions](registry, constant.TypeTwiddle, NewOutbound)
+	outbound.Register[option.TwiddleOutboundOptions](registry, constant.TypeTwiddle2, NewOutbound2)
 }
 
 type Outbound struct {
@@ -64,6 +65,19 @@ type Outbound struct {
 const maxCredPool = 32
 
 func NewOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleOutboundOptions) (adapter.Outbound, error) {
+	return newOutbound(ctx, router, lg, tag, options, constant.TypeTwiddle)
+}
+
+// NewOutbound2 is twiddle2: twiddle with start shaping. See startModel.
+func NewOutbound2(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleOutboundOptions) (adapter.Outbound, error) {
+	return newOutbound(ctx, router, lg, tag, options, constant.TypeTwiddle2)
+}
+
+func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleOutboundOptions, typ string) (adapter.Outbound, error) {
+	model, mode, err := startModel(typ, options.StartShaping)
+	if err != nil {
+		return nil, err
+	}
 	ticket, err := base64.StdEncoding.DecodeString(options.Ticket)
 	if err != nil {
 		return nil, fmt.Errorf("twiddle: bad ticket: %w", err)
@@ -144,7 +158,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogge
 	}
 
 	o := &Outbound{
-		Adapter:    outbound.NewAdapterWithDialerOptions(constant.TypeTwiddle, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
+		Adapter:    outbound.NewAdapterWithDialerOptions(typ, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
 		logger:     lg,
 		dialer:     outboundDialer,
 		server:     options.Server,
@@ -157,10 +171,30 @@ func NewOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogge
 			Cover:    cover,
 			Shaper:   tw.BrowsingShaper(false),
 			Contacts: contacts,
+
+			StartShaping: model,
+			StartMode:    mode,
 		},
 	}
 	o.uotClient = &uot.Client{Dialer: (*uotDialer)(o), Version: uot.Version}
 	return o, nil
+}
+
+// scheduleProbeTimeout is twiddle2's probe timeout in schedule mode, whose
+// turns on the first packets after the opening cost a probe that opens a new
+// tunnel about four extra round trips: at Iran's 300ms, over a second more
+// than twiddle needs. With the default a route twiddle passes would fail
+// twiddle2, skewing the bandit's comparison.
+const scheduleProbeTimeout = 5 * time.Second
+
+// ProbeTimeoutHint gives autoselect groups scheduleProbeTimeout for an
+// outbound in schedule mode, and 0, the type's default, otherwise: sizes mode
+// takes no turns and needs no more than twiddle.
+func (o *Outbound) ProbeTimeoutHint() time.Duration {
+	if o.cfg.StartShaping != nil && o.cfg.StartMode == tw.StartSchedule {
+		return scheduleProbeTimeout
+	}
+	return 0
 }
 
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
