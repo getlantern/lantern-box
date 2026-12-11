@@ -1532,6 +1532,7 @@ func TestStartShapingOption(t *testing.T) {
 			check(err, tc.v1)
 			if err == nil {
 				require.Nil(t, ob.(*Outbound).cfg.StartShaping, "twiddle must not shape")
+				require.Zero(t, ob.(*Outbound).ProbeTimeoutHint(), "twiddle keeps the default probe timeout")
 				ob.(*Outbound).Close()
 			}
 			ib, err = NewInbound2(ctx, &echoRouter{}, logger, "in", in)
@@ -1546,6 +1547,11 @@ func TestStartShapingOption(t *testing.T) {
 			if err == nil {
 				require.NotNil(t, ob.(*Outbound).cfg.StartShaping)
 				require.Equal(t, tc.v2Mode, ob.(*Outbound).cfg.StartMode)
+				wantHint := time.Duration(0)
+				if tc.v2Mode == tw.StartSchedule {
+					wantHint = 5 * time.Second
+				}
+				require.Equal(t, wantHint, ob.(*Outbound).ProbeTimeoutHint(), "only schedule mode takes turns")
 				ob.(*Outbound).Close()
 			}
 		})

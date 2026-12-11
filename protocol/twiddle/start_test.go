@@ -7,7 +7,8 @@ import (
 	"testing"
 
 	tw "github.com/getlantern/twiddle"
-	"github.com/getlantern/twiddle/shapingmodel"
+
+	"github.com/getlantern/lantern-box/constant"
 )
 
 // startPlanDigest pins the plans twiddle2's schedule mode exchanges with the
@@ -22,9 +23,13 @@ const startPlanDigest = "4afe97b0d395c65296a09a494946bf3b13f44bd4c5e312a68f0255f
 // startModel), not a new digest. It samples 1,024 seeds, so a change confined
 // to plans none of them reach can slip past it.
 func TestStartPlanIsPinned(t *testing.T) {
-	m, err := shapingmodel.Default()
+	// The model and mode twiddle2's constructors get by default.
+	m, mode, err := startModel(constant.TypeTwiddle2, "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode != tw.StartSchedule {
+		t.Fatalf("twiddle2's default mode is %v, want StartSchedule", mode)
 	}
 	h := sha256.New()
 	for i := range 1024 {

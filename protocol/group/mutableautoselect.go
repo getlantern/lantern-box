@@ -16,6 +16,7 @@ import (
 	A "github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
@@ -271,9 +272,34 @@ func (s *MutableAutoSelect) SetProbeTimeouts(timeoutsMs map[string]uint32) {
 	s.probeTimeouts.Store(&overrides)
 }
 
+// probeTimeoutHinter is an outbound whose own configuration sets its probe
+// timeout, where its type alone cannot: twiddle2 needs longer only in the
+// mode that takes turns. A nonzero hint replaces the type's built-in timeout.
+type probeTimeoutHinter interface {
+	ProbeTimeoutHint() time.Duration
+}
+
+// behaviorOf is behavior for out, with out's own probe timeout hint, if any,
+// in place of its type's built-in timeout. The group's overrides still win.
+func (s *MutableAutoSelect) behaviorOf(out A.Outbound) protocolBehavior {
+	var hint time.Duration
+	// Cast sees through wrappers such as clientcontext's.
+	if h, ok := common.Cast[probeTimeoutHinter](out); ok {
+		hint = h.ProbeTimeoutHint()
+	}
+	return s.behaviorWith(out.Type(), hint)
+}
+
 // behavior is behaviorFor with the group's probe timeout overrides applied.
 func (s *MutableAutoSelect) behavior(outboundType string) protocolBehavior {
+	return s.behaviorWith(outboundType, 0)
+}
+
+func (s *MutableAutoSelect) behaviorWith(outboundType string, hint time.Duration) protocolBehavior {
 	beh := behaviorFor(outboundType)
+	if hint > 0 && !beh.excludeFromPool {
+		beh.probeTimeout = hint
+	}
 	if p := s.probeTimeouts.Load(); p != nil {
 		if d, ok := (*p)[outboundType]; ok && !beh.excludeFromPool {
 			beh.probeTimeout = d
@@ -918,7 +944,7 @@ func (s *MutableAutoSelect) rankLocked(now time.Time) []rankedCandidate {
 		if !ok {
 			continue
 		}
-		beh := s.behavior(o.Type())
+		beh := s.behaviorOf(o)
 		if beh.excludeFromPool {
 			continue
 		}

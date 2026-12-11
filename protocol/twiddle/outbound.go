@@ -180,6 +180,23 @@ func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogge
 	return o, nil
 }
 
+// scheduleProbeTimeout is twiddle2's probe timeout in schedule mode, whose
+// turns on the first packets after the opening cost a probe that opens a new
+// tunnel about four extra round trips: at Iran's 300ms, over a second more
+// than twiddle needs. With the default a route twiddle passes would fail
+// twiddle2, skewing the bandit's comparison.
+const scheduleProbeTimeout = 5 * time.Second
+
+// ProbeTimeoutHint gives autoselect groups scheduleProbeTimeout for an
+// outbound in schedule mode, and 0, the type's default, otherwise: sizes mode
+// takes no turns and needs no more than twiddle.
+func (o *Outbound) ProbeTimeoutHint() time.Duration {
+	if o.cfg.StartShaping != nil && o.cfg.StartMode == tw.StartSchedule {
+		return scheduleProbeTimeout
+	}
+	return 0
+}
+
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch N.NetworkName(network) {
 	case N.NetworkUDP:
