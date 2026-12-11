@@ -300,7 +300,7 @@ func (o *Outbound) ensureSession(ctx context.Context) (*yamux.Session, *tw.Conn,
 		o.putCredential(next)
 	}
 
-	sess, err := yamux.Client(newMuxConn(conn), muxConfig())
+	sess, err := yamux.Client(newMuxConn(conn, raw), muxConfig())
 	if err != nil {
 		conn.Close()
 		return nil, nil, fmt.Errorf("twiddle: mux: %w", err)
