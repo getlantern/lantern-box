@@ -52,6 +52,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/uot"
+	"github.com/sagernet/sing/service"
 
 	lbAdapter "github.com/getlantern/lantern-box/adapter"
 	C "github.com/getlantern/lantern-box/constant"
@@ -80,6 +81,9 @@ type Outbound struct {
 	bfOpt  *UBClientcore.BroflakeOptions
 	egOpt  *UBClientcore.EgressOptions
 	tlsCfg *tlsProvider
+	// creds offers the client's info to the egress on each SOCKS5 dial; nil
+	// when ctx carries no lbAdapter.UnboundedCredentialsFn.
+	creds UBClientcore.SOCKS5Credentials
 
 	// Set at Start():
 	broflakeConn *UBClientcore.BroflakeConn
@@ -203,6 +207,7 @@ func NewOutbound(
 			ca:         opts.EgressCA,
 			serverName: opts.EgressServerName,
 		},
+		creds: UBClientcore.SOCKS5Credentials(service.FromContext[lbAdapter.UnboundedCredentialsFn](ctx)),
 	}
 	o.uot = &uot.Client{
 		Dialer:  (*uotDialer)(o),
@@ -266,7 +271,7 @@ func (o *Outbound) Start(stage adapter.StartStage) error {
 	o.consumerSlots = ui.BroflakeEngine.ConsumerSlots
 	o.path.Store(&helperPathSource{connected: ui.BroflakeEngine.ConsumerConnected, started: startedAt})
 	o.ql = ql
-	o.dial = UBClientcore.CreateSOCKS5Dialer(ql)
+	o.dial = UBClientcore.CreateSOCKS5DialerWithCredentials(ql, o.creds)
 
 	go o.ql.ListenAndMaintainQUICConnection()
 	o.logger.InfoContext(startCtx, "unbounded Start complete, SOCKS5Dialer ready",
