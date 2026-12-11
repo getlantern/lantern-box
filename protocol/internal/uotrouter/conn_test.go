@@ -1,0 +1,208 @@
+package uotrouter
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/canceler"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/uot"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The server conn speaks UoT v2 with sing's own uot.Conn as the client, both
+// ways, connected and not, datagrams bigger than its read buffer included.
+func TestServerConnSpeaksSingUoT(t *testing.T) {
+	for _, connect := range []bool{false, true} {
+		a, b := net.Pipe()
+		t.Cleanup(func() { a.Close(); b.Close() })
+		req := uot.Request{IsConnect: connect, Destination: M.ParseSocksaddr("192.0.2.1:443")}
+		client := uot.NewConn(a, req)
+		server := newServerConn(b, req)
+		server.InitializeReadWaiter(N.ReadWaitOptions{MTU: 65535})
+		dests := []M.Socksaddr{
+			M.ParseSocksaddr("192.0.2.1:443"), M.ParseSocksaddr("[2001:db8::1]:5353"),
+			M.ParseSocksaddrHostPort("example.com", 53), M.ParseSocksaddr("192.0.2.2:443"),
+		}
+		if connect {
+			dests = []M.Socksaddr{req.Destination, req.Destination, req.Destination, req.Destination}
+		}
+		payloads := [][]byte{bytes.Repeat([]byte{1}, 1200), {2}, bytes.Repeat([]byte{3}, 9000), bytes.Repeat([]byte{4}, 40000)}
+
+		go func() {
+			bufs := make([]*buf.Buffer, len(payloads))
+			for i, p := range payloads {
+				bufs[i] = buf.As(bytes.Clone(p))
+			}
+			_ = client.WritePacketBatch(bufs, dests)
+		}()
+		var got [][]byte
+		var gotDests []M.Socksaddr
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(5*time.Second)))
+		for len(got) < len(payloads) {
+			bs, ds, err := server.WaitReadPackets()
+			require.NoError(t, err)
+			for i, x := range bs {
+				got = append(got, bytes.Clone(x.Bytes()))
+				gotDests = append(gotDests, ds[i])
+				x.Release()
+			}
+		}
+		require.Equal(t, payloads, got)
+		for i := range dests {
+			require.Equal(t, dests[i].String(), gotDests[i].String())
+		}
+
+		go func() {
+			bufs := make([]*buf.Buffer, len(payloads))
+			for i, p := range payloads {
+				bufs[i] = buf.As(bytes.Clone(p))
+			}
+			_ = server.WritePacketBatch(bufs, dests)
+		}()
+		require.NoError(t, a.SetReadDeadline(time.Now().Add(5*time.Second)))
+		for i, p := range payloads {
+			pb := buf.NewSize(65535)
+			d, err := client.ReadPacket(pb)
+			require.NoError(t, err)
+			require.Equal(t, p, pb.Bytes())
+			require.Equal(t, dests[i].String(), d.String())
+			pb.Release()
+		}
+	}
+}
+
+// Datagrams that arrive together are read as one batch.
+func TestServerConnReadsBurstAsOneBatch(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	req := uot.Request{Destination: M.ParseSocksaddr("192.0.2.1:443")}
+	server := newServerConn(b, req)
+	server.InitializeReadWaiter(N.ReadWaitOptions{})
+	var frames []byte
+	for range 8 {
+		frames, _ = appendAddr(frames, req.Destination)
+		frames = append(frames, 0, 3, 'a', 'b', 'c')
+	}
+	go func() { _, _ = a.Write(frames) }()
+	bs, _, err := server.WaitReadPackets()
+	require.NoError(t, err)
+	assert.Len(t, bs, 8)
+	buf.ReleaseMulti(bs)
+}
+
+// An association idle both ways for its timeout ends with its next read;
+// writes the other way keep it open.
+func TestServerConnIdleTimeout(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	go func() { _, _ = bytes.NewBuffer(nil).ReadFrom(a) }()
+	server := newServerConn(b, uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")})
+	require.True(t, server.SetTimeout(300*time.Millisecond))
+	server.InitializeReadWaiter(N.ReadWaitOptions{})
+
+	stop := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				_ = server.WritePacket(buf.As([]byte("down")), M.Socksaddr{})
+			}
+		}
+	}()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := server.WaitReadPackets()
+		done <- err
+	}()
+	time.Sleep(700 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("read ended while the association was active: %v", err)
+	default:
+	}
+	close(stop)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		assert.Less(t, time.Since(start), 1500*time.Millisecond)
+	case <-time.After(3 * time.Second):
+		t.Fatal("an idle association's read never ended")
+	}
+}
+
+// A read deadline a caller sets ends a read even with an idle timeout set.
+func TestServerConnCallerDeadline(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	server := newServerConn(b, uot.Request{IsConnect: true})
+	require.True(t, server.SetTimeout(time.Minute))
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+	start := time.Now()
+	_, err := server.ReadPacket(buf.New())
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	assert.Less(t, time.Since(start), time.Second)
+}
+
+type noDeadlineConn struct{ net.Conn }
+
+func (noDeadlineConn) SetReadDeadline(time.Time) error { return errors.ErrUnsupported }
+
+// passConn stands in for a tracker: a packet conn wrapping another.
+type passConn struct{ N.PacketConn }
+
+func (c passConn) Upstream() any { return c.PacketConn }
+
+// The canceler takes the conn's own idle timeout, through the trackers
+// wrapping it, rather than wrapping it in a timeout conn that would hide its
+// batch reads; a stream without read deadlines leaves it to the canceler.
+func TestServerConnTimeoutTakenByCanceler(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	server := newServerConn(b, uot.Request{})
+	var wrapped N.PacketConn = passConn{server}
+	_, got := canceler.NewPacketConn(context.Background(), wrapped, time.Minute)
+	assert.Equal(t, wrapped, got, "the canceler wrapped the conn")
+	assert.Equal(t, time.Minute, server.Timeout())
+	_, ok := bufio.CreatePacketBatchReadWaiter(server)
+	assert.True(t, ok)
+
+	plain := newServerConn(noDeadlineConn{b}, uot.Request{})
+	_, got = canceler.NewPacketConn(context.Background(), plain, time.Minute)
+	assert.NotEqual(t, N.PacketConn(plain), got, "a conn that can't time out reads wasn't wrapped")
+}
+
+// A datagram too big for the copy loop's buffers is dropped, and the flow
+// carries on.
+func TestServerConnDropsOversizedDatagram(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	req := uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")}
+	client := uot.NewConn(a, req)
+	server := newServerConn(b, req)
+	server.InitializeReadWaiter(N.ReadWaitOptions{})
+	go func() {
+		_ = client.WritePacket(buf.As(bytes.Repeat([]byte{1}, 40000)), req.Destination)
+		_ = client.WritePacket(buf.As([]byte("small")), req.Destination)
+	}()
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(5*time.Second)))
+	bs, _, err := server.WaitReadPackets()
+	require.NoError(t, err)
+	require.Len(t, bs, 1)
+	assert.Equal(t, "small", string(bs[0].Bytes()))
+	buf.ReleaseMulti(bs)
+}
