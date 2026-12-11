@@ -41,6 +41,13 @@ func testCandidate() A.Outbound { return &stubOutbound{tag: "candidate"} }
 
 func testControl() A.Outbound { return &stubOutbound{tag: "direct"} }
 
+// fixedTargets opens the same eval targets for every window.
+func fixedTargets(candidate, control A.Outbound) windowTargets {
+	return func(context.Context) (A.Outbound, A.Outbound, func() error, error) {
+		return candidate, control, func() error { return nil }, nil
+	}
+}
+
 func testOptions() option.OutboundEvalServiceOptions {
 	return option.OutboundEvalServiceOptions{
 		AcquireURL:  "https://127.0.0.1:1/assignments",
@@ -51,6 +58,10 @@ func testOptions() option.OutboundEvalServiceOptions {
 		// Disables the spacing floor so only the sample's own spacing applies.
 		MinFreshSessionDelay: badoption.Duration(time.Nanosecond),
 	}
+}
+
+func attestAll(context.Context, AttestationRequest) (Attestation, error) {
+	return Attestation{Token: "attestation"}, nil
 }
 
 func newTestService(t *testing.T, options option.OutboundEvalServiceOptions) *Service {
@@ -97,7 +108,7 @@ func TestRunAssignmentMeasuresEachPairTogether(t *testing.T) {
 
 		assignment := validAssignment()
 		start := time.Now()
-		report, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+		report, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 		require.NoError(t, err)
 		requireCompleteGrid(t, report, assignment.Sample)
@@ -142,7 +153,7 @@ func TestRunAssignmentMeasurementURL(t *testing.T) {
 					return Attempt{Reachable: true, HTTPStatus: http.StatusOK}
 				}
 
-				report, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+				report, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 				require.NoError(t, err)
 				requireCompleteGrid(t, report, assignment.Sample)
@@ -179,7 +190,7 @@ func TestRunAssignmentStopsAtAnUnattestedWindow(t *testing.T) {
 					return Attestation{}, attestErr
 				}
 
-				_, err := s.runAssignment(context.Background(), testCandidate(), testControl(), validAssignment())
+				_, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), validAssignment())
 
 				require.ErrorIs(t, err, errUnattestedWindow)
 				if attestErr != nil {
@@ -232,9 +243,7 @@ func TestAttestWindowDoesNotRetryARefusal(t *testing.T) {
 func TestRunAssignmentPadsWhenTheWindowRunsOutOfTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTestService(t, testOptions())
-		s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
-			return Attestation{Token: "attestation"}, nil
-		}
+		s.attest = attestAll
 		s.measure = func(ctx context.Context, _ A.Outbound, _ string) Attempt {
 			if !sleepContext(ctx, 300*time.Millisecond) {
 				return Attempt{FailureCode: failureTimeout}
@@ -246,7 +255,7 @@ func TestRunAssignmentPadsWhenTheWindowRunsOutOfTime(t *testing.T) {
 		assignment.Sample.AttemptsPerWindow = 5
 		assignment.Sample.WindowDurationSeconds = 1
 		assignment.Sample.FreshSessionDelayMS = 0
-		report, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+		report, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 		require.NoError(t, err)
 		requireCompleteGrid(t, report, assignment.Sample)
@@ -275,7 +284,7 @@ func TestRunAssignmentGivesUpWhenItEndsDuringTheSpacing(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 
-		_, err := s.runAssignment(ctx, testCandidate(), testControl(), assignment)
+		_, err := s.runAssignment(ctx, fixedTargets(testCandidate(), testControl()), assignment)
 
 		require.ErrorIs(t, err, errAssignmentEnded)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -297,7 +306,7 @@ func TestRunAssignmentGivesUpWhenAttestationOutlastsTheWindow(t *testing.T) {
 		assignment := validAssignment()
 		assignment.Sample.WindowDurationSeconds = 1
 
-		_, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+		_, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 		require.ErrorIs(t, err, errUnattestedWindow)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -307,17 +316,13 @@ func TestRunAssignmentGivesUpWhenAttestationOutlastsTheWindow(t *testing.T) {
 func TestRunWindowDoesNotSpendTheWindowOnItsSpacing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTestService(t, testOptions())
-		s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
-			return Attestation{Token: "attestation"}, nil
-		}
-		s.measure = func(context.Context, A.Outbound, string) Attempt {
-			return Attempt{Reachable: true, HTTPStatus: http.StatusOK}
-		}
+		s.attest = attestAll
+		s.measure = reachableMeasure
 
 		assignment := validAssignment()
 		assignment.Sample.WindowDurationSeconds = 1
 		assignment.Sample.FreshSessionDelayMS = 1200
-		report, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+		report, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 		require.NoError(t, err)
 		requireCompleteGrid(t, report, assignment.Sample)
@@ -335,9 +340,7 @@ func TestRunWindowDoesNotSpendTheWindowOnItsSpacing(t *testing.T) {
 func TestRunWindowLetsAControlOutlastADeadCandidate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTestService(t, testOptions())
-		s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
-			return Attestation{Token: "attestation"}, nil
-		}
+		s.attest = attestAll
 		s.measure = func(ctx context.Context, out A.Outbound, _ string) Attempt {
 			if out.Tag() != "candidate" {
 				if ctx.Err() != nil {
@@ -355,7 +358,7 @@ func TestRunWindowLetsAControlOutlastADeadCandidate(t *testing.T) {
 		assignment.Sample.AttemptsPerWindow = 3
 		assignment.Sample.WindowDurationSeconds = 45
 		assignment.Sample.FreshSessionDelayMS = 0
-		report, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+		report, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 		require.NoError(t, err)
 		requireCompleteGrid(t, report, assignment.Sample)
@@ -373,9 +376,7 @@ func TestRunWindowLetsAControlOutlastADeadCandidate(t *testing.T) {
 func TestRunWindowKeepsACompletedVerdictAtTheDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newTestService(t, testOptions())
-		s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
-			return Attestation{Token: "attestation"}, nil
-		}
+		s.attest = attestAll
 		// The seam ignores the window context, so both eval targets reach a
 		// verdict of their own even though the window ends during the pair.
 		s.measure = func(_ context.Context, out A.Outbound, _ string) Attempt {
@@ -390,7 +391,7 @@ func TestRunWindowKeepsACompletedVerdictAtTheDeadline(t *testing.T) {
 		assignment.Sample.AttemptsPerWindow = 1
 		assignment.Sample.WindowDurationSeconds = 1
 		assignment.Sample.FreshSessionDelayMS = 0
-		report, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+		report, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 		require.NoError(t, err)
 		requireCompleteGrid(t, report, assignment.Sample)
@@ -407,19 +408,34 @@ func TestRunAssignmentStampsObservationOnTheBoxsClock(t *testing.T) {
 		s := newTestService(t, testOptions())
 		corrected := time.Now().UTC().Add(90 * time.Minute)
 		s.timeService = fixedTime{at: corrected}
-		s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
-			return Attestation{Token: "attestation"}, nil
-		}
-		s.measure = func(context.Context, A.Outbound, string) Attempt {
-			return Attempt{Reachable: true, HTTPStatus: http.StatusOK}
-		}
+		s.attest = attestAll
+		s.measure = reachableMeasure
 
 		assignment := validAssignment()
-		report, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+		report, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 		require.NoError(t, err)
 		assert.Equal(t, corrected, report.Windows[0].ObservedAt)
 	})
+}
+
+func TestRunAssignmentKeepsEachAttemptWithinItsWindow(t *testing.T) {
+	s := newTestService(t, testOptions())
+	s.attest = attestAll
+	assignment := validAssignment()
+	window := assignment.Sample.windowDuration().Milliseconds()
+	s.measure = func(context.Context, A.Outbound, string) Attempt {
+		return Attempt{FailureCode: failureTimeout, ElapsedMS: window + 5}
+	}
+
+	report, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
+
+	require.NoError(t, err)
+	for _, reported := range report.Windows {
+		for _, attempt := range append(reported.CandidateAttempts, reported.ControlAttempts...) {
+			assert.LessOrEqual(t, attempt.ElapsedMS, window)
+		}
+	}
 }
 
 func TestRunWindowWaitsAtLeastTheMinimumSpacing(t *testing.T) {
@@ -434,17 +450,13 @@ func TestRunWindowWaitsAtLeastTheMinimumSpacing(t *testing.T) {
 				options := testOptions()
 				options.MinFreshSessionDelay = badoption.Duration(test.minimum)
 				s := newTestService(t, options)
-				s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
-					return Attestation{Token: "attestation"}, nil
-				}
-				s.measure = func(context.Context, A.Outbound, string) Attempt {
-					return Attempt{Reachable: true, HTTPStatus: http.StatusOK}
-				}
+				s.attest = attestAll
+				s.measure = reachableMeasure
 
 				assignment := validAssignment()
 				assignment.Sample.FreshSessionDelayMS = uint32(test.requested / time.Millisecond)
 				start := time.Now()
-				_, err := s.runAssignment(context.Background(), testCandidate(), testControl(), assignment)
+				_, err := s.runAssignment(context.Background(), fixedTargets(testCandidate(), testControl()), assignment)
 
 				require.NoError(t, err)
 				assert.Equal(t, time.Duration(assignment.Sample.WindowsPerExit)*test.want, time.Since(start))
@@ -467,7 +479,7 @@ func TestRunAssignmentReportsAnAssignmentThatEndsDuringAttestation(t *testing.T)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 
-		_, err := s.runAssignment(ctx, testCandidate(), testControl(), validAssignment())
+		_, err := s.runAssignment(ctx, fixedTargets(testCandidate(), testControl()), validAssignment())
 
 		require.ErrorIs(t, err, errAssignmentEnded)
 		assert.NotErrorIs(t, err, errUnattestedWindow)

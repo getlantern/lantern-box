@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -88,4 +89,64 @@ func TestMeasure_ReportsTheStageItFailedAt(t *testing.T) {
 	assert.ErrorIs(t, err, ErrDial)
 	// A path that never opened still reports how long it took to find that out.
 	assert.GreaterOrEqual(t, result.Elapsed, spent)
+}
+
+func TestMeasure_ReturnsWhenADialIgnoresItsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		late := &trackedConn{}
+		out := &stubOutbound{dial: func(context.Context) (net.Conn, error) {
+			<-release
+			client, server := net.Pipe()
+			server.Close()
+			late.Conn = client
+			return late, nil
+		}}
+		start := time.Now()
+
+		_, err := Measure(context.Background(), out, "http://192.0.2.1/x", time.Second, 0)
+
+		assert.ErrorIs(t, err, ErrDial)
+		assert.Equal(t, time.Second, time.Since(start))
+		close(release)
+		synctest.Wait()
+		assert.True(t, late.closed.Load(), "a connection the dial returns late is closed")
+	})
+}
+
+func TestMeasure_AsksForAnUncompressedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("Accept-Encoding"))
+	}))
+	defer srv.Close()
+	var conns []*trackedConn
+	out := &stubOutbound{dial: dialerFor(srv.Listener.Addr().String(), &conns)}
+
+	_, err := Measure(context.Background(), out, srv.URL, time.Second, 0)
+
+	require.NoError(t, err)
+}
+
+type deferredHandshakeConn struct{ net.Conn }
+
+func (deferredHandshakeConn) NeedHandshake() bool { return true }
+
+func TestMeasure_TimesADeferredHandshakeFromAfterTheDial(t *testing.T) {
+	const dialCost = 400 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	out := &stubOutbound{dial: func(ctx context.Context) (net.Conn, error) {
+		time.Sleep(dialCost)
+		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		return deferredHandshakeConn{c}, nil
+	}}
+
+	result, err := Measure(context.Background(), out, srv.URL, 5*time.Second, 0)
+
+	require.NoError(t, err)
+	assert.Less(t, result.TimeToHeaders, dialCost)
+	assert.Less(t, result.Elapsed, dialCost)
 }

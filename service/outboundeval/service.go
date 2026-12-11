@@ -6,7 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,16 +68,23 @@ type Service struct {
 	logger log.ContextLogger
 
 	options option.OutboundEvalServiceOptions
-	limits  bounds
 
-	// request, lastAsk and expiresAt are owned by the run loop.
+	// requestKey, lastAsk, expiresAt, report and spentBytes are owned by the
+	// run loop.
 
-	// request keeps one idempotency key for the life of the service, so a
-	// retried cycle is handed the same assignment.
-	request AssignmentRequest
-	lastAsk time.Time
+	// requestKey is the idempotency key of every acquisition, so a retried
+	// cycle is handed the same assignment.
+	requestKey string
+	lastAsk    time.Time
 	// expiresAt is zero until an assignment has been acquired.
 	expiresAt time.Time
+	// report is a measured assignment's report not yet accepted; a retried
+	// cycle resubmits it rather than spending the user's data measuring again.
+	report *Report
+	// spentBytes counts the response bytes measuring has read, over every time
+	// the assignment was measured, plus the worst case of a pair in flight or
+	// cut short by a restart.
+	spentBytes int64
 
 	started   atomic.Bool
 	closeOnce sync.Once
@@ -94,6 +101,12 @@ type Service struct {
 	// timeService keeps the clock a report is judged and stamped against. Start
 	// resolves it before anything reads it.
 	timeService ntp.TimeService
+	// clock is the time service this service owns, nil when the box provides
+	// one. Its first sync blocks, so the runner starts it rather than Start.
+	clock interface {
+		Start() error
+		Close() error
+	}
 
 	// retryDelay is the gap between the bounded retries inside one cycle, and
 	// retryBase the base wait for a retried cycle; both are shortened in tests.
@@ -127,17 +140,13 @@ func NewService(
 	endpoints := service.FromContext[A.EndpointManager](ctx)
 	router := service.FromContext[A.Router](ctx)
 	s := &Service{
-		Adapter: boxService.NewAdapter(constant.TypeOutboundEval, tag),
-		ctx:     runCtx,
-		cancel:  cancel,
-		done:    make(chan struct{}),
-		logger:  logger,
-		options: options,
-		request: AssignmentRequest{
-			CountryCode:    options.CountryCode,
-			IdempotencyKey: rand.Text(),
-			ExitCount:      clientExitCount,
-		},
+		Adapter:    boxService.NewAdapter(constant.TypeOutboundEval, tag),
+		ctx:        runCtx,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		logger:     logger,
+		options:    options,
+		requestKey: rand.Text(),
 
 		router:    router,
 		outbounds: outbounds,
@@ -146,14 +155,17 @@ func NewService(
 		retryDelay: defaultRetryDelay,
 		retryBase:  retryBaseWait,
 	}
-	s.limits = bounds{
-		windows:           options.MaxWindows,
-		attemptsPerWindow: options.MaxAttemptsPerWindow,
-		responseBytes:     options.MaxResponseBytes,
-		assignmentBytes:   options.MaxAssignmentBytes,
-	}
 	s.measure = s.measureOnce
 	return s, nil
+}
+
+func (s *Service) limits() bounds {
+	return bounds{
+		windows:           s.options.MaxWindows,
+		attemptsPerWindow: s.options.MaxAttemptsPerWindow,
+		responseBytes:     s.options.MaxResponseBytes,
+		assignmentBytes:   s.options.MaxAssignmentBytes,
+	}
 }
 
 // Start acts only at A.StartStateStarted: creating an assignment's targets any
@@ -184,9 +196,7 @@ func (s *Service) Start(stage A.StartStage) error {
 			Logger:  s.logger,
 			Server:  server,
 		})
-		if err := ntpService.Start(); err != nil {
-			return fmt.Errorf("start time service: %w", err)
-		}
+		s.clock = ntpService
 		// probe.Measure resolves its TLS clock from the context rather than
 		// from this service, so the eval targets need it registered too.
 		service.MustRegister[ntp.TimeService](s.ctx, ntpService)
@@ -202,13 +212,24 @@ func (s *Service) Start(stage A.StartStage) error {
 func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancel()
-		s.closeErr = s.closeAssignmentOutbounds()
+		// Removal waits for a target still being created, so it shares the
+		// grace period too.
+		grace, cancel := context.WithTimeout(context.Background(), closeGracePeriod)
+		defer cancel()
+		removed := make(chan error, 1)
+		go func() { removed <- s.closeAssignmentOutbounds() }()
+		select {
+		case s.closeErr = <-removed:
+		case <-grace.Done():
+		}
 		if s.started.Load() {
 			select {
 			case <-s.done:
-			case <-time.After(closeGracePeriod):
-				s.logger.Warn("outbound evaluation did not stop within ", closeGracePeriod)
+			case <-grace.Done():
 			}
+		}
+		if grace.Err() != nil {
+			s.logger.Warn("outbound evaluation did not stop within ", closeGracePeriod)
 		}
 		if s.api != nil {
 			s.api.close()
@@ -266,13 +287,22 @@ func validateOptions(options option.OutboundEvalServiceOptions) error {
 		if endpoint.value == "" {
 			return fmt.Errorf("%s is required", endpoint.name)
 		}
-		parsed, err := url.Parse(endpoint.value)
-		if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" {
+		if !isHTTPSURL(endpoint.value) {
 			return fmt.Errorf("%s must be an absolute HTTPS URL with a hostname", endpoint.name)
 		}
 	}
 	if options.Token == "" {
 		return errors.New("token is required")
 	}
+	if !isCountryCode(options.CountryCode) {
+		return fmt.Errorf("country_code %q is not an ISO-3166 alpha-2 code", options.CountryCode)
+	}
+	if options.StatePath != "" && !filepath.IsAbs(options.StatePath) {
+		return errors.New("state_path must be an absolute path")
+	}
 	return nil
+}
+
+func isCountryCode(code string) bool {
+	return len(code) == 2 && 'A' <= code[0] && code[0] <= 'Z' && 'A' <= code[1] && code[1] <= 'Z'
 }

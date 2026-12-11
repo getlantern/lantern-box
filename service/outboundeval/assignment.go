@@ -20,17 +20,21 @@ const (
 	defaultMeasurementURL = "https://www.wikipedia.org/"
 )
 
+// windowTargets opens the eval targets one window measures through. release
+// removes them and is non-nil even when opening fails.
+type windowTargets func(ctx context.Context) (candidate, control A.Outbound, release func() error, err error)
+
 // runAssignment fails at the first window it cannot attest, whether
 // attestation fails or the assignment ends first, because the server refuses a
 // report with an unattested window.
-func (s *Service) runAssignment(ctx context.Context, candidate, control A.Outbound, assignment Assignment) (Report, error) {
+func (s *Service) runAssignment(ctx context.Context, targets windowTargets, assignment Assignment) (Report, error) {
 	report := Report{
 		ReportToken:    assignment.ReportToken,
 		IdempotencyKey: assignment.ID,
 		Windows:        make([]WindowReport, 0, len(assignment.Challenges)),
 	}
 	for _, challenge := range assignment.Challenges {
-		window, err := s.runWindow(ctx, candidate, control, assignment, challenge)
+		window, err := s.runWindow(ctx, targets, assignment, challenge)
 		if err != nil {
 			return Report{}, err
 		}
@@ -39,18 +43,21 @@ func (s *Service) runAssignment(ctx context.Context, candidate, control A.Outbou
 	return report, nil
 }
 
+// runWindow measures through targets opened for the window alone, as a fresh
+// session would: one an earlier window established could outlive a block on
+// new connections.
 func (s *Service) runWindow(
 	ctx context.Context,
-	candidate, control A.Outbound,
+	targets windowTargets,
 	assignment Assignment,
 	challenge WindowChallenge,
-) (WindowReport, error) {
+) (window WindowReport, err error) {
 	sample := assignment.Sample
 	target := assignment.MeasurementURL
 	if target == "" {
 		target = defaultMeasurementURL
 	}
-	spacing := max(sample.freshSessionDelay(), time.Duration(s.options.MinFreshSessionDelay))
+	spacing := s.windowSpacing(sample)
 	s.logger.Trace("outbound evaluation window starting; index=", challenge.WindowIndex,
 		", spacing=", spacing, ", budget=", sample.windowDuration())
 	// The spacing between windows precedes the window, so it is not charged
@@ -70,20 +77,47 @@ func (s *Service) runWindow(
 		}
 		return WindowReport{}, fmt.Errorf("%w: window %d: %w", errUnattestedWindow, challenge.WindowIndex, err)
 	}
-	window := WindowReport{
+	// Under the window's deadline, a target slow to start would fail the
+	// assignment rather than pad the window.
+	candidate, control, release, err := targets(ctx)
+	defer func() {
+		releaseErr := release()
+		if releaseErr == nil {
+			return
+		}
+		// A measured window is worth more than a clean teardown: measuring it
+		// again would spend the user's data twice.
+		if err == nil {
+			s.logger.Warn("outbound evaluation targets were not cleanly removed: ", releaseErr)
+			return
+		}
+		err = errors.Join(err, releaseErr)
+	}()
+	if err != nil {
+		return WindowReport{}, fmt.Errorf("window %d: %w", challenge.WindowIndex, err)
+	}
+	window = WindowReport{
 		AttestationToken:  attestation.Token,
 		CandidateAttempts: make([]Attempt, 0, sample.AttemptsPerWindow),
 		ControlAttempts:   make([]Attempt, 0, sample.AttemptsPerWindow),
 	}
+	windowMS := sample.windowDuration().Milliseconds()
 	for attempt := range sample.AttemptsPerWindow {
 		if windowCtx.Err() != nil {
 			break
 		}
-		candidateAttempt, controlAttempt := s.measurePair(windowCtx, candidate, control, target)
+		candidateAttempt, controlAttempt, err := s.measurePair(windowCtx, candidate, control, target)
+		if err != nil {
+			return WindowReport{}, err
+		}
 		for _, result := range []struct {
 			role    string
-			attempt Attempt
-		}{{"candidate", candidateAttempt}, {"control", controlAttempt}} {
+			attempt *Attempt
+		}{{"candidate", &candidateAttempt}, {"control", &controlAttempt}} {
+			// The control API refuses a whole report over one attempt longer
+			// than its window, and scheduling delay can push one cut off at the
+			// deadline past it.
+			result.attempt.ElapsedMS = min(result.attempt.ElapsedMS, windowMS)
 			s.logger.Trace("outbound evaluation attempt; window=", challenge.WindowIndex,
 				", target=", result.role, ", attempt=", attempt+1,
 				", reachable=", result.attempt.Reachable, ", http_status=", result.attempt.HTTPStatus,
@@ -97,7 +131,7 @@ func (s *Service) runWindow(
 		s.logger.Debug("outbound evaluation window padded; index=", challenge.WindowIndex,
 			", missing_pairs=", missing, ", failure=", failureWindowDeadline)
 	}
-	window = fillWindow(window, sample, failureWindowDeadline)
+	window = fillWindow(window, sample)
 	window.ObservedAt = s.timeService.TimeFunc()().UTC()
 	s.logger.Trace("outbound evaluation window completed; index=", challenge.WindowIndex,
 		", candidate_attempts=", len(window.CandidateAttempts),
@@ -109,16 +143,32 @@ func (s *Service) runWindow(
 // other, a candidate that times out would spend the window the control's
 // attempts need, and the control's padded failures would turn the
 // candidate's failure into an inconclusive window.
+//
+// The pair's worst case is saved as spent before it is measured, so a restart
+// that cuts the pair short still counts it; measurePair measures nothing once
+// the progress cannot be saved.
 func (s *Service) measurePair(
 	ctx context.Context,
 	candidate, control A.Outbound,
 	target string,
-) (candidateAttempt, controlAttempt Attempt) {
+) (candidateAttempt, controlAttempt Attempt, err error) {
+	worstCase := 2 * s.options.MaxResponseBytes
+	s.spentBytes += worstCase
+	if err := s.trySaveProgress(); err != nil {
+		s.spentBytes -= worstCase
+		return Attempt{}, Attempt{}, err
+	}
 	var wg sync.WaitGroup
 	wg.Go(func() { controlAttempt = s.measure(ctx, control, target) })
 	candidateAttempt = s.measure(ctx, candidate, target)
 	wg.Wait()
-	return candidateAttempt, controlAttempt
+	s.spentBytes += candidateAttempt.BytesRead + controlAttempt.BytesRead - worstCase
+	return candidateAttempt, controlAttempt, s.trySaveProgress()
+}
+
+// windowSpacing is the wait before each of sample's windows.
+func (s *Service) windowSpacing(sample SampleSpec) time.Duration {
+	return max(sample.freshSessionDelay(), time.Duration(s.options.MinFreshSessionDelay))
 }
 
 // attestWindow proves the address this window measures from, retrying a failure
@@ -153,16 +203,15 @@ func (s *Service) attestWindow(ctx context.Context, challenge WindowChallenge) (
 	return Attestation{}, err
 }
 
-// fillWindow pads both eval targets up to the sample's width so the grid
-// stays complete, and is a no-op for a window that ran every attempt.
-func fillWindow(window WindowReport, sample SampleSpec, code string) WindowReport {
-	width := int(sample.AttemptsPerWindow)
-	failed := Attempt{FailureCode: code}
-	if missing := width - len(window.CandidateAttempts); missing > 0 {
-		window.CandidateAttempts = append(window.CandidateAttempts, slices.Repeat([]Attempt{failed}, missing)...)
+// fillWindow pads both eval targets up to the sample's width with
+// window-deadline failures so the grid stays complete, and is a no-op for a
+// window that ran every attempt.
+func fillWindow(window WindowReport, sample SampleSpec) WindowReport {
+	pad := func(attempts []Attempt) []Attempt {
+		missing := max(int(sample.AttemptsPerWindow)-len(attempts), 0)
+		return append(attempts, slices.Repeat([]Attempt{{FailureCode: failureWindowDeadline}}, missing)...)
 	}
-	if missing := width - len(window.ControlAttempts); missing > 0 {
-		window.ControlAttempts = append(window.ControlAttempts, slices.Repeat([]Attempt{failed}, missing)...)
-	}
+	window.CandidateAttempts = pad(window.CandidateAttempts)
+	window.ControlAttempts = pad(window.ControlAttempts)
 	return window
 }

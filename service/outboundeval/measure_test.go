@@ -2,6 +2,7 @@ package outboundeval
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -118,4 +119,32 @@ func TestMeasureAttemptReportsACancelledMeasurement(t *testing.T) {
 	attempt := measureAttempt(ctx, out, server.URL, time.Second, 0)
 
 	assert.Equal(t, failureCanceled, attempt.FailureCode)
+}
+
+func TestMeasureAttemptRefusesAStatusTheControlAPIWouldReject(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(999)
+	}))
+	defer server.Close()
+	out := &stubOutbound{tag: "candidate", address: server.Listener.Addr().String()}
+
+	attempt := measureAttempt(context.Background(), out, server.URL, time.Second, 0)
+
+	assert.False(t, attempt.Reachable)
+	assert.Zero(t, attempt.HTTPStatus)
+	assert.Equal(t, failureInvalidResponse, attempt.FailureCode)
+}
+
+func TestMeasureAttemptReportsAHandshakeThePeerRefused(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	// Older than any version the client offers, so the server answers with an
+	// alert before any certificate is checked.
+	server.TLS = &tls.Config{MaxVersion: tls.VersionTLS11}
+	server.StartTLS()
+	defer server.Close()
+	out := &stubOutbound{tag: "candidate", address: server.Listener.Addr().String()}
+
+	attempt := measureAttempt(context.Background(), out, server.URL, time.Second, 0)
+
+	assert.Equal(t, failureTLSHandshake, attempt.FailureCode)
 }

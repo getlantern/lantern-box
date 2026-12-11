@@ -3,8 +3,13 @@ package outboundeval
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,6 +122,28 @@ func TestAcquireRefusesATargetItCannotDecode(t *testing.T) {
 	}
 }
 
+func TestAttestOpensAFreshConnection(t *testing.T) {
+	var opened atomic.Int32
+	s := wiredService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/attestations" {
+			_ = json.NewEncoder(w).Encode(Attestation{Token: "attested"})
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	base := s.api.http.Transport.(*http.Transport).DialContext
+	s.api.http.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		opened.Add(1)
+		return base(ctx, network, address)
+	}
+
+	_, _ = s.api.acquire("token", AssignmentRequest{})
+	_, err := s.api.attest(context.Background(), AttestationRequest{Challenge: "challenge"})
+
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, opened.Load(), "attestation must not reuse the acquisition's connection")
+}
+
 func TestAttestCarriesNoBearerCredential(t *testing.T) {
 	var authorization string
 	s := wiredService(t, func(w http.ResponseWriter, r *http.Request) {
@@ -212,4 +239,76 @@ func serverAssignment() Assignment {
 	assignment := validAssignment()
 	assignment.ExpiresAt = now.Add(15 * time.Minute)
 	return assignment
+}
+
+type erroringBody struct{}
+
+func (erroringBody) Read([]byte) (int, error) { return 0, errors.New("connection lost") }
+func (erroringBody) Close() error             { return nil }
+
+type staticTransport struct{ response func() *http.Response }
+
+func (s staticTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	response := s.response()
+	response.Request = request
+	return response, nil
+}
+
+func clientAnswering(t *testing.T, response func() *http.Response) *apiClient {
+	t.Helper()
+	s := newTestService(t, testOptions())
+	api := newAPIClient(s.ctx, nil, time.Now, s.options)
+	api.http.Transport = staticTransport{response: response}
+	return api
+}
+
+func TestSubmitTreatsAnAcceptedReportAsSubmitted(t *testing.T) {
+	api := clientAnswering(t, func() *http.Response {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: erroringBody{}}
+	})
+
+	assert.NoError(t, api.submit("token", Report{}))
+}
+
+func TestAcquireTellsAMalformedAssignmentFromALostOne(t *testing.T) {
+	for name, test := range map[string]struct {
+		body     func() io.ReadCloser
+		contract bool
+	}{
+		"malformed expiry": {
+			body:     func() io.ReadCloser { return io.NopCloser(strings.NewReader(`{"expires_at":"soon"}`)) },
+			contract: true,
+		},
+		"mistyped sample": {
+			body: func() io.ReadCloser {
+				return io.NopCloser(strings.NewReader(`{"sample_spec":{"attempts_per_window":"three"}}`))
+			},
+			contract: true,
+		},
+		"trailing data": {
+			body: func() io.ReadCloser {
+				return io.NopCloser(strings.NewReader(`{"assignment_id":"a"} {"assignment_id":"b"}`))
+			},
+			contract: true,
+		},
+		"longer than the limit": {
+			body: func() io.ReadCloser {
+				return io.NopCloser(io.MultiReader(strings.NewReader(`{"assignment_id":"a"}`),
+					strings.NewReader(strings.Repeat(" ", int(maxControlResponseBytes))), strings.NewReader("x")))
+			},
+			contract: true,
+		},
+		"cut short": {body: func() io.ReadCloser { return erroringBody{} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := clientAnswering(t, func() *http.Response {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: test.body()}
+			})
+
+			_, err := api.acquire("token", AssignmentRequest{})
+
+			require.Error(t, err)
+			assert.Equal(t, test.contract, errors.Is(err, ErrInvalidContract))
+		})
+	}
 }

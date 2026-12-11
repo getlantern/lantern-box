@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strconv"
 	"time"
 
 	C "github.com/sagernet/sing-box/constant"
@@ -215,9 +217,16 @@ func (a Assignment) validate(now time.Time, limits bounds) error {
 	if !a.ExpiresAt.After(now) {
 		return fmt.Errorf("%w: assignment expired at %s", ErrInvalidContract, a.ExpiresAt)
 	}
-	if worst := a.Sample.maxBytes(limits.responseBytes); worst > limits.assignmentBytes {
-		return fmt.Errorf("%w: sample could transfer %d bytes, local maximum is %d",
-			ErrInvalidContract, worst, limits.assignmentBytes)
+	// Over plain HTTP, anything on the path could answer for the destination.
+	if a.MeasurementURL != "" && !isHTTPSURL(a.MeasurementURL) {
+		return fmt.Errorf("%w: measurement URL %q is not an absolute HTTPS URL",
+			ErrInvalidContract, a.MeasurementURL)
+	}
+	// Dividing rather than multiplying keeps a large response limit from
+	// overflowing the product.
+	if fetches := a.Sample.fetches(); limits.responseBytes > limits.assignmentBytes/fetches {
+		return fmt.Errorf("%w: sample's %d fetches of up to %d bytes could exceed the %d bytes available",
+			ErrInvalidContract, fetches, limits.responseBytes, limits.assignmentBytes)
 	}
 	want := int(a.Sample.WindowsPerExit)
 	if len(a.Challenges) != want {
@@ -250,6 +259,22 @@ func (a Assignment) validate(now time.Time, limits bounds) error {
 	return nil
 }
 
+func isHTTPSURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	return err == nil && parsed.Scheme == "https" && parsed.Hostname() != "" && hasDialablePort(parsed)
+}
+
+// hasDialablePort reports whether u names no port or a nonzero one that fits a
+// uint16: url.Parse accepts any digits, and the dial path truncates a larger
+// one to another port.
+func hasDialablePort(u *url.URL) bool {
+	if u.Port() == "" {
+		return true
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	return err == nil && port != 0
+}
+
 func (t *EvaluationTarget) tag() string {
 	switch options := t.Options.(type) {
 	case option.Outbound:
@@ -261,19 +286,21 @@ func (t *EvaluationTarget) tag() string {
 }
 
 // nonProxyTypes are the outbound types that do not tunnel to a proxy of
-// their own, so a measurement through one is not of a proxy.
+// their own, so a measurement through one is not of a proxy. A
+// samizdat-reverse outbound tunnels over a session the box's portal keys by
+// the outbound's tag, which an eval target never shares.
 var nonProxyTypes = map[string]bool{
-	C.TypeDirect: true, C.TypeBlock: true, C.TypeDNS: true,
+	C.TypeDirect: true, C.TypeBlock: true, C.TypeDNS: true, C.TypeBridge: true,
 	C.TypeSelector: true, C.TypeURLTest: true,
-	lbC.TypeFallback: true, lbC.TypeMutableSelector: true,
+	lbC.TypeFallback: true, lbC.TypeHedge: true, lbC.TypeMutableSelector: true,
 	lbC.TypeMutableURLTest: true, lbC.TypeMutableAutoSelect: true,
-	lbC.TypeBanditProbe: true,
+	lbC.TypeBanditProbe: true, lbC.TypeSamizdatReverse: true,
 }
 
 // validate refuses an eval target that is not a proxy of its own or that
 // detours through another outbound, and an endpoint that would listen on the
 // device, bring up a system interface, or whose type it cannot check for
-// either.
+// those.
 func (t *EvaluationTarget) validate() error {
 	if t == nil {
 		return fmt.Errorf("%w: assignment lacks an eval target", ErrInvalidContract)
@@ -293,6 +320,9 @@ func (t *EvaluationTarget) validate() error {
 	if nonProxyTypes[kind] {
 		return fmt.Errorf("%w: eval target type %q is not a proxy", ErrInvalidContract, kind)
 	}
+	if outline, ok := options.(*lbO.OutboundOutlineOptions); ok && outline.StrategyCachePath != "" {
+		return fmt.Errorf("%w: eval target writes a strategy cache to %q", ErrInvalidContract, outline.StrategyCachePath)
+	}
 	if dialer, ok := options.(option.DialerOptionsWrapper); ok && dialer.TakeDialerOptions().Detour != "" {
 		return fmt.Errorf("%w: eval target detours through %q",
 			ErrInvalidContract, dialer.TakeDialerOptions().Detour)
@@ -311,6 +341,11 @@ func (t *EvaluationTarget) validate() error {
 			ErrInvalidContract, kind)
 	}
 	switch {
+	// One peer is one proxy; any other peer set also leaves the endpoint a
+	// wildcard UDP socket rather than one connected to its server.
+	case len(wireguard.Peers) != 1 || wireguard.Peers[0].Address == "":
+		return fmt.Errorf("%w: endpoint eval target needs exactly one peer with an address",
+			ErrInvalidContract)
 	case wireguard.ListenPort != 0:
 		return fmt.Errorf("%w: endpoint eval target listens on port %d",
 			ErrInvalidContract, wireguard.ListenPort)
@@ -338,10 +373,10 @@ func (s SampleSpec) validate(limits bounds) error {
 	return nil
 }
 
-// maxBytes is the most the whole grid can transfer, both eval targets
-// included, when every fetch reads its full allowance.
-func (s SampleSpec) maxBytes(perResponse int64) int64 {
-	return int64(s.WindowsPerExit) * int64(s.AttemptsPerWindow) * 2 * perResponse
+// fetches is how many fetches the whole grid makes, both eval targets
+// included.
+func (s SampleSpec) fetches() int64 {
+	return int64(s.WindowsPerExit) * int64(s.AttemptsPerWindow) * 2
 }
 
 func (s SampleSpec) windowDuration() time.Duration {

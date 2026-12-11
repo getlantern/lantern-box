@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -124,6 +125,10 @@ func testBounds() bounds {
 	}
 }
 
+func outboundTarget(outboundType string, options any) *EvaluationTarget {
+	return &EvaluationTarget{Type: EvaluationTargetOutbound, Options: O.Outbound{Type: outboundType, Options: options}}
+}
+
 // proxyTarget is an eval target of a type that tunnels to a proxy. Nothing in
 // these tests dials it, so its options are left empty.
 func proxyTarget(tag string) *EvaluationTarget {
@@ -209,14 +214,28 @@ func TestAssignmentValidateRejects(t *testing.T) {
 		"no candidate":             func(a *Assignment) { a.Candidate = nil },
 		"no control":               func(a *Assignment) { a.Control = nil },
 		"direct candidate": func(a *Assignment) {
-			a.Candidate = &EvaluationTarget{Type: EvaluationTargetOutbound, Options: O.Outbound{
-				Type: C.TypeDirect, Options: &O.DirectOutboundOptions{},
-			}}
+			a.Candidate = outboundTarget(C.TypeDirect, &O.DirectOutboundOptions{})
 		},
 		"group control": func(a *Assignment) {
-			a.Control = &EvaluationTarget{Type: EvaluationTargetOutbound, Options: O.Outbound{
-				Type: lbC.TypeMutableAutoSelect, Options: &lbO.MutableAutoSelectOutboundOptions{},
-			}}
+			a.Control = outboundTarget(lbC.TypeMutableAutoSelect, &lbO.MutableAutoSelectOutboundOptions{})
+		},
+		"hedge candidate": func(a *Assignment) {
+			a.Candidate = outboundTarget(lbC.TypeHedge, &lbO.HedgeOutboundOptions{})
+		},
+		"samizdat-reverse candidate": func(a *Assignment) {
+			a.Candidate = outboundTarget(lbC.TypeSamizdatReverse, &lbO.SamizdatReverseOutboundOptions{})
+		},
+		"relative measurement url": func(a *Assignment) { a.MeasurementURL = "/resource" },
+		"ftp measurement url":      func(a *Assignment) { a.MeasurementURL = "ftp://measure.example/resource" },
+		"http measurement url":     func(a *Assignment) { a.MeasurementURL = "http://measure.example/resource" },
+		"bridge candidate": func(a *Assignment) {
+			a.Candidate = outboundTarget(C.TypeBridge, &O.BridgeOutboundOptions{})
+		},
+		"outline writing a strategy cache": func(a *Assignment) {
+			a.Candidate = outboundTarget(lbC.TypeOutline, &lbO.OutboundOutlineOptions{StrategyCachePath: "/etc/hosts"})
+		},
+		"measurement url port out of range": func(a *Assignment) {
+			a.MeasurementURL = "https://measure.example:65537/resource"
 		},
 		"candidate with a detour": func(a *Assignment) {
 			a.Candidate = &EvaluationTarget{Type: EvaluationTargetOutbound, Options: O.Outbound{
@@ -249,24 +268,42 @@ func TestAssignmentValidateRefusesAnEndpointThatListens(t *testing.T) {
 			Type: endpointType, Options: options,
 		}}
 	}
+	onePeer := []O.WireGuardPeer{{Address: "192.0.2.1", Port: 51820}}
 	amnezia := func(wireguard O.WireGuardEndpointOptions) *lbO.AmneziaEndpointOptions {
+		if wireguard.Peers == nil {
+			wireguard.Peers = onePeer
+		}
 		return &lbO.AmneziaEndpointOptions{WireGuardEndpointOptions: wireguard}
 	}
 	for name, test := range map[string]struct {
 		target  *EvaluationTarget
 		refused bool
 	}{
-		"outbound": {target: &EvaluationTarget{Type: EvaluationTargetOutbound, Options: O.Outbound{
-			Type: "dual", Options: &dualOutboundOptions{},
-		}}},
-		"wireguard": {target: endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{})},
+		"outbound":  {target: outboundTarget("dual", &dualOutboundOptions{})},
+		"wireguard": {target: endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{Peers: onePeer})},
 		"amnezia":   {target: endpointTarget("amnezia", amnezia(O.WireGuardEndpointOptions{}))},
 		"wireguard listening": {
-			target:  endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{ListenPort: 51820}),
+			target: endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{
+				Peers: onePeer, ListenPort: 51820,
+			}),
 			refused: true,
 		},
 		"wireguard system interface": {
-			target:  endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{System: true}),
+			target:  endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{Peers: onePeer, System: true}),
+			refused: true,
+		},
+		"wireguard without a peer": {
+			target:  endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{}),
+			refused: true,
+		},
+		"wireguard with two peers": {
+			target: endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{
+				Peers: append(slices.Clone(onePeer), O.WireGuardPeer{Address: "192.0.2.2", Port: 51820}),
+			}),
+			refused: true,
+		},
+		"wireguard peer without an address": {
+			target:  endpointTarget(C.TypeWireGuard, &O.WireGuardEndpointOptions{Peers: []O.WireGuardPeer{{Port: 51820}}}),
 			refused: true,
 		},
 		"amnezia listening": {
@@ -315,7 +352,7 @@ func TestAssignmentValidateRefusesAGridThatSpendsTooMuchData(t *testing.T) {
 	assert.ErrorContains(t, err, "bytes")
 
 	roomier := testBounds()
-	roomier.assignmentBytes = assignment.Sample.maxBytes(roomier.responseBytes)
+	roomier.assignmentBytes = assignment.Sample.fetches() * roomier.responseBytes
 	assert.NoError(t, assignment.validate(fixedNow, roomier))
 }
 
@@ -398,4 +435,13 @@ func TestFixturedReportsFillTheGrid(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAssignmentValidateRefusesAResponseLimitThatOverflowsTheBudget(t *testing.T) {
+	limits := testBounds()
+	limits.responseBytes = 1 << 60
+
+	err := validAssignment().validate(fixedNow, limits)
+
+	assert.ErrorIs(t, err, ErrInvalidContract)
 }

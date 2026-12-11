@@ -3,6 +3,7 @@ package outboundeval
 import (
 	"context"
 	"crypto/x509"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -18,19 +19,9 @@ import (
 	"github.com/getlantern/lantern-box/option"
 )
 
-type stubOutboundManager struct {
-	A.OutboundManager
-	outbounds map[string]A.Outbound
-}
-
-func (m *stubOutboundManager) Outbound(tag string) (A.Outbound, bool) {
-	out, found := m.outbounds[tag]
-	return out, found
-}
-
 func contextWithOutbounds(outbounds map[string]A.Outbound) context.Context {
 	return service.ContextWith[A.OutboundManager](
-		context.Background(), &stubOutboundManager{outbounds: outbounds},
+		context.Background(), &assignmentTestManager{outbounds: outbounds},
 	)
 }
 
@@ -47,21 +38,13 @@ func wiredService(t *testing.T, handler http.HandlerFunc) *Service {
 	options.SubmitURL = server.URL + "/reports"
 
 	control := &stubOutbound{tag: "direct", address: server.Listener.Addr().String()}
-	manager := &assignmentTestManager{outbounds: map[string]A.Outbound{"direct": control}}
-	ctx := targetContext(service.ContextWith[A.OutboundManager](context.Background(), manager))
-
-	created, err := NewService(ctx, log.NewNOPFactory().Logger(), "eval", options)
-	require.NoError(t, err)
-	s := created.(*Service)
-	s.retryDelay = time.Millisecond
-	s.timeService = liveTime{}
-	s.outbounds = service.FromContext[A.OutboundManager](ctx)
+	s := newTestService(t, options)
+	s.outbounds = &assignmentTestManager{outbounds: map[string]A.Outbound{"direct": control}}
 	s.api = newAPIClient(s.ctx, control, time.Now, s.options)
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
 	s.api.http.Transport.(*http.Transport).TLSClientConfig.RootCAs = roots
 	s.attest = s.api.attest
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	return s
 }
 
@@ -87,8 +70,8 @@ func TestDefaultPollingLeavesRoomWithinRunnerActivityWindow(t *testing.T) {
 	const assignmentLifetime = 15 * time.Minute
 	const activityWindow = 30 * time.Minute
 
-	// Requests are spaced from one another, so an assignment that runs to its
-	// expiry is followed by the next request at once.
+	// While the runner runs, no gap between its requests outlasts both an
+	// assignment's lifetime and a poll interval.
 	for _, interval := range []time.Duration{
 		time.Duration(s.options.PollInterval),
 		time.Duration(s.options.NoAssignmentInterval),
@@ -99,10 +82,14 @@ func TestDefaultPollingLeavesRoomWithinRunnerActivityWindow(t *testing.T) {
 
 func TestNewServiceRejectsUnusableOptions(t *testing.T) {
 	for name, mutate := range map[string]func(*option.OutboundEvalServiceOptions){
-		"no acquire url": func(o *option.OutboundEvalServiceOptions) { o.AcquireURL = "" },
-		"no attest url":  func(o *option.OutboundEvalServiceOptions) { o.AttestURL = "" },
-		"no submit url":  func(o *option.OutboundEvalServiceOptions) { o.SubmitURL = "" },
-		"no token":       func(o *option.OutboundEvalServiceOptions) { o.Token = "" },
+		"no acquire url":  func(o *option.OutboundEvalServiceOptions) { o.AcquireURL = "" },
+		"no attest url":   func(o *option.OutboundEvalServiceOptions) { o.AttestURL = "" },
+		"no submit url":   func(o *option.OutboundEvalServiceOptions) { o.SubmitURL = "" },
+		"no token":        func(o *option.OutboundEvalServiceOptions) { o.Token = "" },
+		"no country":      func(o *option.OutboundEvalServiceOptions) { o.CountryCode = "" },
+		"long country":    func(o *option.OutboundEvalServiceOptions) { o.CountryCode = "RUS" },
+		"numeric country": func(o *option.OutboundEvalServiceOptions) { o.CountryCode = "12" },
+		"relative state":  func(o *option.OutboundEvalServiceOptions) { o.StatePath = "state" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			options := testOptions()
@@ -138,6 +125,7 @@ func TestNewServiceValidatesControlURLs(t *testing.T) {
 			{"port without hostname", "https://:443/api", false},
 			{"opaque", "https:control.example/api", false},
 			{"malformed", "https://control.example/%zz", false},
+			{"port out of range", "https://control.example:65537/api", false},
 		} {
 			for _, token := range []string{"", "token"} {
 				tokenState := "without token"
@@ -179,6 +167,50 @@ func TestStartUsesTheBoxsTimeService(t *testing.T) {
 	require.NoError(t, created.Start(A.StartStateStarted))
 
 	assert.Equal(t, pinned, created.(*Service).timeService.TimeFunc()())
+}
+
+// An NTP server that never answers costs the box's start nothing: the first
+// sync runs on the runner, not in Start.
+func TestStartDoesNotWaitForTheClock(t *testing.T) {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { silent.Close() })
+	options := testOptions()
+	options.NTPServer = silent.LocalAddr().String()
+	created, err := NewService(contextWithOutbounds(map[string]A.Outbound{
+		"direct": &stubOutbound{tag: "direct"},
+	}), log.NewNOPFactory().Logger(), "eval", options)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, created.Close()) })
+
+	start := time.Now()
+	require.NoError(t, created.Start(A.StartStateStarted))
+
+	assert.Less(t, time.Since(start), time.Second)
+}
+
+// The first sync's NTP read ignores cancellation, so Close must not wait for a
+// silent server.
+func TestCloseDoesNotWaitForTheClock(t *testing.T) {
+	silent, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { silent.Close() })
+	options := testOptions()
+	options.NTPServer = silent.LocalAddr().String()
+	created, err := NewService(contextWithOutbounds(map[string]A.Outbound{
+		"direct": &stubOutbound{tag: "direct"},
+	}), log.NewNOPFactory().Logger(), "eval", options)
+	require.NoError(t, err)
+	require.NoError(t, created.Start(A.StartStateStarted))
+	buf := make([]byte, 64)
+	require.NoError(t, silent.SetReadDeadline(time.Now().Add(time.Second)))
+	_, _, err = silent.ReadFrom(buf)
+	require.NoError(t, err, "the first sync reached the server")
+
+	start := time.Now()
+	require.NoError(t, created.Close())
+
+	assert.Less(t, time.Since(start), time.Second)
 }
 
 func TestStartRequiresTheControlOutbound(t *testing.T) {

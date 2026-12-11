@@ -28,6 +28,10 @@ func successStatus(code int) bool {
 // a fault, and it is resolved by asking again later.
 var ErrNoAssignment = errors.New("no outbound evaluation assignment available")
 
+// errMalformedResponse means a 2xx response body exceeded
+// maxControlResponseBytes or did not decode.
+var errMalformedResponse = errors.New("malformed control API response")
+
 // maxControlResponseBytes bounds a control API response, which carries an
 // assignment or an attestation and nothing large.
 const maxControlResponseBytes int64 = 1 << 20
@@ -42,17 +46,19 @@ func (e apiError) Error() string {
 }
 
 // retryable reports whether the same request may succeed unchanged later. A
-// refusal the server states in 4xx is not retryable: it takes a different
-// request, or a credential the runner does not yet hold.
+// 4xx other than 429 takes a different request, or a credential the runner
+// does not yet hold.
 func (e apiError) retryable() bool {
 	return e.status == http.StatusTooManyRequests || e.status >= http.StatusInternalServerError
 }
 
 // final reports whether the server has refused a bearer-authenticated request
 // for good: 401 for a runner token it does not accept, 403 when the assignment
-// the request names has ended or its report token is no longer accepted.
+// the request names has ended or its report token is no longer accepted, 409
+// when the request's idempotency key is already bound to other content.
 func (e apiError) final() bool {
-	return e.status == http.StatusUnauthorized || e.status == http.StatusForbidden
+	return e.status == http.StatusUnauthorized || e.status == http.StatusForbidden ||
+		e.status == http.StatusConflict
 }
 
 // apiClient talks to the control API over one outbound. Every call travels that
@@ -112,6 +118,9 @@ func (c *apiClient) acquire(token string, request AssignmentRequest) (Assignment
 	if errors.As(err, &status) && status.status == http.StatusServiceUnavailable {
 		return Assignment{}, ErrNoAssignment
 	}
+	if errors.Is(err, errMalformedResponse) {
+		return Assignment{}, fmt.Errorf("%w: acquire assignment: %w", ErrInvalidContract, err)
+	}
 	if err != nil {
 		return Assignment{}, fmt.Errorf("acquire assignment: %w", err)
 	}
@@ -121,6 +130,9 @@ func (c *apiClient) acquire(token string, request AssignmentRequest) (Assignment
 // attest exchanges one window's challenge for an attestation token. It carries
 // no bearer credential: the challenge is the authorization.
 func (c *apiClient) attest(ctx context.Context, request AttestationRequest) (Attestation, error) {
+	// Attestation names the address a request arrives from, and a pooled
+	// connection may still leave through an interface the device has moved off.
+	c.http.CloseIdleConnections()
 	var attestation Attestation
 	if err := c.post(ctx, c.attestURL, "", request, &attestation); err != nil {
 		return Attestation{}, fmt.Errorf("attest window: %w", err)
@@ -161,11 +173,22 @@ func (c *apiClient) post(ctx context.Context, endpoint, token string, request, r
 		return apiError{status: httpResponse.StatusCode}
 	}
 	if response == nil {
-		_, err = io.Copy(io.Discard, io.LimitReader(httpResponse.Body, maxControlResponseBytes))
-		return err
+		// The 2xx already accepted the request; a failed drain costs only the
+		// connection.
+		_, _ = io.Copy(io.Discard, io.LimitReader(httpResponse.Body, maxControlResponseBytes))
+		return nil
 	}
-	if err := json.NewDecoderContext(c.ctx, io.LimitReader(httpResponse.Body, maxControlResponseBytes)).Decode(response); err != nil {
-		return fmt.Errorf("decode response: %w", err)
+	// Reading the body first tells a response cut short in transit from one
+	// that does not decode, including one longer than the limit.
+	data, err := io.ReadAll(io.LimitReader(httpResponse.Body, maxControlResponseBytes+1))
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	if int64(len(data)) > maxControlResponseBytes {
+		return fmt.Errorf("%w: longer than %d bytes", errMalformedResponse, maxControlResponseBytes)
+	}
+	if err := json.UnmarshalContext(c.ctx, data, response); err != nil {
+		return fmt.Errorf("%w: %w", errMalformedResponse, err)
 	}
 	return nil
 }

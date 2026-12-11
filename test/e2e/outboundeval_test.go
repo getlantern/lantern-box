@@ -28,7 +28,6 @@ import (
 
 	box "github.com/getlantern/lantern-box"
 	"github.com/getlantern/lantern-box/constant"
-	lboption "github.com/getlantern/lantern-box/option"
 	"github.com/getlantern/lantern-box/service/outboundeval"
 )
 
@@ -79,21 +78,33 @@ func evalBoxOptions(baseURL, token string, outbounds []option.Outbound, port uin
 			},
 		}},
 		Outbounds: outbounds,
-		Services: []option.Service{{
-			Type: constant.TypeOutboundEval,
-			Tag:  "eval",
-			Options: &lboption.OutboundEvalServiceOptions{
-				AcquireURL:   baseURL + "/assignments",
-				AttestURL:    baseURL + "/attestations",
-				SubmitURL:    baseURL + "/reports",
-				Token:        token,
-				CountryCode:  "RU",
-				PollInterval: badoption.Duration(10 * time.Millisecond),
-				// Windows run back to back so a test finishes in seconds.
-				MinFreshSessionDelay: badoption.Duration(time.Millisecond),
-			},
-		}},
+		Services:  []option.Service{evalService(baseURL, token)},
 	}
+}
+
+// evalService decodes the service from the JSON a deployed config carries, so
+// a renamed field fails here rather than in the field.
+func evalService(baseURL, token string) option.Service {
+	config, err := json.Marshal(map[string]any{
+		"type":          constant.TypeOutboundEval,
+		"tag":           "eval",
+		"acquire_url":   baseURL + "/assignments",
+		"attest_url":    baseURL + "/attestations",
+		"submit_url":    baseURL + "/reports",
+		"token":         token,
+		"country_code":  "ru",
+		"poll_interval": "10ms",
+		// Windows run back to back so a test finishes in seconds.
+		"min_fresh_session_delay": "1ms",
+	})
+	if err != nil {
+		panic(err)
+	}
+	var eval option.Service
+	if err := sjson.UnmarshalContextDisallowUnknownFields(box.BaseContext(), config, &eval); err != nil {
+		panic(err)
+	}
+	return eval
 }
 
 func directOutbound() []option.Outbound {

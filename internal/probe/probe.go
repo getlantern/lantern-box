@@ -72,12 +72,9 @@ type Result struct {
 // out's DialContext must return once ctx is cancelled or its deadline passes;
 // Run returns no sooner than that dial does.
 func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Duration) (time.Duration, error) {
-	destination, err := probeDestination(probeURL)
+	destination, err := checkInput(probeURL, timeout)
 	if err != nil {
 		return 0, err
-	}
-	if timeout <= 0 {
-		return 0, fmt.Errorf("%w: non-positive timeout %s", ErrUnusableInput, timeout)
 	}
 
 	probeCtx, cancel := context.WithTimeout(lAdapter.ContextWithProbe(ctx), timeout)
@@ -93,29 +90,12 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 	traceCtx := httptrace.WithClientTrace(probeCtx, &httptrace.ClientTrace{
 		GotFirstResponseByte: timed.freeze,
 	})
-	req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, probeURL, nil)
+	req, err := newProbeRequest(traceCtx, probeURL)
 	if err != nil {
 		return 0, fmt.Errorf("new request: %w", err)
 	}
-	req.Header.Set("User-Agent", userAgent)
-	if tp := req.URL.Query().Get("tp"); tp != "" {
-		req.Header.Set("traceparent", tp)
-	}
 
-	client := http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return timed, nil
-			},
-			TLSClientConfig: &tls.Config{
-				Time:    ntp.TimeFuncFromContext(probeCtx),
-				RootCAs: A.RootPoolFromContext(probeCtx),
-			},
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newProbeClient(probeCtx, func() net.Conn { return timed }, false)
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
@@ -137,53 +117,32 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 // a non-positive maxBytes reads all of it. Unlike Run, a body that fails partway
 // is an error, ErrResponseBody. Any error other than an ErrUnusableInput one
 // wraps ErrDial, ErrRequest, or ErrResponseBody, and the result holds whatever
-// had been observed by then. The connection is closed before Measure returns.
-//
-// out's DialContext must return once ctx is cancelled or its deadline passes;
-// Measure returns no sooner than that dial does.
+// had been observed by then. The connection is closed before Measure returns,
+// or, if the dial outlasts ctx or the timeout, as soon as the dial returns one.
 func Measure(ctx context.Context, out A.Outbound, probeURL string, timeout time.Duration, maxBytes int64) (Result, error) {
 	var result Result
-	destination, err := probeDestination(probeURL)
+	destination, err := checkInput(probeURL, timeout)
 	if err != nil {
 		return result, err
-	}
-	if timeout <= 0 {
-		return result, fmt.Errorf("%w: non-positive timeout %s", ErrUnusableInput, timeout)
 	}
 
 	probeCtx, cancel := context.WithTimeout(lAdapter.ContextWithProbe(ctx), timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
+	req, err := newProbeRequest(probeCtx, probeURL)
 	if err != nil {
 		return result, fmt.Errorf("%w: %w", ErrUnusableInput, err)
 	}
-	req.Header.Set("User-Agent", userAgent)
-	if tp := req.URL.Query().Get("tp"); tp != "" {
-		req.Header.Set("traceparent", tp)
-	}
 	// Built before the clock starts, so its setup is not charged to the
-	// measurement: the transport closure reads conn, which is dialed below and
-	// set before Do runs.
+	// measurement: the transport reads conn, which is dialed below and set
+	// before Do runs. Decompressing would count more bytes than the outbound
+	// carried.
 	var conn net.Conn
-	client := http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return conn, nil
-			},
-			TLSClientConfig: &tls.Config{
-				Time:    ntp.TimeFuncFromContext(probeCtx),
-				RootCAs: A.RootPoolFromContext(probeCtx),
-			},
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newProbeClient(probeCtx, func() net.Conn { return conn }, true)
 	defer client.CloseIdleConnections()
 
 	start := time.Now()
-	conn, err = out.DialContext(probeCtx, "tcp", destination)
+	conn, err = dialContext(probeCtx, out, destination)
 	if err != nil {
 		result.Elapsed = time.Since(start)
 		return result, fmt.Errorf("%w: %w", ErrDial, err)
@@ -216,6 +175,78 @@ func Measure(ctx context.Context, out A.Outbound, probeURL string, timeout time.
 		return result, fmt.Errorf("%w: %w", ErrResponseBody, err)
 	}
 	return result, nil
+}
+
+func checkInput(probeURL string, timeout time.Duration) (M.Socksaddr, error) {
+	destination, err := probeDestination(probeURL)
+	if err != nil {
+		return destination, err
+	}
+	if timeout <= 0 {
+		return destination, fmt.Errorf("%w: non-positive timeout %s", ErrUnusableInput, timeout)
+	}
+	return destination, nil
+}
+
+// newProbeRequest builds the GET of probeURL, carrying its tp query parameter
+// as the traceparent header.
+func newProbeRequest(ctx context.Context, probeURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	if tp := req.URL.Query().Get("tp"); tp != "" {
+		req.Header.Set("traceparent", tp)
+	}
+	return req, nil
+}
+
+// newProbeClient returns a client whose every dial yields conn(), whose TLS
+// uses ctx's clock and any root pool ctx carries, and that follows no
+// redirect.
+func newProbeClient(ctx context.Context, conn func() net.Conn, disableCompression bool) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return conn(), nil
+			},
+			TLSClientConfig: &tls.Config{
+				Time:    ntp.TimeFuncFromContext(ctx),
+				RootCAs: A.RootPoolFromContext(ctx),
+			},
+			DisableCompression: disableCompression,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// dialContext returns once ctx ends even if out's dial ignores it, as the SSH
+// outbound's does, closing whatever connection that dial returns later.
+func dialContext(ctx context.Context, out A.Outbound, destination M.Socksaddr) (net.Conn, error) {
+	type dialed struct {
+		conn net.Conn
+		err  error
+	}
+	result := make(chan dialed)
+	go func() {
+		conn, err := out.DialContext(ctx, "tcp", destination)
+		select {
+		case result <- dialed{conn, err}:
+		case <-ctx.Done():
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-result:
+		return r.conn, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // ValidateURL returns the ErrUnusableInput error Run would return for probeURL

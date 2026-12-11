@@ -12,8 +12,9 @@ import (
 	"github.com/getlantern/lantern-box/service/outboundeval"
 )
 
-// RegisterServices registers all lantern-box services to the given context's
-// service registry. A context without one is returned unchanged.
+// RegisterServices registers lantern-box's services, except those
+// protocol.RegisterProtocols registers, to the given context's service
+// registry. A context without one is returned unchanged.
 // Note: this does not register sing-box built-in services.
 func RegisterServices(ctx context.Context) context.Context {
 	if registry := singService.FromContext[adapter.ServiceRegistry](ctx); registry != nil {

@@ -59,6 +59,12 @@ func classifyFailure(err error) string {
 }
 
 func isTLSFailure(err error) bool {
+	// crypto/tls reports a peer's alert as an OpError around an unexported type;
+	// AlertError is only what its QUIC API returns.
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "remote error" {
+		return true
+	}
 	var (
 		// crypto/tls returns a RecordHeaderError by value and a
 		// CertificateVerificationError by pointer.

@@ -3,8 +3,8 @@ package option
 import "github.com/sagernet/sing/common/json/badoption"
 
 // OutboundEvalServiceOptions configures the outboundeval service. The three
-// endpoint URLs and Token are required; every other zero value falls
-// back to the default documented on the field.
+// endpoint URLs, Token and CountryCode are required; every other zero value
+// falls back to the default documented on the field.
 type OutboundEvalServiceOptions struct {
 	// AcquireURL, AttestURL and SubmitURL must be absolute HTTPS URLs with a hostname.
 	AcquireURL string `json:"acquire_url"`
@@ -14,8 +14,8 @@ type OutboundEvalServiceOptions struct {
 	// Token is required to authenticate assignment acquisition and report submission.
 	Token string `json:"token"`
 
-	// CountryCode is the market under evaluation, which the server expects as
-	// an ISO-3166 alpha-2 code.
+	// CountryCode is the market under evaluation, as an ISO-3166 alpha-2 code
+	// in either case.
 	CountryCode string `json:"country_code,omitempty"`
 
 	// ControlOutboundTag carries every control API call. Exit attestation is
@@ -46,6 +46,18 @@ type OutboundEvalServiceOptions struct {
 	// API failures. Default 10m.
 	MaxRetryBackoff badoption.Duration `json:"max_retry_backoff,omitempty"`
 
+	// StatePath is the absolute path of a file where the service keeps its
+	// progress with the token's assignment, including the measured report's
+	// credentials, and a digest of the token once the assignment is reported,
+	// refused or expired. A service started again resumes the same assignment
+	// within the data it has left, or requests nothing for a recorded token;
+	// the server would otherwise hand the token new work. A file the service
+	// cannot read or write stops it before it spends more of the user's data.
+	// On Windows the file takes its directory's access, so that directory must
+	// be private to the service's user. Only the most recent tokens are kept.
+	// Empty keeps no record.
+	StatePath string `json:"state_path,omitempty"`
+
 	// NTPServer is queried for the time an assignment's expiry and observations
 	// are judged against. Ignored when the box already runs a time service.
 	// Default pool.ntp.org:123.
@@ -60,11 +72,12 @@ type OutboundEvalServiceOptions struct {
 	MaxResponseBytes int64 `json:"max_response_bytes,omitempty"`
 
 	// MaxAssignmentBytes caps the response bodies one assignment may read at
-	// worst, over every window and both targets; protocol overhead and transport
-	// read-ahead are outside it, so it bounds rather than accounts for network
-	// use. The candidate target is proxied, so this is the user's data the
-	// service spends, and an assignment whose grid could exceed it is refused
-	// rather than measured. Default 32 MiB.
+	// worst, over every window, both targets and every time the service
+	// measures the assignment again, across restarts when StatePath is set;
+	// protocol overhead and transport read-ahead are outside it, so it bounds
+	// rather than accounts for network use. The candidate target is proxied,
+	// so this is the user's data the service spends, and an assignment whose
+	// grid could exceed it is refused rather than measured. Default 32 MiB.
 	MaxAssignmentBytes int64 `json:"max_assignment_bytes,omitempty"`
 
 	// MaxWindows and MaxAttemptsPerWindow bound the sample an assignment may ask

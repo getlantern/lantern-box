@@ -15,18 +15,14 @@ type createdTarget struct {
 	remove func(tag string) error
 }
 
-func (s *Service) measureAssignment(assignment Assignment) (report Report, err error) {
+func (s *Service) measureAssignment(assignment Assignment) (Report, error) {
 	now := s.timeService.TimeFunc()()
 	ctx, cancel := context.WithTimeout(s.ctx, assignment.ExpiresAt.Sub(now))
 	defer cancel()
-	defer func() {
-		err = errors.Join(err, s.closeAssignmentOutbounds())
-	}()
-	candidate, control, err := s.createAssignmentOutbounds(ctx, assignment)
-	if err != nil {
-		return Report{}, err
-	}
-	return s.runAssignment(ctx, candidate, control, assignment)
+	return s.runAssignment(ctx, func(ctx context.Context) (A.Outbound, A.Outbound, func() error, error) {
+		candidate, control, err := s.createAssignmentOutbounds(ctx, assignment)
+		return candidate, control, s.closeAssignmentOutbounds, err
+	}, assignment)
 }
 
 func (s *Service) createAssignmentOutbounds(ctx context.Context, assignment Assignment) (A.Outbound, A.Outbound, error) {
