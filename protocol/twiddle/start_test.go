@@ -69,52 +69,79 @@ func TestStartPlanIsPinned(t *testing.T) {
 // schedule has ended, so the probe's request does not wait for its turns, and
 // its timing counts none of them. A dial that is not a probe does not wait.
 //
-// The server holds the schedule open: once it has sent the record carrying
+// The server holds the schedule open: once it has written the record carrying
 // the credential, which is all the client's dial needs, its writes wait until
 // the test releases them, so the client's schedule cannot end before then.
 func TestProbeDialWaitsForTheStartSchedule(t *testing.T) {
-	for _, probe := range []bool{true, false} {
-		t.Run(map[bool]string{true: "probe", false: "traffic"}[probe], func(t *testing.T) {
-			hold := newHeldWrites()
-			outbound := scheduleOutbound(t, heldModel, hold)
-			outbound.cfg.StartShaping = heldModel
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if probe {
-				ctx = lAdapter.ContextWithProbe(ctx)
-				time.AfterFunc(200*time.Millisecond, hold.release)
-			} else {
-				defer hold.release()
+	t.Run("probe", func(t *testing.T) {
+		hold := newHeldWrites(t)
+		outbound := scheduleOutbound(t, heldModel, hold)
+		outbound.cfg.StartShaping = heldModel
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		dialed := make(chan error, 1)
+		go func() {
+			stream, err := outbound.DialContext(lAdapter.ContextWithProbe(ctx), "tcp", M.ParseSocksaddr("example.com:443"))
+			if err == nil {
+				t.Cleanup(func() { stream.Close() })
 			}
-			stream, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer stream.Close()
-			done, stop := context.WithCancel(context.Background())
-			stop()
-			ended := outbound.conn.WaitStart(done) == nil
-			switch {
-			case probe && !hold.released():
-				t.Fatal("a probe's dial returned while the server held the schedule")
-			case probe && !ended:
-				t.Fatal("a probe's dial returned during the start schedule")
-			case !probe && ended:
-				t.Fatal("a dial that is not a probe waited for the start schedule")
-			}
-		})
-	}
+			dialed <- err
+		}()
+		select {
+		case <-hold.holding:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the server never reached the held part of the schedule")
+		}
+		// The client has its credential, so a dial that did not wait for the
+		// schedule returns now.
+		select {
+		case err := <-dialed:
+			t.Fatalf("a probe's dial returned while the server held the schedule: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		hold.release()
+		if err := <-dialed; err != nil {
+			t.Fatal(err)
+		}
+		done, stop := context.WithCancel(context.Background())
+		stop()
+		if outbound.conn.WaitStart(done) != nil {
+			t.Fatal("a probe's dial returned during the start schedule")
+		}
+	})
+	t.Run("traffic", func(t *testing.T) {
+		hold := newHeldWrites(t)
+		outbound := scheduleOutbound(t, heldModel, hold)
+		outbound.cfg.StartShaping = heldModel
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		stream, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		done, stop := context.WithCancel(context.Background())
+		stop()
+		if outbound.conn.WaitStart(done) == nil {
+			t.Fatal("a dial that is not a probe waited for the start schedule")
+		}
+	})
 }
 
 // heldModel's schedule has the server send the whole credential in its first
 // record, after the client's first packet, then take many more turns.
 var heldModel = func() fixedSchedule {
-	m := fixedSchedule{100, -1000}
+	m := fixedSchedule{100, -heldRecord}
 	for range 10 {
 		m = append(m, 100, -200)
 	}
 	return m
 }()
+
+// heldRecord is the wire size of the server's record carrying the credential,
+// after which heldWrites holds the server's writes. The opening writes no
+// record this size.
+const heldRecord = 1000
 
 // fixedSchedule is a StartModel whose schedule is always itself.
 type fixedSchedule []int
@@ -122,34 +149,23 @@ type fixedSchedule []int
 func (m fixedSchedule) Schedule(*mrand.Rand, int, bool) []int { return slices.Clone(m) }
 func (m fixedSchedule) Next(*mrand.Rand, int, int, bool) int  { return 0 }
 
-// heldWrites holds a server's writes once it has sent the opening and one
-// record more, until release.
+// heldWrites holds a server's writes after its first write of heldRecord
+// bytes, until release. holding is closed once a write is being held.
 type heldWrites struct {
-	armed    atomic.Bool
-	allowed  atomic.Int32
-	free     chan struct{}
-	freeOnce sync.Once
+	passed      atomic.Bool
+	holding     chan struct{}
+	holdingOnce sync.Once
+	free        chan struct{}
+	freeOnce    sync.Once
 }
 
-func newHeldWrites() *heldWrites { return &heldWrites{free: make(chan struct{})} }
-
-// arm lets one more write through, the record carrying the credential, and
-// holds the rest.
-func (h *heldWrites) arm() {
-	h.allowed.Store(1)
-	h.armed.Store(true)
+func newHeldWrites(t *testing.T) *heldWrites {
+	h := &heldWrites{holding: make(chan struct{}), free: make(chan struct{})}
+	t.Cleanup(h.release)
+	return h
 }
 
 func (h *heldWrites) release() { h.freeOnce.Do(func() { close(h.free) }) }
-
-func (h *heldWrites) released() bool {
-	select {
-	case <-h.free:
-		return true
-	default:
-		return false
-	}
-}
 
 type heldConn struct {
 	net.Conn
@@ -157,10 +173,15 @@ type heldConn struct {
 }
 
 func (c heldConn) Write(b []byte) (int, error) {
-	if c.h.armed.Load() && c.h.allowed.Add(-1) < 0 {
+	if c.h.passed.Load() {
+		c.h.holdingOnce.Do(func() { close(c.h.holding) })
 		<-c.h.free
 	}
-	return c.Conn.Write(b)
+	n, err := c.Conn.Write(b)
+	if len(b) == heldRecord {
+		c.h.passed.Store(true)
+	}
+	return n, err
 }
 
 // scheduleOutbound is a schedule-mode twiddle2 outbound with a server that
@@ -199,9 +220,6 @@ func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites) *Outb
 		if err != nil {
 			raw.Close()
 			return
-		}
-		if hold != nil {
-			hold.arm()
 		}
 		session, err := yamux.Server(conn, muxConfig())
 		if err != nil {
