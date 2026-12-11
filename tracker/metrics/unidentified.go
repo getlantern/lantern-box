@@ -198,6 +198,40 @@ func (w *unidentifiedBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer
 	return nil
 }
 
+// CreatePacketBatchReadWaiter passes batch reads through to the conn
+// beneath, when it can give them, for the same reason as
+// CreatePacketBatchWriter. A batch is counted as ReadPacket counts each
+// packet.
+func (c *unidentifiedPacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	r, ok := bufio.CreatePacketBatchReadWaiter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &unidentifiedBatchReader{conn: c, reader: r}, true
+}
+
+type unidentifiedBatchReader struct {
+	conn   *unidentifiedPacketConn
+	reader N.PacketBatchReadWaiter
+}
+
+func (r *unidentifiedBatchReader) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	return r.reader.InitializeReadWaiter(options)
+}
+
+func (r *unidentifiedBatchReader) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	buffers, destinations, err := r.reader.WaitReadPackets()
+	if err != nil {
+		return nil, nil, err
+	}
+	total := 0
+	for _, b := range buffers {
+		total += b.Len()
+	}
+	r.conn.io.countRx(int64(total))
+	return buffers, destinations, nil
+}
+
 func (c *unidentifiedPacketConn) Upstream() any {
 	return c.PacketConn
 }

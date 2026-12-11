@@ -186,6 +186,77 @@ func (w *packetBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer, dest
 	return N.WritePacketBatchProgress(w.writer, buffers, destinations, progress)
 }
 
+// CreatePacketBatchReadWaiter passes batch reads through to the connection
+// beneath, when it can give them, so a burst read at once can be written
+// out in one batch. A batch is counted as ReadPacket counts each packet;
+// while the device is throttled, its packets are handed out one by one,
+// each after its own wait, as ReadPacket paces them.
+func (c *PacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	r, ok := bufio.CreatePacketBatchReadWaiter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &packetBatchReader{conn: c, reader: r}, true
+}
+
+type packetBatchReader struct {
+	conn   *PacketConn
+	reader N.PacketBatchReadWaiter
+	// pending holds the rest of a batch read while throttled, handed out a
+	// packet at a time.
+	pending      []*buf.Buffer
+	destinations []M.Socksaddr
+}
+
+func (r *packetBatchReader) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	return r.reader.InitializeReadWaiter(options)
+}
+
+func (r *packetBatchReader) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	if len(r.pending) > 0 {
+		return r.next()
+	}
+	buffers, destinations, err := r.reader.WaitReadPackets()
+	if err != nil {
+		return nil, nil, err
+	}
+	c := r.conn
+	if !c.throttler.IsEnabled() {
+		total := 0
+		for _, buffer := range buffers {
+			total += buffer.Len()
+		}
+		if total > 0 {
+			c.usage.addBytes(int64(total), c.trafficCategory)
+		}
+		return buffers, destinations, nil
+	}
+	r.pending = append(r.pending[:0], buffers...)
+	r.destinations = append(r.destinations[:0], destinations...)
+	return r.next()
+}
+
+// next hands out the first pending packet, counted and paced as ReadPacket
+// counts and paces it.
+func (r *packetBatchReader) next() ([]*buf.Buffer, []M.Socksaddr, error) {
+	c := r.conn
+	buffer, destination := r.pending[0], r.destinations[0]
+	r.pending[0], r.destinations[0] = nil, M.Socksaddr{}
+	r.pending, r.destinations = r.pending[1:], r.destinations[1:]
+	if n := buffer.Len(); n > 0 {
+		c.usage.addBytes(int64(n), c.trafficCategory)
+		if c.throttler.IsEnabled() {
+			if err := c.throttler.WaitRead(c.ctx, n); err != nil {
+				buffer.Release()
+				buf.ReleaseMulti(r.pending)
+				r.pending, r.destinations = r.pending[:0], r.destinations[:0]
+				return nil, nil, err
+			}
+		}
+	}
+	return []*buf.Buffer{buffer}, []M.Socksaddr{destination}, nil
+}
+
 // Close releases the connection's usage and closes the underlying packet
 // connection. Its last bytes go out with the reporter's next flush, or right
 // away when the connection owns its reporter.
