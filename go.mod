@@ -4,11 +4,19 @@ go 1.26.10
 
 // replace github.com/sagernet/sing => github.com/getlantern/sing v0.7.18-lantern
 
-replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.3
+replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.7
+
+// v1.8.7 plus Config.ECHOuterServerName, which sing-box-minimal's uTLS client
+// sets for ech.outer_server_name.
+replace github.com/metacubex/utls => github.com/getlantern/utls-metacubex v1.8.7-lantern.1
 
 // v0.2.8 plus pooled shadowaead chunk buffers: upstream holds two ~64 KB
 // buffers per ss2022 connection for its whole life, even while idle.
 replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3
+
+// v0.7.1 plus a server-side hysteria2 session idle timeout: clients' QUIC
+// keep-alives otherwise hold every connection open until the client exits.
+replace github.com/sagernet/sing-quic => github.com/getlantern/sing-quic v0.7.1-lantern
 
 // replace github.com/sagernet/wireguard-go => github.com/getlantern/wireguard-go v0.0.1-beta.7.0.20251208214020-d78e69f1eff4
 
@@ -18,10 +26,20 @@ replace github.com/refraction-networking/water => github.com/getlantern/water v0
 
 replace github.com/quic-go/quic-go => github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded
 
-// x/v0.3.0 plus a one-line fix so x/httpconnect builds against quic-go >= v0.53
-// (quic.EarlyConnection became *quic.Conn), which the quic-go replace above
-// resolves to. Drop once an upstream x release includes OutlineFoundation/outline-sdk#657.
-replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.0-lantern.1
+// x/v0.3.0 plus Lantern's fixes on getlantern/outline-sdk's lantern/x-v0.3.0:
+// x builds against quic-go >= v0.53 (quic.EarlyConnection became *quic.Conn,
+// as the quic-go replace above resolves to), disorder finds the TCP socket
+// under the outline outbound's tracked connections (#2), and a strategy
+// probe's connection closes when its test times out (#3). Drop once upstream
+// x releases include them.
+replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.0-lantern.3
+
+// v0.1.0 plus getlantern/outline-sdk#5: DNS queries end when their context is
+// cancelled, a failed DNS-over-TLS handshake closes its socket, and idle
+// DNS-over-HTTPS connections close. The per-site strategy searches make many
+// resolvers, so these would otherwise hold sockets. Drop once an upstream
+// release includes them.
+replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.0-lantern.1
 
 // sing-box/sing-tun/tailscale need gvisor's v0.0.0-20260727.0-sing-box-mod.1
 // API (WritePacketDirect, the new udp.NewForwarder signature). That tag's first
@@ -33,13 +51,13 @@ replace github.com/sagernet/gvisor => github.com/sagernet/gvisor v0.0.0-20260727
 require (
 	github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5
 	github.com/getlantern/algeneva v0.0.0-20260731172949-952f13725b7b
-	github.com/getlantern/broflake v0.0.0-20261117033427-62a624d1b849
+	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
 	github.com/getlantern/common v1.2.1-0.20260918012933-d4772c51b208
 	github.com/getlantern/geo v0.0.0-20241129152027-2fc88c10f91e
 	github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395
-	github.com/getlantern/samizdat v0.0.3-0.20261117205503-f66a0285afd9
+	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
 	github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e
-	github.com/getlantern/twiddle v0.0.0-20260914204124-f698a0d67d2f
+	github.com/getlantern/twiddle v0.0.0-20261211123905-415b85469c41
 	github.com/gobwas/ws v1.4.0
 	github.com/gofrs/flock v0.13.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7
@@ -51,7 +69,8 @@ require (
 	github.com/pion/transport/v5 v5.1.1
 	github.com/quic-go/quic-go v0.62.0
 	github.com/refraction-networking/water v0.7.1-alpha
-	github.com/sagernet/sing v0.9.6-0.20260922013354-87c33f17688f
+	github.com/sagernet/quic-go v0.61.0-sing-box-mod.7
+	github.com/sagernet/sing v0.9.7-0.20261125120603-879f83111cc3
 	github.com/sagernet/sing-box v1.14.2
 	github.com/sagernet/sing-quic v0.7.1-0.20260924092235-6a3a24d65b99
 	github.com/sagernet/sing-tun v0.9.6-0.20260924001923-ddaa4ca25e3b
@@ -72,8 +91,8 @@ require (
 	go.opentelemetry.io/otel/trace v1.41.0
 	golang.getoutline.org/sdk v0.1.0
 	golang.getoutline.org/sdk/x v0.3.0
-	golang.org/x/net v0.57.0
-	golang.org/x/sys v0.47.0
+	golang.org/x/net v0.62.0
+	golang.org/x/sys v0.49.0
 	gopkg.in/ini.v1 v1.67.1
 	gopkg.in/yaml.v3 v3.0.1
 )
@@ -305,7 +324,6 @@ require (
 	github.com/sagernet/gvisor v0.0.0-20250325023245-7a9c0f5725fb // indirect
 	github.com/sagernet/netlink v0.0.0-20260814022025-64455d367bbf // indirect
 	github.com/sagernet/nftables v0.3.0-mod.4 // indirect
-	github.com/sagernet/quic-go v0.61.0-sing-box-mod.7 // indirect
 	github.com/sagernet/sing-cloudflared v0.1.3-0.20260706062323-d9787e794aa3 // indirect
 	github.com/sagernet/sing-mux v0.3.8 // indirect
 	github.com/sagernet/sing-openconnect v0.0.0-20260810065514-53aa8058f8df // indirect
@@ -365,15 +383,15 @@ require (
 	go4.org v0.0.0-20230225012048-214862532bf5 // indirect
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745 // indirect
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
-	golang.org/x/crypto v0.54.0 // indirect
+	golang.org/x/crypto v0.58.0 // indirect
 	golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f // indirect
-	golang.org/x/mod v0.37.0 // indirect
+	golang.org/x/mod v0.41.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
-	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/term v0.45.0 // indirect
-	golang.org/x/text v0.40.0 // indirect
+	golang.org/x/sync v0.24.0 // indirect
+	golang.org/x/term v0.47.0 // indirect
+	golang.org/x/text v0.43.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
-	golang.org/x/tools v0.47.0 // indirect
+	golang.org/x/tools v0.51.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	golang.zx2c4.com/wireguard/windows v0.5.3 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260209200024-4cfbd4190f57 // indirect
@@ -388,3 +406,19 @@ require (
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 	zombiezen.com/go/sqlite v0.13.1 // indirect
 )
+
+// sing at upstream 879f831 plus UDP batching for UoT (batch writes through
+// uot and the timeout wrappers, recvmmsg reads through ExtendedPacketConn;
+// getlantern/sing lantern/uot-batch). Later sing changes the
+// HTTP handler API sing-box-minimal 1.14.2 uses.
+replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.7
+
+// v0.1.2 plus getlantern/yamux#1: a stream's unread data sits in pooled
+// chunks freed as they drain, rather than a buffer that grew to twice the
+// window and kept its largest burst, and sendLoop pools its body buffer.
+// About half the egress memory per busy twiddle session. Nothing changes on
+// the wire. Replaces don't reach modules that import lantern-box, so
+// radiance, lantern and lantern-cloud must repeat it to get the same buffers
+// on their side; without it they build against stock yamux, which
+// interoperates. Drop once an upstream release includes it.
+replace github.com/hashicorp/yamux => github.com/getlantern/yamux v0.1.3-0.20261209132750-fc6505c7aee1

@@ -9,6 +9,7 @@ const (
 	TypeReflex     = "reflex"
 	TypeSamizdat   = "samizdat"
 	TypeTwiddle    = "twiddle"
+	TypeTwiddle2   = "twiddle2"
 	TypeUnbounded  = "unbounded"
 	TypeWATER      = "water"
 )
@@ -24,6 +25,7 @@ const (
 
 const (
 	TypeBanditProbe       = "banditprobe"
+	TypeDNSPool           = "dnspool"
 	TypeFallback          = "fallback"
 	TypeHedge             = "hedge"
 	TypeMutableSelector   = "mutableselector"

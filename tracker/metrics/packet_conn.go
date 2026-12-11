@@ -1,10 +1,12 @@
 package metrics
 
 import (
+	"os"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -64,4 +66,44 @@ func (c *PacketConn) Close() error {
 
 func (c *PacketConn) Upstream() any {
 	return c.PacketConn
+}
+
+// CreatePacketBatchWriter passes batch writes through to the connection
+// beneath, when it takes them, so a burst of packets can go out in one
+// write (sing's copy loop writes batches only to a destination that can
+// take them all the way down). The batch is tracked as WritePacket tracks
+// each packet.
+func (c *PacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	w, ok := bufio.CreatePacketBatchWriter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &packetBatchWriter{conn: c, writer: w}, true
+}
+
+type packetBatchWriter struct {
+	conn   *PacketConn
+	writer N.PacketBatchWriter
+}
+
+func (w *packetBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	return w.WritePacketBatchProgress(buffers, destinations, nil)
+}
+
+// WritePacketBatchProgress passes a pacing writer's per-packet progress up
+// from beneath, for the timeout wrapper above.
+func (w *packetBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer, destinations []M.Socksaddr, progress func()) error {
+	if len(destinations) != len(buffers) {
+		buf.ReleaseMulti(buffers)
+		return os.ErrInvalid
+	}
+	total := 0
+	for i, buffer := range buffers {
+		w.conn.attrs.notePacketDestination(destinations[i])
+		total += buffer.Len()
+	}
+	if total > 0 {
+		w.conn.tracker.TrackIO(tx, total, w.conn.attrs)
+	}
+	return N.WritePacketBatchProgress(w.writer, buffers, destinations, progress)
 }

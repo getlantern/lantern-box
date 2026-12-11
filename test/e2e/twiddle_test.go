@@ -10,12 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	sbox "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
@@ -54,9 +55,6 @@ func TestTwiddleCarriesTCPAndUDPOverOneTunnel(t *testing.T) {
 	// which hellos are on the wire.
 	pool := tw.FormatPool(tw.DefaultPool()[:1])
 
-	serverPort := freePort(t)
-	clientPort := freePort(t)
-
 	serverOpts := twiddleOptions(boxCtx, t, "testdata/twiddle_server.json", map[string]string{
 		"TICKET_KEY": hex.EncodeToString(key[:]),
 	})
@@ -65,20 +63,20 @@ func TestTwiddleCarriesTCPAndUDPOverOneTunnel(t *testing.T) {
 		"PSK":        hex.EncodeToString(cred.PSK[:]),
 		"HELLO_POOL": strings.TrimSpace(pool),
 	})
-	serverOpts.Inbounds[0].Options.(*lboption.TwiddleInboundOptions).ListenPort = serverPort
-	clientOpts.Inbounds[0].Options.(*option.HTTPMixedInboundOptions).ListenPort = clientPort
+
+	var serverPort, clientPort uint16
+	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
+		serverPort = port("tcp")
+		serverOpts.Inbounds[0].Options.(*lboption.TwiddleInboundOptions).ListenPort = serverPort
+		return serverOpts
+	})
 	relay := startCountingRelay(t, serverPort)
 	clientOpts.Outbounds[0].Options.(*lboption.TwiddleOutboundOptions).ServerPort = relay.port
-
-	serverBox, err := sbox.New(sbox.Options{Context: boxCtx, Options: serverOpts})
-	require.NoError(t, err)
-	require.NoError(t, serverBox.Start())
-	t.Cleanup(func() { serverBox.Close() })
-
-	clientBox, err := sbox.New(sbox.Options{Context: boxCtx, Options: clientOpts})
-	require.NoError(t, err)
-	require.NoError(t, clientBox.Start())
-	t.Cleanup(func() { clientBox.Close() })
+	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
+		clientPort = port("tcp")
+		clientOpts.Inbounds[0].Options.(*option.HTTPMixedInboundOptions).ListenPort = clientPort
+		return clientOpts
+	})
 
 	client := socks.NewClient(
 		N.SystemDialer, M.ParseSocksaddrHostPort("127.0.0.1", clientPort), socks.Version5, "", "")
@@ -166,13 +164,37 @@ func twiddleOptions(ctx context.Context, t *testing.T, path string, subs map[str
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 	body := string(raw)
-	for k, v := range subs {
-		require.Containsf(t, body, k, "%s has no %s placeholder", path, k)
-		body = strings.ReplaceAll(body, k, v)
+	for k := range subs {
+		// As a whole word: TICKET_KEY must not count as TICKET.
+		word := regexp.MustCompile(`(^|[^A-Z_])` + regexp.QuoteMeta(k) + `([^A-Z_]|$)`)
+		require.Truef(t, word.MatchString(body), "%s has no %s placeholder", path, k)
 	}
-	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(body))
+	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(fillPlaceholders(body, subs)))
 	require.NoError(t, err)
 	return opts
+}
+
+// fillPlaceholders replaces every placeholder in one pass. Replacing them one
+// at a time, in map order, rescanned values already substituted: a random
+// base64 ticket that happened to contain "PSK" had the hex PSK spliced into it
+// whenever TICKET went first. Longer placeholders are listed first so that
+// TICKET_KEY is never read as TICKET.
+func fillPlaceholders(body string, subs map[string]string) string {
+	keys := make([]string, 0, len(subs))
+	for k := range subs {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	pairs := make([]string, 0, 2*len(keys))
+	for _, k := range keys {
+		pairs = append(pairs, k, subs[k])
+	}
+	return strings.NewReplacer(pairs...).Replace(body)
 }
 
 // countingRelay sits between the client box and the twiddle inbound and counts
@@ -215,4 +237,14 @@ func startCountingRelay(t *testing.T, upstreamPort uint16) *countingRelay {
 		}
 	}()
 	return r
+}
+
+// TestFillPlaceholdersNeverRescansAValue: a substituted value containing
+// another placeholder's name is left as it is, and TICKET_KEY is not read as
+// TICKET.
+func TestFillPlaceholdersNeverRescansAValue(t *testing.T) {
+	body := `{"ticket": "TICKET", "psk": "PSK", "key": "TICKET_KEY"}`
+	subs := map[string]string{"TICKET": "abPSKcd", "PSK": "00ff", "TICKET_KEY": "TICKETx"}
+	want := `{"ticket": "abPSKcd", "psk": "00ff", "key": "TICKETx"}`
+	require.Equal(t, want, fillPlaceholders(body, subs))
 }

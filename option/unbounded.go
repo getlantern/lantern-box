@@ -78,6 +78,22 @@ type UnboundedOutboundOptions struct {
 	EgressEndpoint       string `json:"egress_endpoint,omitempty"`
 	EgressConnectTimeout int    `json:"egress_connect_timeout,omitempty"` // seconds
 	EgressErrorBackoff   int    `json:"egress_error_backoff,omitempty"`   // seconds
+
+	// DirectExit, when set, lets this outbound take direct exits from volunteers that offer
+	// them. lantern-cloud sets it.
+	DirectExit *UnboundedDirectExitOptions `json:"direct_exit,omitempty"`
+}
+
+// UnboundedDirectExitOptions configures the Hysteria2 client an Unbounded outbound runs over each
+// volunteer's direct exit.
+type UnboundedDirectExitOptions struct {
+	// ServerName is the SNI the Hysteria2 handshake sends. Required.
+	ServerName string `json:"server_name"`
+	// PoolAllowlist is the inline rule set a pool exit box admits: the residential allowlist
+	// lantern-cloud's pool exits enforce. A connection a pool exit wouldn't admit takes today's
+	// relay path instead of being refused there. Without it a pool exit carries nothing; a
+	// personal exit, which has no allowlist, carries everything.
+	PoolAllowlist *option.RuleSet `json:"pool_allowlist,omitempty"`
 }
 
 // UnboundedVolunteerOptions configures the volunteer side of Unbounded as a sing-box service: the
@@ -137,4 +153,9 @@ type UnboundedVolunteerOptions struct {
 	// StatsInterval is how often the node logs what it served, in seconds. Zero means 60; a
 	// negative value turns the line off.
 	StatsInterval int `json:"stats_interval,omitempty"`
+
+	// DirectExit lets the volunteer exit censored users' traffic itself, over Hysteria2 on their
+	// WebRTC path, through its box's router and so under its box's route rules. A node drops it
+	// when lantern-cloud's rules fail the abuse check. The volunteer still relays to the egress.
+	DirectExit bool `json:"direct_exit,omitempty"`
 }

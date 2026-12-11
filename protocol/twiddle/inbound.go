@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -29,6 +30,7 @@ import (
 
 func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.TwiddleInboundOptions](registry, constant.TypeTwiddle, NewInbound)
+	inbound.Register[option.TwiddleInboundOptions](registry, constant.TypeTwiddle2, NewInbound2)
 }
 
 type Inbound struct {
@@ -39,9 +41,23 @@ type Inbound struct {
 	listener           *listener.Listener
 	cfg                tw.ServerConfig
 	masqueradeUpstream string
+	typ                string
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
+	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle)
+}
+
+// NewInbound2 is twiddle2: twiddle with start shaping. See startModel.
+func NewInbound2(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
+	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle2)
+}
+
+func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions, typ string) (adapter.Inbound, error) {
+	model, mode, err := startModel(typ, options.StartShaping)
+	if err != nil {
+		return nil, err
+	}
 	raw, err := hex.DecodeString(options.TicketKey)
 	if err != nil {
 		return nil, fmt.Errorf("twiddle: bad ticket_key: %w", err)
@@ -77,7 +93,7 @@ func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 	}
 
 	ib := &Inbound{
-		Adapter: inbound.NewAdapter(constant.TypeTwiddle, tag),
+		Adapter: inbound.NewAdapter(typ, tag),
 		ctx:     ctx,
 		logger:  lg,
 		router:  uotrouter.New(router, lg),
@@ -87,8 +103,12 @@ func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 			MaxAge:    maxAge,
 			Replay:    tw.NewReplayCache(0, maxAge),
 			Shaper:    tw.BrowsingShaper(true),
+
+			StartShaping: model,
+			StartMode:    mode,
 		},
 		masqueradeUpstream: options.MasqueradeUpstream,
+		typ:                typ,
 	}
 	ib.listener = listener.New(listener.Options{
 		Context: ctx, Logger: lg, Network: []string{N.NetworkTCP},
@@ -110,8 +130,8 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	// Stop recording either way. On success the session continues reading through
 	// peekConn, and without this every byte of an authenticated connection would
 	// be buffered for the lifetime of the session.
-	peeked.stop()
 	if err != nil {
+		peeked.stop()
 		i.logger.DebugContext(ctx, "twiddle: unauthenticated connection from ", metadata.Source,
 			"; masquerading to ", i.masqueradeUpstream)
 		ferr := masquerade.Forward(ctx, conn, i.masqueradeUpstream, peeked.replay())
@@ -124,8 +144,9 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		return
 	}
+	peeked.release()
 
-	sess, err := yamux.Server(tconn, muxConfig())
+	sess, err := yamux.Server(newServerMuxConn(tconn, serverIdleTimeout), serverMuxConfig())
 	if err != nil {
 		N.CloseOnHandshakeFailure(tconn, onClose, err)
 		return
@@ -192,7 +213,7 @@ func (i *Inbound) routeStream(ctx context.Context, stream net.Conn, metadata ada
 
 	md := metadata
 	md.Inbound = i.Tag()
-	md.InboundType = constant.TypeTwiddle
+	md.InboundType = i.typ
 	md.Destination = destination
 	i.router.RouteConnectionEx(ctx, stream, md, nil)
 }
@@ -217,13 +238,15 @@ func readDestination(r io.Reader) (string, error) {
 // replayed to the cover site byte for byte. A prober must see its own bytes
 // arrive at a real server, not a truncated stream.
 //
-// Recording is bounded twice over. stop() ends it as soon as authentication
-// resolves -- otherwise an authenticated session would buffer its entire
-// lifetime's traffic -- and maxPeek caps what an unauthenticated peer can make
+// Recording is bounded twice over. stop() or release() ends it as soon as
+// authentication resolves -- otherwise an authenticated session would buffer
+// its entire lifetime's traffic -- and maxPeek caps what an unauthenticated peer can make
 // us hold before it resolves, since a prober controls how much it sends.
 type peekConn struct {
-	mu      sync.Mutex
-	stopped bool
+	mu sync.Mutex
+	// stopped is read without mu on every Read, so an authenticated session's
+	// reads, which outlive the handshake by hours, take no lock.
+	stopped atomic.Bool
 	seen    []byte
 	net.Conn
 }
@@ -235,9 +258,9 @@ const maxPeek = 64 << 10
 
 func (c *peekConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	if n > 0 {
+	if n > 0 && !c.stopped.Load() {
 		c.mu.Lock()
-		if !c.stopped && len(c.seen) < maxPeek {
+		if !c.stopped.Load() && len(c.seen) < maxPeek {
 			room := maxPeek - len(c.seen)
 			if room > n {
 				room = n
@@ -249,9 +272,20 @@ func (c *peekConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// stop ends recording and keeps what was seen, for replay to the cover site.
 func (c *peekConn) stop() {
 	c.mu.Lock()
-	c.stopped = true
+	c.stopped.Store(true)
+	c.mu.Unlock()
+}
+
+// release ends recording and drops what was seen. An authenticated session
+// never replays its opening, so keeping it would hold the ClientHello and its
+// flight for the session's lifetime.
+func (c *peekConn) release() {
+	c.mu.Lock()
+	c.stopped.Store(true)
+	c.seen = nil
 	c.mu.Unlock()
 }
 
