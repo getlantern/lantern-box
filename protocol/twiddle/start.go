@@ -16,7 +16,8 @@ import (
 // compare the two. They are not compatible on the wire: both ends of a
 // connection must use the same type. The model's draws are part of twiddle2's
 // wire protocol, so a twiddle update that changes them needs a new type here
-// too. TestStartScheduleIsPinned fails when the model's draws change; a
+// too. TestStartScheduleIsPinned fails when a sample of the model's draws
+// changes; a
 // change in how twiddle turns draws into records (its start planner) it
 // cannot see, and twiddle must not make one without a new type. So does a
 // new mode,

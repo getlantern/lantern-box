@@ -19,6 +19,8 @@ import (
 
 	"github.com/hashicorp/yamux"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/log"
 	boxoption "github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
@@ -29,6 +31,7 @@ import (
 	"github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
 	tw "github.com/getlantern/twiddle"
+	"github.com/getlantern/twiddle/shapingmodel"
 )
 
 // echoRouter embeds adapter.Router only to satisfy that interface's breadth;
@@ -717,6 +720,29 @@ type faultyConn struct {
 func (c *faultyConn) Read([]byte) (int, error) { return 0, c.readErr }
 
 func TestDialRetriesAfterRemoteGoAway(t *testing.T) {
+	// The replacement dial spends the credential the first opening delivered,
+	// which each start-shaping mode delivers at a different point.
+	model, err := shapingmodel.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		model tw.StartModel
+		mode  tw.StartMode
+		opt   string
+		dial  func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error)
+	}{
+		{constant.TypeTwiddle, nil, 0, "", NewOutbound},
+		{constant.TypeTwiddle2 + "-sizes", model, tw.StartSizes, "sizes", NewOutbound2},
+		{constant.TypeTwiddle2 + "-schedule", model, tw.StartSchedule, "schedule", NewOutbound2},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testDialRetriesAfterRemoteGoAway(t, tc.model, tc.mode, tc.opt, tc.dial) })
+	}
+}
+
+func testDialRetriesAfterRemoteGoAway(t *testing.T, model tw.StartModel, mode tw.StartMode, startShaping string,
+	newOutbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error)) {
 	cover, err := tw.CoverFor("www.cloudflare.com")
 	if err != nil {
 		t.Fatal(err)
@@ -754,6 +780,7 @@ func TestDialRetriesAfterRemoteGoAway(t *testing.T) {
 			go func(raw net.Conn) {
 				conn, err := tw.Server(raw, tw.ServerConfig{
 					TicketKey: key, Cover: cover, Replay: replay,
+					StartShaping: model, StartMode: mode,
 				})
 				if err != nil {
 					raw.Close()
@@ -779,13 +806,14 @@ func TestDialRetriesAfterRemoteGoAway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := NewOutbound(context.Background(), nil, log.NewNOPFactory().Logger(), "t",
+	created, err := newOutbound(context.Background(), nil, log.NewNOPFactory().Logger(), "t",
 		option.TwiddleOutboundOptions{
 			ServerOptions: boxoption.ServerOptions{Server: host, ServerPort: uint16(port)},
 			Ticket:        base64.StdEncoding.EncodeToString(credential.Ticket),
 			PSK:           hex.EncodeToString(credential.PSK[:]),
 			CoverSNI:      cover.Host,
 			HelloPool:     testPool(t),
+			StartShaping:  startShaping,
 		})
 	if err != nil {
 		t.Fatal(err)
@@ -1520,4 +1548,36 @@ func TestStartShapingOption(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTwiddle2RegistersItsOwnConstructors builds twiddle2 through the
+// registries a box uses, so a registration pointing at twiddle's constructors
+// would fail here.
+func TestTwiddle2RegistersItsOwnConstructors(t *testing.T) {
+	ctx := context.Background()
+	logger := log.NewNOPFactory().Logger()
+	key, ticket, psk := creds(t)
+	inbounds := inbound.NewRegistry()
+	RegisterInbound(inbounds)
+	outbounds := outbound.NewRegistry()
+	RegisterOutbound(outbounds)
+
+	ib, err := inbounds.Create(ctx, &echoRouter{}, logger, "in", constant.TypeTwiddle2,
+		&option.TwiddleInboundOptions{TicketKey: key, MasqueradeUpstream: "www.cloudflare.com:443", StartShaping: "sizes"})
+	require.NoError(t, err)
+	defer ib.Close()
+	require.Equal(t, constant.TypeTwiddle2, ib.Type())
+	require.Equal(t, tw.StartSizes, ib.(*Inbound).cfg.StartMode)
+	require.NotNil(t, ib.(*Inbound).cfg.StartShaping)
+
+	ob, err := outbounds.CreateOutbound(ctx, nil, logger, "out", constant.TypeTwiddle2,
+		&option.TwiddleOutboundOptions{
+			ServerOptions: boxoption.ServerOptions{Server: "127.0.0.1", ServerPort: 1},
+			Ticket:        ticket, PSK: psk, CoverSNI: "www.cloudflare.com",
+		})
+	require.NoError(t, err)
+	defer ob.(*Outbound).Close()
+	require.Equal(t, constant.TypeTwiddle2, ob.Type())
+	require.Equal(t, tw.StartSchedule, ob.(*Outbound).cfg.StartMode)
+	require.NotNil(t, ob.(*Outbound).cfg.StartShaping)
 }
