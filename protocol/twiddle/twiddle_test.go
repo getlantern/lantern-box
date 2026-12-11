@@ -1475,11 +1475,12 @@ func TestStartShapingOption(t *testing.T) {
 		name        string
 		mode        string
 		v1, v2Error bool
+		v2Mode      tw.StartMode
 	}{
-		{"unset", "", false, false},
-		{"sizes", "sizes", true, false},
-		{"schedule", "schedule", true, false},
-		{"unknown", "lockstep", true, true},
+		{"unset", "", false, false, tw.StartSchedule},
+		{"sizes", "sizes", true, false, tw.StartSizes},
+		{"schedule", "schedule", true, false, tw.StartSchedule},
+		{"unknown", "lockstep", true, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in.StartShaping, out.StartShaping = tc.mode, tc.mode
@@ -1494,21 +1495,27 @@ func TestStartShapingOption(t *testing.T) {
 			ib, err := NewInbound(ctx, &echoRouter{}, logger, "in", in)
 			check(err, tc.v1)
 			if err == nil {
+				require.Nil(t, ib.(*Inbound).cfg.StartShaping, "twiddle must not shape")
 				ib.Close()
 			}
 			ob, err := NewOutbound(ctx, nil, logger, "out", out)
 			check(err, tc.v1)
 			if err == nil {
+				require.Nil(t, ob.(*Outbound).cfg.StartShaping, "twiddle must not shape")
 				ob.(*Outbound).Close()
 			}
 			ib, err = NewInbound2(ctx, &echoRouter{}, logger, "in", in)
 			check(err, tc.v2Error)
 			if err == nil {
+				require.NotNil(t, ib.(*Inbound).cfg.StartShaping)
+				require.Equal(t, tc.v2Mode, ib.(*Inbound).cfg.StartMode)
 				ib.Close()
 			}
 			ob, err = NewOutbound2(ctx, nil, logger, "out", out)
 			check(err, tc.v2Error)
 			if err == nil {
+				require.NotNil(t, ob.(*Outbound).cfg.StartShaping)
+				require.Equal(t, tc.v2Mode, ob.(*Outbound).cfg.StartMode)
 				ob.(*Outbound).Close()
 			}
 		})
