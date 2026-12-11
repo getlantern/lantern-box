@@ -1549,7 +1549,7 @@ func TestStartShapingOption(t *testing.T) {
 				require.Equal(t, tc.v2Mode, ob.(*Outbound).cfg.StartMode)
 				wantHint := time.Duration(0)
 				if tc.v2Mode == tw.StartSchedule {
-					wantHint = 5 * time.Second
+					wantHint = 10 * time.Second
 				}
 				require.Equal(t, wantHint, ob.(*Outbound).ProbeTimeoutHint(), "only schedule mode takes turns")
 				ob.(*Outbound).Close()
