@@ -100,9 +100,10 @@ func (s *state) spend(digest string) {
 	}
 }
 
-// updateState applies update to the state file at path, replacing the file
-// atomically. It also retires progress per progressRetention and keeps only the
-// most recent spent tokens. A file it cannot read is left alone.
+// updateState applies update to the state file at path, then applies the
+// state's retention. The result goes to a synced temporary file that replaces
+// the file, durably before updateState returns where the platform allows. An
+// existing file it cannot read or decode is left alone.
 func updateState(path string, update func(*state)) error {
 	stateMu.Lock()
 	defer stateMu.Unlock()
@@ -135,11 +136,7 @@ func updateState(path string, update func(*state)) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(temp.Name(), path); err != nil {
-		return err
-	}
-	syncDir(filepath.Dir(path))
-	return nil
+	return replaceFile(temp.Name(), path)
 }
 
 // retire applies progressRetention and keeps only the most recent spent tokens.
@@ -154,15 +151,6 @@ func (s *state) retire() {
 		}
 	}
 	s.Spent = s.Spent[max(0, len(s.Spent)-maxRecordedTokens):]
-}
-
-// syncDir makes a rename in dir durable where the platform allows; Windows
-// cannot sync a directory.
-func syncDir(dir string) {
-	if handle, err := os.Open(dir); err == nil {
-		_ = handle.Sync()
-		handle.Close()
-	}
 }
 
 func tempPrefix(path string) string {

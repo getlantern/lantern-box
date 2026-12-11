@@ -77,8 +77,8 @@ func (s *Service) runWindow(
 		}
 		return WindowReport{}, fmt.Errorf("%w: window %d: %w", errUnattestedWindow, challenge.WindowIndex, err)
 	}
-	// Under the window's deadline, a target slow to start would fail the
-	// assignment rather than pad the window.
+	// Targets start under the assignment's deadline, not the window's: one
+	// slow to start then pads the window instead of failing the assignment.
 	candidate, control, release, err := targets(ctx)
 	defer func() {
 		releaseErr := release()
