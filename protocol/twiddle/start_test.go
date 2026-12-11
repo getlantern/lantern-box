@@ -6,8 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	mrand "math/rand/v2"
 	"net"
+	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +21,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 
 	tw "github.com/getlantern/twiddle"
-	"github.com/getlantern/twiddle/shapingmodel"
 
 	lAdapter "github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/constant"
@@ -65,50 +68,104 @@ func TestStartPlanIsPinned(t *testing.T) {
 // A probe's dial on a new schedule-mode tunnel returns only once the start
 // schedule has ended, so the probe's request does not wait for its turns, and
 // its timing counts none of them. A dial that is not a probe does not wait.
+//
+// The server holds the schedule open: once it has sent the record carrying
+// the credential, which is all the client's dial needs, its writes wait until
+// the test releases them, so the client's schedule cannot end before then.
 func TestProbeDialWaitsForTheStartSchedule(t *testing.T) {
-	model, err := shapingmodel.Default()
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, probe := range []bool{true, false} {
 		t.Run(map[bool]string{true: "probe", false: "traffic"}[probe], func(t *testing.T) {
-			// A schedule can end before a dial that did not wait for it
-			// returns, so a probe is tried more than once.
-			for range map[bool]int{true: 3, false: 1}[probe] {
-				probeDialOnce(t, model, probe)
+			hold := newHeldWrites()
+			outbound := scheduleOutbound(t, heldModel, hold)
+			outbound.cfg.StartShaping = heldModel
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if probe {
+				ctx = lAdapter.ContextWithProbe(ctx)
+				time.AfterFunc(200*time.Millisecond, hold.release)
+			} else {
+				defer hold.release()
+			}
+			stream, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			done, stop := context.WithCancel(context.Background())
+			stop()
+			ended := outbound.conn.WaitStart(done) == nil
+			switch {
+			case probe && !hold.released():
+				t.Fatal("a probe's dial returned while the server held the schedule")
+			case probe && !ended:
+				t.Fatal("a probe's dial returned during the start schedule")
+			case !probe && ended:
+				t.Fatal("a dial that is not a probe waited for the start schedule")
 			}
 		})
 	}
 }
 
-// probeDialOnce dials a new schedule-mode tunnel, as a probe or not, and
-// checks whether the dial waited for the start schedule.
-func probeDialOnce(t *testing.T, model tw.StartModel, probe bool) {
-	outbound := scheduleOutbound(t, model)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if probe {
-		ctx = lAdapter.ContextWithProbe(ctx)
+// heldModel's schedule has the server send the whole credential in its first
+// record, after the client's first packet, then take many more turns.
+var heldModel = func() fixedSchedule {
+	m := fixedSchedule{100, -1000}
+	for range 10 {
+		m = append(m, 100, -200)
 	}
-	stream, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
-	if err != nil {
-		t.Fatal(err)
+	return m
+}()
+
+// fixedSchedule is a StartModel whose schedule is always itself.
+type fixedSchedule []int
+
+func (m fixedSchedule) Schedule(*mrand.Rand, int, bool) []int { return slices.Clone(m) }
+func (m fixedSchedule) Next(*mrand.Rand, int, int, bool) int  { return 0 }
+
+// heldWrites holds a server's writes once it has sent the opening and one
+// record more, until release.
+type heldWrites struct {
+	armed    atomic.Bool
+	allowed  atomic.Int32
+	free     chan struct{}
+	freeOnce sync.Once
+}
+
+func newHeldWrites() *heldWrites { return &heldWrites{free: make(chan struct{})} }
+
+// arm lets one more write through, the record carrying the credential, and
+// holds the rest.
+func (h *heldWrites) arm() {
+	h.allowed.Store(1)
+	h.armed.Store(true)
+}
+
+func (h *heldWrites) release() { h.freeOnce.Do(func() { close(h.free) }) }
+
+func (h *heldWrites) released() bool {
+	select {
+	case <-h.free:
+		return true
+	default:
+		return false
 	}
-	defer stream.Close()
-	done, stop := context.WithCancel(context.Background())
-	stop()
-	ended := outbound.conn.WaitStart(done) == nil
-	if probe && !ended {
-		t.Fatal("a probe's dial returned during the start schedule")
+}
+
+type heldConn struct {
+	net.Conn
+	h *heldWrites
+}
+
+func (c heldConn) Write(b []byte) (int, error) {
+	if c.h.armed.Load() && c.h.allowed.Add(-1) < 0 {
+		<-c.h.free
 	}
-	if !probe && ended {
-		t.Skip("the schedule ended before the dial returned, so this shows nothing")
-	}
+	return c.Conn.Write(b)
 }
 
 // scheduleOutbound is a schedule-mode twiddle2 outbound with a server that
 // accepts its tunnel and reads each stream's destination.
-func scheduleOutbound(t *testing.T, model tw.StartModel) *Outbound {
+func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites) *Outbound {
 	t.Helper()
 	cover, err := tw.CoverFor("www.cloudflare.com")
 	if err != nil {
@@ -132,6 +189,9 @@ func scheduleOutbound(t *testing.T, model tw.StartModel) *Outbound {
 		if err != nil {
 			return
 		}
+		if hold != nil {
+			raw = heldConn{raw, hold}
+		}
 		conn, err := tw.Server(raw, tw.ServerConfig{
 			TicketKey: key, Cover: cover, Replay: tw.NewReplayCache(8, 0),
 			StartShaping: model, StartMode: tw.StartSchedule,
@@ -139,6 +199,9 @@ func scheduleOutbound(t *testing.T, model tw.StartModel) *Outbound {
 		if err != nil {
 			raw.Close()
 			return
+		}
+		if hold != nil {
+			hold.arm()
 		}
 		session, err := yamux.Server(conn, muxConfig())
 		if err != nil {
