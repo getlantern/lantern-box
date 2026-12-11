@@ -397,7 +397,7 @@ func TestEgressHarness(t *testing.T) {
 	obs := make([]*Outbound, sessions)
 	for i := range obs {
 		obs[i] = newOutbound()
-		if _, err := obs[i].ensureSession(ctx); err != nil {
+		if _, _, err := obs[i].ensureSession(ctx); err != nil {
 			t.Fatalf("session %d: %v", i, err)
 		}
 	}

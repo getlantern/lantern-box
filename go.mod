@@ -56,7 +56,7 @@ require (
 	github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395
 	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
 	github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e
-	github.com/getlantern/twiddle v0.0.0-20261211123905-415b85469c41
+	github.com/getlantern/twiddle v0.0.0-20261211202717-f9af97524ae6
 	github.com/gobwas/ws v1.4.0
 	github.com/gofrs/flock v0.13.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7

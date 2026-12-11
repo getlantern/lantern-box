@@ -27,6 +27,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/uot"
 
+	lAdapter "github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
 	tw "github.com/getlantern/twiddle"
@@ -51,6 +52,8 @@ type Outbound struct {
 
 	sessMu sync.Mutex
 	sess   *yamux.Session
+	// conn is the twiddle connection sess runs on.
+	conn   *tw.Conn
 	closed bool
 	// draining holds sessions retired without closing, on the GO_AWAY path.
 	// They are unreferenced once o.sess moves on, so without this Close could
@@ -180,12 +183,13 @@ func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogge
 	return o, nil
 }
 
-// scheduleProbeTimeout is twiddle2's probe timeout in schedule mode, whose
-// turns on the first packets after the opening cost a probe that opens a new
-// tunnel about four extra round trips: at Iran's 300ms, over a second more
-// than twiddle needs. With the default a route twiddle passes would fail
-// twiddle2, skewing the bandit's comparison.
-const scheduleProbeTimeout = 5 * time.Second
+// scheduleProbeTimeout is twiddle2's probe timeout in schedule mode. A probe
+// that opens a new tunnel waits for the start schedule before its request
+// (dialTunnel), and the schedule's turns cost about four extra round trips
+// on top of the opening's: at 600ms, the slow end of the paths twiddle2 is
+// for, the dial alone can take several seconds. With less a route twiddle
+// passes would fail twiddle2, skewing the bandit's comparison.
+const scheduleProbeTimeout = 10 * time.Second
 
 // ProbeTimeoutHint gives autoselect groups scheduleProbeTimeout for an
 // outbound in schedule mode, and 0, the type's default, otherwise: sizes mode
@@ -218,9 +222,18 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 func (o *Outbound) dialTunnel(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
 	var openErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		sess, err := o.ensureSession(ctx)
+		sess, conn, err := o.ensureSession(ctx)
 		if err != nil {
 			return nil, err
+		}
+		// A probe times its request, which during twiddle2's start schedule
+		// waits for the schedule's turns: on a new tunnel it would count
+		// several round trips twiddle's never does. It waits for the schedule
+		// here instead, as part of the dial.
+		if lAdapter.IsProbe(ctx) {
+			if err := conn.WaitStart(ctx); err != nil {
+				return nil, fmt.Errorf("twiddle: start schedule: %w", err)
+			}
 		}
 		stream, err := sess.Open()
 		if err != nil {
@@ -249,29 +262,29 @@ func (o *Outbound) dialTunnel(ctx context.Context, destination M.Socksaddr) (net
 	return nil, fmt.Errorf("twiddle: open stream after replacing session: %w", openErr)
 }
 
-func (o *Outbound) ensureSession(ctx context.Context) (*yamux.Session, error) {
+func (o *Outbound) ensureSession(ctx context.Context) (*yamux.Session, *tw.Conn, error) {
 	o.sessMu.Lock()
 	defer o.sessMu.Unlock()
 	// Close nils the session, so without this a dial arriving afterwards would
 	// read that as "no tunnel yet" and build a fresh one -- an outbound that
 	// quietly resurrects itself, holding a connection nothing will ever close.
 	if o.closed {
-		return nil, net.ErrClosed
+		return nil, nil, net.ErrClosed
 	}
 	if o.sess != nil && !o.sess.IsClosed() {
-		return o.sess, nil
+		return o.sess, o.conn, nil
 	}
 	o.logger.TraceContext(ctx, "opening twiddle tunnel to ", o.server, ":", o.port)
 
 	cred := o.takeCredential()
 	if cred == nil {
-		return nil, fmt.Errorf("twiddle: no unused ticket; refusing to reuse")
+		return nil, nil, fmt.Errorf("twiddle: no unused ticket; refusing to reuse")
 	}
 
 	raw, err := o.dialer.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(o.server, o.port))
 	if err != nil {
 		o.putCredential(cred)
-		return nil, fmt.Errorf("twiddle: TCP dial failed: %w", err)
+		return nil, nil, fmt.Errorf("twiddle: TCP dial failed: %w", err)
 	}
 	raw.SetDeadline(time.Now().Add(o.timeout))
 
@@ -280,20 +293,20 @@ func (o *Outbound) ensureSession(ctx context.Context) (*yamux.Session, error) {
 	conn, next, err := tw.Client(raw, cfg)
 	if err != nil {
 		raw.Close()
-		return nil, fmt.Errorf("twiddle: opening failed: %w", err)
+		return nil, nil, fmt.Errorf("twiddle: opening failed: %w", err)
 	}
 	raw.SetDeadline(time.Time{})
 	if next != nil {
 		o.putCredential(next)
 	}
 
-	sess, err := yamux.Client(newMuxConn(conn), muxConfig())
+	sess, err := yamux.Client(newMuxConn(conn, raw), muxConfig())
 	if err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("twiddle: mux: %w", err)
+		return nil, nil, fmt.Errorf("twiddle: mux: %w", err)
 	}
-	o.sess = sess
-	return sess, nil
+	o.sess, o.conn = sess, conn
+	return sess, conn, nil
 }
 
 // uotDialer carries UoT's inner dial without routing it back through Outbound.
@@ -327,15 +340,19 @@ func (d *uotDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (
 // dialTunnel for why that is not always wanted.
 func (o *Outbound) retireSession(sess *yamux.Session, closeIt bool) {
 	o.sessMu.Lock()
-	defer o.sessMu.Unlock()
 	if o.sess != sess {
+		o.sessMu.Unlock()
 		return
 	}
-	o.sess = nil
+	o.sess, o.conn = nil, nil
 	if closeIt {
+		o.sessMu.Unlock()
+		// Outside the lock: a close can wait up to socketCloseGrace, and
+		// dials must not wait behind it.
 		sess.Close()
 		return
 	}
+	defer o.sessMu.Unlock()
 	if o.draining == nil {
 		o.draining = make(map[*yamux.Session]struct{})
 	}
@@ -397,18 +414,32 @@ func (o *Outbound) Network() []string { return []string{N.NetworkTCP, N.NetworkU
 
 func (o *Outbound) Close() error {
 	o.sessMu.Lock()
-	defer o.sessMu.Unlock()
 	o.closed = true
-	var err error
-	if o.sess != nil {
-		err = o.sess.Close()
-		o.sess = nil
-	}
+	live := o.sess
+	o.sess, o.conn = nil, nil
 	// Sessions left to drain are still ours to tear down: shutdown is the point
 	// at which "let the peer finish" stops being the right trade.
+	draining := make([]*yamux.Session, 0, len(o.draining))
 	for sess := range o.draining {
-		sess.Close()
+		draining = append(draining, sess)
 		delete(o.draining, sess)
 	}
+	o.sessMu.Unlock()
+
+	// Each close can wait up to socketCloseGrace, so they run together, and
+	// outside the lock.
+	var wg sync.WaitGroup
+	for _, sess := range draining {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sess.Close()
+		}()
+	}
+	var err error
+	if live != nil {
+		err = live.Close()
+	}
+	wg.Wait()
 	return err
 }

@@ -146,7 +146,7 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	}
 	peeked.release()
 
-	sess, err := yamux.Server(newServerMuxConn(tconn, serverIdleTimeout), serverMuxConfig())
+	sess, err := yamux.Server(newServerMuxConn(tconn, serverIdleTimeout, conn), serverMuxConfig())
 	if err != nil {
 		N.CloseOnHandshakeFailure(tconn, onClose, err)
 		return

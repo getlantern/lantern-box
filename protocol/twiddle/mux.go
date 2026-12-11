@@ -50,6 +50,18 @@ const serverIdleTimeout = 90 * time.Second
 // connections are released. A var so tests can shorten it.
 var closeGrace = 5 * time.Second
 
+// socketCloseGrace bounds how long closing a session may wait in twiddle's
+// Close: past it the socket under the twiddle conn is closed. Twiddle2's Close
+// waits for what a start schedule left queued, which the write deadline does
+// not reach, and twiddle gives up on that flush only once it stalls for half a
+// minute or more, so a peer that reads slowly or not at all could otherwise
+// hold the close for minutes. Twiddle's other waits in Close are at most 5s
+// for the schedule to end and 5s for its close_notify, so a close that does no
+// flush is never cut. One that does may be: then the socket can close during
+// the flush or the close_notify, leaving a peer a truncated record, which is
+// the price of a bounded close. A var so tests can shorten it.
+var socketCloseGrace = 15 * time.Second
+
 // idleSlack is the fraction of the idle timeout by which the read deadline
 // may lag: Read pushes the deadline forward only once it is at least
 // idle/idleSlack old, so a busy session does not reset a timer on every read.
@@ -127,6 +139,10 @@ type muxConn struct {
 	// egress conn for Close. Set at construction and never changed, so Read
 	// and Close, which run on different goroutines, both read it freely.
 	idle time.Duration
+	// raw is the socket under Conn, which Close closes once socketCloseGrace
+	// is up if Conn's own Close has not returned by then. Nil leaves Close
+	// unbounded but for the egress's write deadline.
+	raw net.Conn
 	// extended is when the read deadline was last pushed forward, and
 	// unbounded records that the conn refused one. Only Read touches them,
 	// and yamux's receive loop is the conn's only reader.
@@ -134,12 +150,13 @@ type muxConn struct {
 	unbounded bool
 }
 
-func newMuxConn(c buffersConn) *muxConn { return &muxConn{Conn: c, tw: c} }
+// newMuxConn wraps c for yamux. raw is the socket under c, for Close.
+func newMuxConn(c buffersConn, raw net.Conn) *muxConn { return &muxConn{Conn: c, tw: c, raw: raw} }
 
 // newServerMuxConn is newMuxConn for the egress: a peer silent for idle is
-// dropped.
-func newServerMuxConn(c buffersConn, idle time.Duration) *muxConn {
-	return &muxConn{Conn: c, tw: c, idle: idle}
+// dropped. raw is the socket under c, for Close.
+func newServerMuxConn(c buffersConn, idle time.Duration, raw net.Conn) *muxConn {
+	return &muxConn{Conn: c, tw: c, idle: idle, raw: raw}
 }
 
 func (c *muxConn) Read(b []byte) (int, error) {
@@ -157,11 +174,15 @@ func (c *muxConn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
-// Close bounds how long an egress session's close may wait on a write: see
-// closeGrace.
+// Close bounds how long an egress session's close may wait on a write, and
+// any session's close in twiddle's Close: see closeGrace and socketCloseGrace.
 func (c *muxConn) Close() error {
 	if c.idle > 0 {
 		_ = c.Conn.SetWriteDeadline(time.Now().Add(closeGrace))
+	}
+	if c.raw != nil {
+		t := time.AfterFunc(socketCloseGrace, func() { c.raw.Close() })
+		defer t.Stop()
 	}
 	return c.Conn.Close()
 }

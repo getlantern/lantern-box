@@ -48,7 +48,7 @@ func TestMuxConnSendsADataFrameInOneWrite(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 	log := &writeLog{Conn: a}
-	c := newMuxConn(log)
+	c := newMuxConn(log, nil)
 	go io.Copy(io.Discard, b)
 
 	n, err := c.Write(header(yamuxTypeData, 5))
@@ -79,7 +79,7 @@ func TestMuxConnSendsADataFrameInOneWrite(t *testing.T) {
 func TestYamuxOverMuxConnNeverSendsABareDataHeader(t *testing.T) {
 	ca, cb := net.Pipe()
 	log := &writeLog{Conn: ca}
-	client, err := yamux.Client(newMuxConn(log), muxConfig())
+	client, err := yamux.Client(newMuxConn(log, nil), muxConfig())
 	require.NoError(t, err)
 	defer client.Close()
 	server, err := yamux.Server(cb, muxConfig())
@@ -124,7 +124,7 @@ func TestYamuxOverMuxConnNeverSendsABareDataHeader(t *testing.T) {
 func serverOverPipe(t *testing.T, idle time.Duration, client *yamux.Config) (server, cli *yamux.Session) {
 	t.Helper()
 	a, b := net.Pipe()
-	server, err := yamux.Server(newServerMuxConn(&writeLog{Conn: a}, idle), serverMuxConfig())
+	server, err := yamux.Server(newServerMuxConn(&writeLog{Conn: a}, idle, nil), serverMuxConfig())
 	require.NoError(t, err)
 	t.Cleanup(func() { server.Close() })
 	cli, err = yamux.Client(b, client)
@@ -184,7 +184,7 @@ func TestServerReleasesAVanishedClientWithDataQueued(t *testing.T) {
 	require.NoError(t, err)
 	conn, err := tw.NewConn(a, sess, false, tw.BrowsingShaper(true))
 	require.NoError(t, err)
-	server, err := yamux.Server(newServerMuxConn(conn, 200*time.Millisecond), serverMuxConfig())
+	server, err := yamux.Server(newServerMuxConn(conn, 200*time.Millisecond, nil), serverMuxConfig())
 	require.NoError(t, err)
 
 	// Opening a stream writes to the pipe, which nobody reads: the send loop
@@ -223,7 +223,7 @@ func TestServerMuxConnWorksWithoutReadDeadlines(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
 	conn := &noDeadlineConn{writeLog: &writeLog{Conn: a}}
-	c := newServerMuxConn(conn, time.Second)
+	c := newServerMuxConn(conn, time.Second, nil)
 	go b.Write([]byte("hello"))
 	buf := make([]byte, 5)
 	n, err := c.Read(buf)
@@ -235,4 +235,116 @@ func TestServerMuxConnWorksWithoutReadDeadlines(t *testing.T) {
 	require.NoError(t, c.Close())
 	require.Error(t, <-read)
 	require.True(t, conn.writeDeadline.Load(), "close must still bound its writes on a conn without read deadlines")
+}
+
+// closeHeldConn's Close waits until its socket is closed, as twiddle2's does
+// behind what a start schedule left queued for a peer that stopped reading.
+type closeHeldConn struct {
+	*writeLog
+	socketClosed chan struct{}
+}
+
+func (c *closeHeldConn) Close() error {
+	<-c.socketClosed
+	return c.writeLog.Close()
+}
+
+// socketConn is the socket under closeHeldConn.
+type socketConn struct {
+	net.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (s *socketConn) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return s.Conn.Close()
+}
+
+// TestCloseClosesTheSocketAfterTheGrace: a twiddle conn whose Close waits
+// longer than socketCloseGrace, which no deadline reaches, still releases the
+// session by then, because the socket under it is closed, and not before: the
+// grace is twiddle's own to use. Both ends' mux conns do it.
+func TestCloseClosesTheSocketAfterTheGrace(t *testing.T) {
+	defer func(g time.Duration) { socketCloseGrace = g }(socketCloseGrace)
+	socketCloseGrace = 200 * time.Millisecond
+	for _, side := range []string{"client", "server"} {
+		t.Run(side, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer b.Close()
+			socket := &socketConn{Conn: a, closed: make(chan struct{})}
+			conn := &closeHeldConn{writeLog: &writeLog{Conn: a}, socketClosed: socket.closed}
+			c := newMuxConn(conn, socket)
+			if side == "server" {
+				c = newServerMuxConn(conn, time.Second, socket)
+			}
+			start := time.Now()
+			closed := make(chan struct{})
+			go func() { c.Close(); close(closed) }()
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Close waited past socketCloseGrace on a twiddle conn that would not close")
+			}
+			if waited := time.Since(start); waited < socketCloseGrace {
+				t.Fatalf("the socket was closed after %v, inside the grace", waited)
+			}
+		})
+	}
+}
+
+// TestPromptCloseLeavesTheSocket: a Close that returns in time leaves the
+// socket to twiddle, which closes it after its close_notify.
+func TestPromptCloseLeavesTheSocket(t *testing.T) {
+	defer func(g time.Duration) { socketCloseGrace = g }(socketCloseGrace)
+	socketCloseGrace = 100 * time.Millisecond
+	a, b := net.Pipe()
+	defer b.Close()
+	socket := &socketConn{Conn: a, closed: make(chan struct{})}
+	c := newServerMuxConn(&writeLog{Conn: a}, time.Second, socket)
+	require.NoError(t, c.Close())
+	time.Sleep(3 * socketCloseGrace)
+	select {
+	case <-socket.closed:
+		t.Fatal("the socket was closed after a Close that returned in time")
+	default:
+	}
+}
+
+// TestSlowCloseLeavesTheOutboundFree: closing a session can wait up to
+// socketCloseGrace, and neither retiring it nor closing the outbound holds
+// the session lock meanwhile, so dials do not wait behind it.
+func TestSlowCloseLeavesTheOutboundFree(t *testing.T) {
+	for _, how := range []string{"retire", "close"} {
+		t.Run(how, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer b.Close()
+			socket := &socketConn{Conn: a, closed: make(chan struct{})}
+			defer socket.Close()
+			conn := &closeHeldConn{writeLog: &writeLog{Conn: a}, socketClosed: socket.closed}
+			sess, err := yamux.Client(newMuxConn(conn, nil), muxConfig())
+			require.NoError(t, err)
+			o := &Outbound{sess: sess}
+			go func() {
+				if how == "retire" {
+					o.retireSession(sess, true)
+				} else {
+					o.Close()
+				}
+			}()
+			select {
+			case <-sess.CloseChan():
+			case <-time.After(5 * time.Second):
+				t.Fatal("the session never started closing")
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for !o.sessMu.TryLock() {
+				if time.Now().After(deadline) {
+					t.Fatal("the session lock was held while the session closed")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			o.sessMu.Unlock()
+		})
+	}
 }
