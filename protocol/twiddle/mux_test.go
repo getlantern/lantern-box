@@ -124,7 +124,7 @@ func TestYamuxOverMuxConnNeverSendsABareDataHeader(t *testing.T) {
 func serverOverPipe(t *testing.T, idle time.Duration, client *yamux.Config) (server, cli *yamux.Session) {
 	t.Helper()
 	a, b := net.Pipe()
-	server, err := yamux.Server(newServerMuxConn(&writeLog{Conn: a}, idle), serverMuxConfig())
+	server, err := yamux.Server(newServerMuxConn(&writeLog{Conn: a}, idle, nil), serverMuxConfig())
 	require.NoError(t, err)
 	t.Cleanup(func() { server.Close() })
 	cli, err = yamux.Client(b, client)
@@ -184,7 +184,7 @@ func TestServerReleasesAVanishedClientWithDataQueued(t *testing.T) {
 	require.NoError(t, err)
 	conn, err := tw.NewConn(a, sess, false, tw.BrowsingShaper(true))
 	require.NoError(t, err)
-	server, err := yamux.Server(newServerMuxConn(conn, 200*time.Millisecond), serverMuxConfig())
+	server, err := yamux.Server(newServerMuxConn(conn, 200*time.Millisecond, nil), serverMuxConfig())
 	require.NoError(t, err)
 
 	// Opening a stream writes to the pipe, which nobody reads: the send loop
@@ -223,7 +223,7 @@ func TestServerMuxConnWorksWithoutReadDeadlines(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
 	conn := &noDeadlineConn{writeLog: &writeLog{Conn: a}}
-	c := newServerMuxConn(conn, time.Second)
+	c := newServerMuxConn(conn, time.Second, nil)
 	go b.Write([]byte("hello"))
 	buf := make([]byte, 5)
 	n, err := c.Read(buf)
@@ -235,4 +235,50 @@ func TestServerMuxConnWorksWithoutReadDeadlines(t *testing.T) {
 	require.NoError(t, c.Close())
 	require.Error(t, <-read)
 	require.True(t, conn.writeDeadline.Load(), "close must still bound its writes on a conn without read deadlines")
+}
+
+// closeHeldConn's Close waits until its socket is closed, as twiddle2's does
+// behind what a start schedule left queued for a peer that stopped reading.
+type closeHeldConn struct {
+	*writeLog
+	socketClosed chan struct{}
+}
+
+func (c *closeHeldConn) Close() error {
+	<-c.socketClosed
+	return c.writeLog.Close()
+}
+
+// socketConn is the socket under closeHeldConn.
+type socketConn struct {
+	net.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (s *socketConn) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return s.Conn.Close()
+}
+
+// TestServerCloseClosesTheSocketAfterTheGrace: a twiddle conn whose Close
+// waits longer than closeGrace, which the write deadline does not reach, still
+// releases the egress session by then, because the socket under it is closed.
+func TestServerCloseClosesTheSocketAfterTheGrace(t *testing.T) {
+	defer func(g time.Duration) { closeGrace = g }(closeGrace)
+	closeGrace = 100 * time.Millisecond
+
+	a, b := net.Pipe()
+	defer b.Close()
+	socket := &socketConn{Conn: a, closed: make(chan struct{})}
+	conn := &closeHeldConn{writeLog: &writeLog{Conn: a}, socketClosed: socket.closed}
+	c := newServerMuxConn(conn, time.Second, socket)
+
+	closed := make(chan struct{})
+	go func() { c.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited past closeGrace on a twiddle conn that would not close")
+	}
 }

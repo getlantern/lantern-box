@@ -47,7 +47,9 @@ const serverIdleTimeout = 90 * time.Second
 // blocked in a socket write that will not finish for many minutes, and
 // twiddle's Close, which sends a close_notify, waits behind it. A write
 // deadline makes both fail so the session, its streams and their upstream
-// connections are released. A var so tests can shorten it.
+// connections are released. Twiddle2's Close also waits for what a start
+// schedule left queued, which the deadline does not bound, so once the grace
+// is up the socket itself is closed. A var so tests can shorten it.
 var closeGrace = 5 * time.Second
 
 // idleSlack is the fraction of the idle timeout by which the read deadline
@@ -127,6 +129,10 @@ type muxConn struct {
 	// egress conn for Close. Set at construction and never changed, so Read
 	// and Close, which run on different goroutines, both read it freely.
 	idle time.Duration
+	// raw is the egress's socket, under Conn, which Close closes once
+	// closeGrace is up if Conn's own Close has not returned by then. Nil
+	// leaves Close to the write deadline alone.
+	raw net.Conn
 	// extended is when the read deadline was last pushed forward, and
 	// unbounded records that the conn refused one. Only Read touches them,
 	// and yamux's receive loop is the conn's only reader.
@@ -137,9 +143,9 @@ type muxConn struct {
 func newMuxConn(c buffersConn) *muxConn { return &muxConn{Conn: c, tw: c} }
 
 // newServerMuxConn is newMuxConn for the egress: a peer silent for idle is
-// dropped.
-func newServerMuxConn(c buffersConn, idle time.Duration) *muxConn {
-	return &muxConn{Conn: c, tw: c, idle: idle}
+// dropped. raw is the socket under c, for Close.
+func newServerMuxConn(c buffersConn, idle time.Duration, raw net.Conn) *muxConn {
+	return &muxConn{Conn: c, tw: c, idle: idle, raw: raw}
 }
 
 func (c *muxConn) Read(b []byte) (int, error) {
@@ -162,6 +168,13 @@ func (c *muxConn) Read(b []byte) (int, error) {
 func (c *muxConn) Close() error {
 	if c.idle > 0 {
 		_ = c.Conn.SetWriteDeadline(time.Now().Add(closeGrace))
+		if c.raw != nil {
+			// Twiddle2's Close waits for what a start schedule left queued,
+			// which a peer that stopped reading can hold for minutes; the
+			// deadline above does not reach that wait.
+			t := time.AfterFunc(closeGrace, func() { c.raw.Close() })
+			defer t.Stop()
+		}
 	}
 	return c.Conn.Close()
 }
