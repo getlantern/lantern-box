@@ -16,7 +16,8 @@ const startScheduleDigest = "da65c32a5cf7583633fe6056a2835d593c20fdc0a159d1fa164
 
 // TestStartScheduleIsPinned fails when a twiddle update changes the
 // schedules the model draws for twiddle2: clients already deployed would draw
-// the old ones, and every connection between the two would fail. Such an
+// the old ones, and connections between the two whose seeds draw differently
+// would fail, which looks intermittent since each connection has its own seed. Such an
 // update needs a new type (see startModel), not a new digest. It samples the
 // model, one schedule for each of 64 seeds, so a change only to transitions
 // those schedules never take can slip past it; and twiddle does not export

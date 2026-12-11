@@ -831,6 +831,7 @@ func testDialRetriesAfterRemoteGoAway(t *testing.T, model tw.StartModel, mode tw
 	if err != nil {
 		t.Fatal(err)
 	}
+	firstServerStream.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := readDestination(firstServerStream); err != nil {
 		t.Fatal(err)
 	}
@@ -856,6 +857,7 @@ func testDialRetriesAfterRemoteGoAway(t *testing.T, model tw.StartModel, mode tw
 		t.Fatal(err)
 	}
 	defer secondServerStream.Close()
+	secondServerStream.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if got, err := readDestination(secondServerStream); err != nil {
 		t.Fatal(err)
 	} else if got != "example.org:443" {
