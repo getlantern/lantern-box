@@ -340,15 +340,19 @@ func (d *uotDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (
 // dialTunnel for why that is not always wanted.
 func (o *Outbound) retireSession(sess *yamux.Session, closeIt bool) {
 	o.sessMu.Lock()
-	defer o.sessMu.Unlock()
 	if o.sess != sess {
+		o.sessMu.Unlock()
 		return
 	}
 	o.sess, o.conn = nil, nil
 	if closeIt {
+		o.sessMu.Unlock()
+		// Outside the lock: a close can wait up to socketCloseGrace, and
+		// dials must not wait behind it.
 		sess.Close()
 		return
 	}
+	defer o.sessMu.Unlock()
 	if o.draining == nil {
 		o.draining = make(map[*yamux.Session]struct{})
 	}
@@ -410,18 +414,32 @@ func (o *Outbound) Network() []string { return []string{N.NetworkTCP, N.NetworkU
 
 func (o *Outbound) Close() error {
 	o.sessMu.Lock()
-	defer o.sessMu.Unlock()
 	o.closed = true
-	var err error
-	if o.sess != nil {
-		err = o.sess.Close()
-		o.sess, o.conn = nil, nil
-	}
+	live := o.sess
+	o.sess, o.conn = nil, nil
 	// Sessions left to drain are still ours to tear down: shutdown is the point
 	// at which "let the peer finish" stops being the right trade.
+	draining := make([]*yamux.Session, 0, len(o.draining))
 	for sess := range o.draining {
-		sess.Close()
+		draining = append(draining, sess)
 		delete(o.draining, sess)
 	}
+	o.sessMu.Unlock()
+
+	// Each close can wait up to socketCloseGrace, so they run together, and
+	// outside the lock.
+	var wg sync.WaitGroup
+	for _, sess := range draining {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sess.Close()
+		}()
+	}
+	var err error
+	if live != nil {
+		err = live.Close()
+	}
+	wg.Wait()
 	return err
 }

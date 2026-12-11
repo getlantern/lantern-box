@@ -310,3 +310,41 @@ func TestPromptCloseLeavesTheSocket(t *testing.T) {
 	default:
 	}
 }
+
+// TestSlowCloseLeavesTheOutboundFree: closing a session can wait up to
+// socketCloseGrace, and neither retiring it nor closing the outbound holds
+// the session lock meanwhile, so dials do not wait behind it.
+func TestSlowCloseLeavesTheOutboundFree(t *testing.T) {
+	for _, how := range []string{"retire", "close"} {
+		t.Run(how, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer b.Close()
+			socket := &socketConn{Conn: a, closed: make(chan struct{})}
+			defer socket.Close()
+			conn := &closeHeldConn{writeLog: &writeLog{Conn: a}, socketClosed: socket.closed}
+			sess, err := yamux.Client(newMuxConn(conn, nil), muxConfig())
+			require.NoError(t, err)
+			o := &Outbound{sess: sess}
+			go func() {
+				if how == "retire" {
+					o.retireSession(sess, true)
+				} else {
+					o.Close()
+				}
+			}()
+			select {
+			case <-sess.CloseChan():
+			case <-time.After(5 * time.Second):
+				t.Fatal("the session never started closing")
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for !o.sessMu.TryLock() {
+				if time.Now().After(deadline) {
+					t.Fatal("the session lock was held while the session closed")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			o.sessMu.Unlock()
+		})
+	}
+}
