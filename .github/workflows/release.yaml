@@ -47,8 +47,11 @@ jobs:
 
   release:
     needs: macos
-    runs-on:
-      group: large-runners
+    # Pinned to 24.04: Ubuntu 26.04 runner images install the amd64v3 package
+    # variant, whose libc startup objects mark every cgo binary as needing
+    # x86-64-v3 (AVX2), and such a binary refuses to start on older CPUs.
+    # .goreleaser.yaml's ISA check fails the build if that comes back.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v6
