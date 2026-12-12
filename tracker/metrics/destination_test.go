@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/buf"
@@ -180,6 +181,7 @@ func TestProxyDestinationIOMixedUDPDestinations(t *testing.T) {
 			// as n/a too. Let each one land first.
 			synctest.Wait()
 		}
+		time.Sleep(2 * flushInterval) // let the flush loop add the counts
 		synctest.Wait()
 
 		var rm metricdata.ResourceMetrics
