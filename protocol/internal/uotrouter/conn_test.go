@@ -24,7 +24,7 @@ import (
 func TestServerConnSpeaksSingUoT(t *testing.T) {
 	for _, connect := range []bool{false, true} {
 		a, b := net.Pipe()
-		t.Cleanup(func() { a.Close(); b.Close() })
+		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 		req := uot.Request{IsConnect: connect, Destination: M.ParseSocksaddr("192.0.2.1:443")}
 		client := uot.NewConn(a, req)
 		server := newServerConn(b, req)
@@ -84,7 +84,7 @@ func TestServerConnSpeaksSingUoT(t *testing.T) {
 // Datagrams that arrive together are read as one batch.
 func TestServerConnReadsBurstAsOneBatch(t *testing.T) {
 	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 	req := uot.Request{Destination: M.ParseSocksaddr("192.0.2.1:443")}
 	server := newServerConn(b, req)
 	server.InitializeReadWaiter(N.ReadWaitOptions{})
@@ -104,7 +104,7 @@ func TestServerConnReadsBurstAsOneBatch(t *testing.T) {
 // writes the other way keep it open.
 func TestServerConnIdleTimeout(t *testing.T) {
 	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 	go func() { _, _ = bytes.NewBuffer(nil).ReadFrom(a) }()
 	server := newServerConn(b, uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")})
 	require.True(t, server.SetTimeout(300*time.Millisecond))
@@ -148,7 +148,7 @@ func TestServerConnIdleTimeout(t *testing.T) {
 // A read deadline a caller sets ends a read even with an idle timeout set.
 func TestServerConnCallerDeadline(t *testing.T) {
 	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 	server := newServerConn(b, uot.Request{IsConnect: true})
 	require.True(t, server.SetTimeout(time.Minute))
 	require.NoError(t, server.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
@@ -172,7 +172,7 @@ func (c passConn) Upstream() any { return c.PacketConn }
 // batch reads; a stream without read deadlines leaves it to the canceler.
 func TestServerConnTimeoutTakenByCanceler(t *testing.T) {
 	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 	server := newServerConn(b, uot.Request{})
 	var wrapped N.PacketConn = passConn{server}
 	_, got := canceler.NewPacketConn(context.Background(), wrapped, time.Minute)
@@ -190,7 +190,7 @@ func TestServerConnTimeoutTakenByCanceler(t *testing.T) {
 // carries on.
 func TestServerConnDropsOversizedDatagram(t *testing.T) {
 	a, b := net.Pipe()
-	t.Cleanup(func() { a.Close(); b.Close() })
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
 	req := uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")}
 	client := uot.NewConn(a, req)
 	server := newServerConn(b, req)

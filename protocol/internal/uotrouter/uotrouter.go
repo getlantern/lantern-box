@@ -55,7 +55,7 @@ func (r *batchRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, meta
 	if err != nil {
 		err = E.Cause(err, "UoT read request")
 		r.logger.ErrorContext(ctx, "process connection from ", metadata.Source, ": ", err)
-		N.CloseOnHandshakeFailure(conn, onClose, err)
+		_ = N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
 	r.next.RoutePacketConnectionEx(ctx, pc, metadata, onClose)

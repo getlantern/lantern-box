@@ -343,7 +343,7 @@ func (c *serverConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.So
 
 func appendAddr(w []byte, d M.Socksaddr) ([]byte, error) {
 	switch {
-	case d.IsFqdn():
+	case d.IsDomain():
 		if len(d.Fqdn) > 255 {
 			return w, fmt.Errorf("uot: fqdn too long")
 		}

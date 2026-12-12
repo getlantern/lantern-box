@@ -115,7 +115,7 @@ func TestPacketConnBatchReadTracked(t *testing.T) {
 	sdkotel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 	SetupMetricsManager(geo.NoLookup{}, "")
 	tracker := NewTracker(context.Background())
-	defer tracker.Close()
+	defer func() { _ = tracker.Close() }()
 
 	own := M.ParseSocksaddr("5.6.7.8:443")
 	singleAttrs, batchAttrs := testAttributes(), testAttributes()
