@@ -246,6 +246,54 @@ func TestServerConnSetTimeoutDuringRead(t *testing.T) {
 	})
 }
 
+// staleTimerConn's first read blocks until fire is closed and then fails
+// with yamux's timeout error, as a yamux read does when the deadline timer
+// it armed fires after the deadline was changed.
+type staleTimerConn struct {
+	net.Conn
+	entered chan struct{}
+	fire    chan struct{}
+	fired   atomic.Bool
+}
+
+func (c *staleTimerConn) Read(p []byte) (int, error) {
+	if !c.fired.Swap(true) {
+		close(c.entered)
+		<-c.fire
+		return 0, yamux.ErrTimeout
+	}
+	return c.Conn.Read(p)
+}
+
+// A timeout from a deadline that SetTimeout(0) has since cleared, with the
+// caller's deadline still ahead, doesn't end the read: it reads again.
+func TestServerConnStaleTimeoutAfterSetTimeoutZero(t *testing.T) {
+	a, b := netPipe(t)
+	stream := &staleTimerConn{Conn: b, entered: make(chan struct{}), fire: make(chan struct{})}
+	server := newServerConn(stream, uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")})
+	require.True(t, server.SetTimeout(time.Minute))
+	require.NoError(t, server.SetReadDeadline(time.Now().Add(10*time.Second)))
+
+	done := make(chan error, 1)
+	pb := buf.New()
+	defer pb.Release()
+	go func() {
+		_, err := server.ReadPacket(pb)
+		done <- err
+	}()
+	<-stream.entered
+	require.True(t, server.SetTimeout(0))
+	close(stream.fire)
+	go func() { _, _ = a.Write([]byte{0, 2, 'h', 'i'}) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+		assert.Equal(t, "hi", string(pb.Bytes()))
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read never retried")
+	}
+}
+
 // An IPv4 destination sent in IPv4-mapped IPv6 form reads as IPv4, as sing's
 // UoT reader gives it, so route rules and destination NAT match it.
 func TestServerConnUnmapsMappedIPv4(t *testing.T) {

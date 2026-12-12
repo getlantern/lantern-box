@@ -152,14 +152,21 @@ func (c *serverConn) pushIdleDeadline(now time.Time) {
 // the timeout.
 func (c *serverConn) deadlineExpired(now time.Time) bool {
 	c.deadlineMu.Lock()
-	user := c.userDeadline
+	defer c.deadlineMu.Unlock()
 	c.idleDeadline = time.Time{}
-	c.deadlineMu.Unlock()
-	if !user.IsZero() && !now.Before(user) {
+	if !c.userDeadline.IsZero() && !now.Before(c.userDeadline) {
 		return true
 	}
 	t := time.Duration(c.timeout.Load())
-	return t <= 0 || now.Sub(time.Unix(0, c.active.Load())) >= t
+	if t > 0 && now.Sub(time.Unix(0, c.active.Load())) >= t {
+		return true
+	}
+	// The deadline that fired is no longer in force: the association was
+	// active, or SetTimeout or SetReadDeadline replaced it after the stream
+	// armed its timer (yamux can still fire the old one). Re-arm the stream
+	// with the current deadline and read again.
+	_ = c.stream.SetReadDeadline(c.effectiveDeadline())
+	return false
 }
 
 // fill reads more of the stream, compacting first, and growing the buffer
