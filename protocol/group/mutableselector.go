@@ -308,6 +308,11 @@ func (s *MutableSelector) NewConnection(ctx context.Context, conn net.Conn, meta
 	if selected == nil {
 		err := errors.New("no outbound available")
 		s.logger.ErrorContext(ctx, err)
+		// Close the routed conn as well: the trackers wrapping it release
+		// what they hold only when it closes.
+		if conn != nil {
+			_ = conn.Close()
+		}
 		wrappedOnClose(err)
 		return
 	}
@@ -338,6 +343,11 @@ func (s *MutableSelector) NewPacketConnection(ctx context.Context, conn network.
 	if selected == nil {
 		err := errors.New("no outbound available")
 		s.logger.ErrorContext(ctx, err)
+		// Close the routed conn as well: the trackers wrapping it release
+		// what they hold only when it closes.
+		if conn != nil {
+			_ = conn.Close()
+		}
 		wrappedOnClose(err)
 		return
 	}
