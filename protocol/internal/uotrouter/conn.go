@@ -96,7 +96,7 @@ func (c *serverConn) SetTimeout(timeout time.Duration) bool {
 	previous := c.idleDeadline
 	c.idleDeadline = time.Time{}
 	if timeout > 0 {
-		c.idleDeadline = time.Now().Add(timeout)
+		c.idleDeadline = c.idleFrom(timeout)
 	}
 	// A blocked read keeps the caller's deadline and gets the new idle one.
 	if err := c.stream.SetReadDeadline(c.effectiveDeadline()); err != nil {
@@ -127,10 +127,16 @@ func (c *serverConn) effectiveDeadline() time.Time {
 	}
 }
 
-// pushIdleDeadline moves the idle deadline a timeout ahead when it is an
-// eighth of the timeout stale, so a busy association does not reset a timer
-// per read.
-func (c *serverConn) pushIdleDeadline(now time.Time) {
+// idleFrom is when the association goes idle for timeout t: t after the
+// last whole datagram either way. A fragment of a datagram doesn't count.
+func (c *serverConn) idleFrom(t time.Duration) time.Time {
+	return time.Unix(0, c.active.Load()).Add(t)
+}
+
+// pushIdleDeadline moves the idle deadline to a timeout after the last
+// datagram when that has moved an eighth of the timeout on, so a busy
+// association does not reset a timer per read.
+func (c *serverConn) pushIdleDeadline() {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
 	t := time.Duration(c.timeout.Load())
@@ -141,8 +147,9 @@ func (c *serverConn) pushIdleDeadline(now time.Time) {
 		}
 		return
 	}
-	if c.idleDeadline.Sub(now) < t-t/8 {
-		c.idleDeadline = now.Add(t)
+	idle := c.idleFrom(t)
+	if c.idleDeadline.IsZero() || idle.Before(c.idleDeadline) || idle.Sub(c.idleDeadline) >= t/8 {
+		c.idleDeadline = idle
 		_ = c.stream.SetReadDeadline(c.effectiveDeadline())
 	}
 }
@@ -185,8 +192,7 @@ func (c *serverConn) fill(need int) error {
 		c.rbuf = grown
 	}
 	for {
-		now := time.Now()
-		c.pushIdleDeadline(now)
+		c.pushIdleDeadline()
 		n, err := c.stream.Read(c.rbuf[c.w:])
 		c.w += n
 		if n > 0 {
@@ -339,6 +345,9 @@ func (c *serverConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.So
 	defer buf.ReleaseMulti(buffers)
 	if len(destinations) != len(buffers) {
 		return os.ErrInvalid
+	}
+	if len(buffers) == 0 {
+		return nil
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()

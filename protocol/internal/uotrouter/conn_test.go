@@ -192,6 +192,59 @@ func testServerConnIdleTimeout(t *testing.T, streams func(*testing.T) (net.Conn,
 	}
 }
 
+// The idle timeout counts whole datagrams, not bytes: a peer trickling the
+// fragments of one it never finishes doesn't keep the association open,
+// and one sending whole datagrams does.
+func TestServerConnIdleCountsWholeDatagrams(t *testing.T) {
+	trickle := func(a net.Conn, frame []byte, every time.Duration) {
+		go func() {
+			for {
+				for i := range frame {
+					if _, err := a.Write(frame[i : i+1]); err != nil {
+						return
+					}
+					time.Sleep(every)
+				}
+			}
+		}()
+	}
+
+	t.Run("fragments", func(t *testing.T) {
+		a, b := netPipe(t)
+		server := newServerConn(b, uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")})
+		require.True(t, server.SetTimeout(300*time.Millisecond))
+		// A frame announcing 1000 bytes, sent a byte every 50ms.
+		trickle(a, append([]byte{0x03, 0xe8}, make([]byte, 1000)...), 50*time.Millisecond)
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() {
+			_, err := server.ReadPacket(buf.NewSize(2048))
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			require.True(t, isTimeout(err), "read ended with %v", err)
+			assert.Less(t, time.Since(start), 1500*time.Millisecond)
+		case <-time.After(3 * time.Second):
+			t.Fatal("trickled fragments kept the association open")
+		}
+	})
+	t.Run("datagrams", func(t *testing.T) {
+		a, b := netPipe(t)
+		server := newServerConn(b, uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")})
+		require.True(t, server.SetTimeout(300*time.Millisecond))
+		// Whole two-byte datagrams, a byte every 25ms: one every 100ms.
+		trickle(a, []byte{0, 2, 'h', 'i'}, 25*time.Millisecond)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			pb := buf.New()
+			_, err := server.ReadPacket(pb)
+			pb.Release()
+			require.NoError(t, err)
+		}
+	})
+}
+
 // A read deadline a caller sets ends a read even with an idle timeout set.
 func TestServerConnCallerDeadline(t *testing.T) {
 	a, b := net.Pipe()
@@ -347,6 +400,25 @@ func TestServerConnWritesBatchInOneWrite(t *testing.T) {
 	}
 	require.NoError(t, server.WritePacketBatch(bufs, dests))
 	assert.Equal(t, int32(1), stream.writes.Load())
+}
+
+// An empty batch writes nothing, as sing's UoT batch writer does: no
+// blocking on a stream nobody reads, no error from a passed write deadline.
+func TestServerConnEmptyBatchWritesNothing(t *testing.T) {
+	_, b := netPipe(t)
+	stream := &writeCounter{Conn: b}
+	server := newServerConn(stream, uot.Request{})
+	require.NoError(t, server.SetWriteDeadline(time.Now().Add(-time.Second)))
+	done := make(chan error, 1)
+	go func() { done <- server.WritePacketBatch(nil, nil) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("an empty batch blocked")
+	}
+	assert.Zero(t, stream.writes.Load())
+	require.ErrorIs(t, server.WritePacketBatch(nil, []M.Socksaddr{{}}), os.ErrInvalid)
 }
 
 type noDeadlineConn struct{ net.Conn }
