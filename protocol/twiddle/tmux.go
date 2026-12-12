@@ -181,6 +181,8 @@ type tmSession struct {
 	inWrite  atomic.Bool
 	lastBulk atomic.Int64
 	base     time.Time
+	// writeTimeout is tmWriteTimeout as of the session's start.
+	writeTimeout time.Duration
 
 	wmu      sync.Mutex
 	wcond    sync.Cond
@@ -263,6 +265,8 @@ func newTmSession(r io.Reader, w buffersConn, closer io.Closer, client bool, h t
 		openSem:   make(chan struct{}, 1),
 		closed:    make(chan struct{}),
 		base:      time.Now(),
+		// Read once: tests change tmWriteTimeout while other sessions run.
+		writeTimeout: tmWriteTimeout,
 	}
 	s.r = bufio.NewReaderSize(countingReader{r, &s.reads}, tmReadBuffer)
 	s.wcond.L = &s.wmu
@@ -301,21 +305,29 @@ func (r countingReader) Read(b []byte) (int, error) {
 func (s *tmSession) sendPreface() { _ = s.write() }
 
 // keepalive pings as yamux's client does, so the egress's idle timeout
-// spares a quiet but live session, and closes a session whose egress has
-// answered nothing for an interval after a ping reached the transport, with
-// no write group completing in that interval either: every egress answers a
-// ping. The clock starts when the ping is written, not queued, restarts while
-// the uplink keeps moving or a write is under way, and waits out
-// tmWriteTimeout after the last data write, so a ping waiting behind a slow upload, in
-// the queue or the socket buffer, is not taken for a dead egress; a write
-// that makes no progress ends the session through tmWriteTimeout instead.
+// spares a quiet but live session, and closes a session whose egress has not
+// answered a ping: every egress answers one.
+//
+// The clock starts when the ping is written, not queued. Within a ceiling,
+// it then restarts while the uplink keeps moving or a write is under way,
+// and waits out tmWriteTimeout after the last data write, so a ping waiting
+// behind a slow upload's tail in the socket buffer is not taken for a dead
+// egress. The ceiling, tmWriteTimeout plus an interval after the ping was
+// written, is one writes cannot extend: a completed write only means the
+// kernel took the bytes, and it goes on taking them from a client sending
+// light traffic to an egress a censor has null-routed, which would
+// otherwise hold every new connection on a dead tunnel until TCP gives up.
+// The cost is a floor: the egress must be able to read a ping within that
+// ceiling of its write, so the uplink queued ahead of it in the socket
+// buffer must drain in about 90 seconds.
 func (s *tmSession) keepalive(interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	type ping struct {
-		at            time.Time
+		at, first     time.Time
 		reads, groups uint64
 	}
+	ceiling := s.writeTimeout + interval
 	var mu sync.Mutex
 	var queued bool
 	var written *ping
@@ -326,12 +338,16 @@ func (s *tmSession) keepalive(interval time.Duration) {
 			if w := written; w != nil {
 				if s.reads.Load() != w.reads {
 					written = nil
+				} else if time.Since(w.first) >= ceiling {
+					mu.Unlock()
+					s.close(fmt.Errorf("tmux: no reply from the egress in %v after a ping, writes or not", ceiling))
+					return
 				} else if g := s.groups.Load(); g != w.groups || s.inWrite.Load() {
 					// The uplink is moving, or a write is under way, which
 					// tmWriteTimeout bounds: the ping may still sit in the
 					// socket buffer behind it. Wait an interval more.
 					w.at, w.groups = time.Now(), g
-				} else if time.Since(s.base)-time.Duration(s.lastBulk.Load()) < tmWriteTimeout && s.lastBulk.Load() != 0 {
+				} else if time.Since(s.base)-time.Duration(s.lastBulk.Load()) < s.writeTimeout && s.lastBulk.Load() != 0 {
 					// An upload finished lately: its tail, and the ping
 					// behind it, may still be draining from the socket
 					// buffer, which twiddle's conn does not let us measure.
@@ -352,7 +368,8 @@ func (s *tmSession) keepalive(interval time.Duration) {
 				reads := s.reads.Load()
 				s.queueControlThen(frPing, 0, 0, func() {
 					mu.Lock()
-					queued, written = false, &ping{at: time.Now(), reads: reads, groups: s.groups.Load()}
+					now := time.Now()
+					queued, written = false, &ping{at: now, first: now, reads: reads, groups: s.groups.Load()}
 					mu.Unlock()
 				})
 			}
@@ -628,8 +645,8 @@ func (s *tmSession) pushWriteDeadline() error {
 	if s.closing {
 		return errTmuxClosed
 	}
-	if now := time.Now(); now.Sub(s.wdlSet) >= tmWriteTimeout/64 {
-		_ = s.w.SetWriteDeadline(now.Add(tmWriteTimeout))
+	if now := time.Now(); now.Sub(s.wdlSet) >= s.writeTimeout/64 {
+		_ = s.w.SetWriteDeadline(now.Add(s.writeTimeout))
 		s.wdlSet = now
 	}
 	return nil
