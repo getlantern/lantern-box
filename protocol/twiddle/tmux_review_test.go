@@ -174,12 +174,16 @@ func TestTmuxStreamLimit(t *testing.T) {
 		_, err := a.Write(openFrame(id, "a.example:1"))
 		require.NoError(t, err)
 	}
-	select {
-	case f := <-frames:
-		require.Equal(t, appendFrameHeader(nil, frRst, 5, 0), bytes.TrimPrefix(f, tmuxPreface))
-	case <-time.After(5 * time.Second):
-		t.Fatal("the open past the limit was not refused")
+	var got []byte
+	for len(bytes.TrimPrefix(got, tmuxPreface)) < 3 {
+		select {
+		case f := <-frames:
+			got = append(got, f...)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the open past the limit was not refused")
+		}
 	}
+	require.Equal(t, appendFrameHeader(nil, frRst, 5, 0), bytes.TrimPrefix(got, tmuxPreface))
 	require.Equal(t, 2, srv.active())
 	require.False(t, srv.IsClosed())
 }
@@ -194,7 +198,7 @@ func TestTmuxControlBacklogIsBounded(t *testing.T) {
 	base := runtime.NumGoroutine()
 	ping := appendFrameHeader(nil, frPing, 0, 0)
 	go func() {
-		for range 2 * tmMaxQueuedControl {
+		for range 1 << 20 {
 			if _, err := a.Write(ping); err != nil {
 				return
 			}

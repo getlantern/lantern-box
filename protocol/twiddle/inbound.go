@@ -207,8 +207,9 @@ func (i *Inbound) serveTmux(ctx context.Context, mc *muxConn, tconn buffersConn,
 		_ = N.CloseOnHandshakeFailure(mc, onClose, err)
 		return
 	}
-	s := newTmServerSession(mc, tconn, mc, &tmServer{i: i, ctx: ctx, metadata: metadata})
+	s := newTmServerSession(mc, tconn, mc, &tmServer{i: i, metadata: metadata})
 	s.maxActive = i.tmMaxStreams
+	s.setContext(ctx)
 	i.tmMu.Lock()
 	closing := i.tmClosed
 	if !closing {
@@ -240,31 +241,31 @@ func tmEndError(err error) error {
 	return masquerade.FirstRealError(err)
 }
 
-// tmServer routes a tmux session's streams and datagram flows.
+// tmServer routes a tmux session's streams and datagram flows, each under
+// the context the session gives it, which ends on a reset.
 type tmServer struct {
 	i        *Inbound
-	ctx      context.Context
 	metadata adapter.InboundContext
 }
 
-func (h *tmServer) tmStream(st *tmStream, dest string) {
+func (h *tmServer) tmStream(ctx context.Context, st *tmStream, dest string) {
 	destination := M.ParseSocksaddr(dest)
-	h.i.logger.TraceContext(h.ctx, "twiddle tmux stream from ", h.metadata.Source, " to ", destination)
+	h.i.logger.TraceContext(ctx, "twiddle tmux stream from ", h.metadata.Source, " to ", destination)
 	md := h.metadata
 	md.Inbound = h.i.Tag()
 	md.InboundType = h.i.typ
 	md.Destination = destination
-	h.i.router.RouteConnectionEx(h.ctx, st, md, nil)
+	h.i.router.RouteConnectionEx(ctx, st, md, nil)
 }
 
-func (h *tmServer) tmDgram(d *tmDgram) {
-	h.i.logger.TraceContext(h.ctx, "twiddle tmux datagram flow from ", h.metadata.Source, " to ", d.dest)
+func (h *tmServer) tmDgram(ctx context.Context, d *tmDgram) {
+	h.i.logger.TraceContext(ctx, "twiddle tmux datagram flow from ", h.metadata.Source, " to ", d.dest)
 	md := h.metadata
 	md.Inbound = h.i.Tag()
 	md.InboundType = h.i.typ
 	md.Network = N.NetworkUDP
 	md.Destination = d.dest
-	h.i.router.RoutePacketConnectionEx(h.ctx, d, md, nil)
+	h.i.router.RoutePacketConnectionEx(ctx, d, md, nil)
 }
 
 func (i *Inbound) acceptStreams(ctx context.Context, sess *yamux.Session, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {

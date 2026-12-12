@@ -68,8 +68,9 @@ type Outbound struct {
 	// been learned of whether this outbound's egress speaks it.
 	wantTmux bool
 	muxState atomic.Int32
-	// negMu lets one dial at a time wait for an egress's first answer.
-	negMu sync.Mutex
+	// negSem lets one dial at a time wait for an egress's first answer; the
+	// rest wait for it, or for their own context.
+	negSem chan struct{}
 	// tm is the tmux tunnel, and tmDraining the tunnels retired on GO_AWAY,
 	// as sess and draining are for yamux. Guarded by sessMu.
 	tm         *tmSession
@@ -203,6 +204,7 @@ func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogge
 		},
 	}
 	o.uotClient = &uot.Client{Dialer: (*uotDialer)(o), Version: uot.Version}
+	o.negSem = make(chan struct{}, 1)
 	switch options.Mux {
 	case "", "yamux":
 	case "tmux":
@@ -236,9 +238,16 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		var err error
 		switch N.NetworkName(network) {
 		case N.NetworkUDP:
-			conn, err = o.dialTmux(ctx, func(s *tmSession) (net.Conn, error) { return s.openDgram(destination, true) })
+			if err := checkDgramDest(destination); err != nil {
+				return nil, err
+			}
+			conn, err = o.dialTmux(ctx, openDgramConn(destination, true))
 		case N.NetworkTCP:
-			conn, err = o.dialTmux(ctx, func(s *tmSession) (net.Conn, error) { return s.openStream(destination.String()) })
+			dest := destination.String()
+			if err := checkStreamDest(dest); err != nil {
+				return nil, err
+			}
+			conn, err = o.dialTmux(ctx, openStreamConn(dest))
 		default:
 			return nil, fmt.Errorf("twiddle: unsupported network: %s", network)
 		}
@@ -367,19 +376,26 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(*tmSession) (net.Conn
 	if o.muxState.Load() == muxUnknown {
 		// One dial at a time learns whether the egress speaks tmux; the rest
 		// wait for its answer rather than racing it onto tunnels of their own.
-		o.negMu.Lock()
+		select {
+		case o.negSem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		switch o.muxState.Load() {
 		case muxUnknown:
-			defer o.negMu.Unlock()
+			defer func() { <-o.negSem }()
 			return o.negotiateTmux(ctx, open)
 		case muxYamux:
-			o.negMu.Unlock()
+			<-o.negSem
 			return nil, errTmuxFallback
 		}
-		o.negMu.Unlock()
+		<-o.negSem
 	}
 	var openErr error
 	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		s, err := o.ensureTmSession(ctx)
 		if err != nil {
 			return nil, err
@@ -406,7 +422,7 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(*tmSession) (net.Conn
 
 // negotiateTmux is a dial on an outbound whose egress has not answered yet:
 // it opens a tunnel, opens with open on it, and waits for the egress's
-// preface or the tunnel's end. Call with negMu held.
+// preface or the tunnel's end. Call holding negSem.
 func (o *Outbound) negotiateTmux(ctx context.Context, open func(*tmSession) (net.Conn, error)) (net.Conn, error) {
 	s, err := o.ensureTmSession(ctx)
 	if err != nil {
@@ -540,8 +556,8 @@ func (o *Outbound) drainTm(s *tmSession) {
 // session that tries is closed before either is called.
 type tmClient struct{}
 
-func (tmClient) tmStream(st *tmStream, _ string) { st.fail(errStreamReset) }
-func (tmClient) tmDgram(d *tmDgram)              { d.fail() }
+func (tmClient) tmStream(_ context.Context, st *tmStream, _ string) { st.fail(errStreamReset) }
+func (tmClient) tmDgram(_ context.Context, d *tmDgram)              { d.fail() }
 
 // uotDialer carries UoT's inner dial without routing it back through Outbound.
 //
@@ -638,7 +654,10 @@ func writeDestination(conn net.Conn, dest string) error {
 
 func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if o.useTmux() {
-		conn, err := o.dialTmux(ctx, func(s *tmSession) (net.Conn, error) { return s.openDgram(destination, false) })
+		if err := checkDgramDest(destination); err != nil {
+			return nil, err
+		}
+		conn, err := o.dialTmux(ctx, openDgramConn(destination, false))
 		if !errors.Is(err, errTmuxFallback) {
 			if err != nil {
 				return nil, err
@@ -675,4 +694,26 @@ func (o *Outbound) Close() error {
 		delete(o.tmDraining, s)
 	}
 	return err
+}
+
+// openStreamConn and openDgramConn open with dialTmux, returning a nil
+// net.Conn, not a nil *tmStream or *tmDgram in one, when the open fails.
+func openStreamConn(dest string) func(*tmSession) (net.Conn, error) {
+	return func(s *tmSession) (net.Conn, error) {
+		st, err := s.openStream(dest)
+		if err != nil {
+			return nil, err
+		}
+		return st, nil
+	}
+}
+
+func openDgramConn(dest M.Socksaddr, connect bool) func(*tmSession) (net.Conn, error) {
+	return func(s *tmSession) (net.Conn, error) {
+		d, err := s.openDgram(dest, connect)
+		if err != nil {
+			return nil, err
+		}
+		return d, nil
+	}
 }

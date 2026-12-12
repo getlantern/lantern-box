@@ -67,12 +67,12 @@ func (p pipeBuffers) WriteBuffers(bufs ...[]byte) (int, error) {
 
 type echoHandler struct{}
 
-func (echoHandler) tmStream(st *tmStream, _ string) {
+func (echoHandler) tmStream(_ context.Context, st *tmStream, _ string) {
 	_, _ = io.Copy(st, st)
 	_ = st.CloseWrite()
 }
 
-func (echoHandler) tmDgram(d *tmDgram) {
+func (echoHandler) tmDgram(_ context.Context, d *tmDgram) {
 	defer func() { _ = d.Close() }()
 	for {
 		b := buf.NewSize(65535)
@@ -182,8 +182,8 @@ func assertNoErr(t *testing.T, err error) bool {
 // sinkHandler holds streams open without reading them.
 type sinkHandler struct{ streams chan *tmStream }
 
-func (h sinkHandler) tmStream(st *tmStream, _ string) { h.streams <- st }
-func (sinkHandler) tmDgram(d *tmDgram)                {}
+func (h sinkHandler) tmStream(_ context.Context, st *tmStream, _ string) { h.streams <- st }
+func (sinkHandler) tmDgram(_ context.Context, d *tmDgram)                {}
 
 // TestTmuxFlowControl: a writer to a peer that does not read stops at the
 // window, and carries on once the peer reads.
@@ -312,8 +312,8 @@ func TestTmuxDatagrams(t *testing.T) {
 // dgramHandler hands the egress's flows to the test.
 type dgramHandler struct{ flows chan *tmDgram }
 
-func (dgramHandler) tmStream(st *tmStream, _ string) { st.fail(errStreamReset) }
-func (h dgramHandler) tmDgram(d *tmDgram)            { h.flows <- d }
+func (dgramHandler) tmStream(_ context.Context, st *tmStream, _ string) { st.fail(errStreamReset) }
+func (h dgramHandler) tmDgram(_ context.Context, d *tmDgram)            { h.flows <- d }
 
 // TestTmuxDatagramBatchRead: the egress hands a copy loop a burst at once,
 // no more than it asks for, each datagram with the headroom it asks for.
