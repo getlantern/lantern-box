@@ -36,49 +36,128 @@ type ioAttr string
 var _ (adapter.ConnectionTracker) = (*MetricsTracker)(nil)
 
 type MetricsTracker struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	reportC chan report
+	ctx      context.Context
+	cancel   context.CancelFunc
+	interval time.Duration
+	loopDone chan struct{}
+
+	// live holds the attributes of every open identified connection, whose
+	// byte counts the flush loop moves to proxy.io and proxy.destination.io.
+	liveMu sync.Mutex
+	live   map[*attributes]struct{}
 }
+
+// flushInterval is how often the bytes counted on open connections are added
+// to proxy.io and proxy.destination.io. A connection's last bytes are added
+// when it closes. Bytes reach the metrics at most this much later than with
+// an add per read or write, well inside the OTel export interval.
+var flushInterval = 5 * time.Second
 
 func NewTracker(ctx context.Context) *MetricsTracker {
 	ctx, cancel := context.WithCancel(ctx)
 	t := &MetricsTracker{
-		ctx:     ctx,
-		cancel:  cancel,
-		reportC: make(chan report, 100),
+		ctx:      ctx,
+		cancel:   cancel,
+		interval: flushInterval,
+		loopDone: make(chan struct{}),
+		live:     map[*attributes]struct{}{},
 	}
-	go trackIOLoop(ctx, t.reportC)
+	go t.flushLoop()
 	return t
 }
 
+// Close stops the flush loop and adds the bytes counted on connections still
+// open.
 func (t *MetricsTracker) Close() error {
-	t.cancel()
+	if t.cancel != nil {
+		t.cancel()
+		<-t.loopDone
+	}
+	t.flushAll()
 	return nil
 }
 
-type report struct {
-	n         int
-	direction ioAttr
-	attrs     *attributes
-}
-
+// TrackIO counts n bytes moved in direction d on the connection with attrs.
+// It only adds to the connection's counter: the flush loop, or the
+// connection's close, adds the counts to the metrics. Adding to the metrics
+// on every read and write, through a channel to a single goroutine, cost a
+// goroutine wakeup per packet and could stall the relay when that goroutine
+// fell behind.
 func (t *MetricsTracker) TrackIO(d ioAttr, n int, attrs *attributes) {
-	select {
-	case <-t.ctx.Done():
-	case t.reportC <- report{n, d, attrs}:
+	attrs.pending[dirIndex(d)].Add(int64(n))
+	// Bytes counted after the connection's final flush (a write finishing as
+	// it closes) are added here; release sets released before it flushes, so
+	// one of the two sees them.
+	if attrs.released.Load() {
+		attrs.flush()
 	}
 }
 
-func trackIOLoop(ctx context.Context, reportC <-chan report) {
+func dirIndex(d ioAttr) int {
+	if d == tx {
+		return 1
+	}
+	return 0
+}
+
+// register makes the flush loop add attrs' counts until release.
+func (t *MetricsTracker) register(attrs *attributes) {
+	t.liveMu.Lock()
+	if t.live == nil {
+		t.live = map[*attributes]struct{}{}
+	}
+	t.live[attrs] = struct{}{}
+	t.liveMu.Unlock()
+}
+
+// release adds attrs' remaining counts and stops the flush loop adding them.
+func (t *MetricsTracker) release(attrs *attributes) {
+	t.liveMu.Lock()
+	delete(t.live, attrs)
+	t.liveMu.Unlock()
+	attrs.released.Store(true)
+	attrs.flush()
+}
+
+func (t *MetricsTracker) flushLoop() {
+	defer close(t.loopDone)
+	tick := time.NewTicker(t.interval)
+	defer tick.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-t.ctx.Done():
 			return
-		case r := <-reportC:
-			metrics.ProxyIO.Add(context.Background(), int64(r.n), metric.WithAttributeSet(r.attrs.ioSet(r.direction)))
-			metrics.destinationIO.Add(context.Background(), int64(r.n), metric.WithAttributeSet(r.attrs.destinationIOSet(r.direction)))
+		case <-tick.C:
+			t.flushAll()
 		}
+	}
+}
+
+func (t *MetricsTracker) flushAll() {
+	t.liveMu.Lock()
+	live := make([]*attributes, 0, len(t.live))
+	for a := range t.live {
+		live = append(live, a)
+	}
+	t.liveMu.Unlock()
+	for _, a := range live {
+		a.flush()
+	}
+}
+
+// flush adds the bytes counted since the last flush to proxy.io and
+// proxy.destination.io. The attribute sets are the connection's at flush
+// time, as they were when the IO loop handled a report: a country looked up
+// since counts for the bytes before it, and a packet connection that sent
+// elsewhere counts as n/a.
+func (a *attributes) flush() {
+	for i, d := range [2]ioAttr{rx, tx} {
+		n := a.pending[i].Swap(0)
+		if n == 0 {
+			continue
+		}
+		metrics.ProxyIO.Add(context.Background(), n, metric.WithAttributeSet(a.ioSet(d)))
+		metrics.destinationIO.Add(context.Background(), n, metric.WithAttributeSet(a.destinationIOSet(d)))
 	}
 }
 
@@ -279,6 +358,10 @@ type attributes struct {
 	destination          M.Socksaddr
 	destinationAddresses []netip.Addr
 	destinationMixed     atomic.Bool
+	// pending is the bytes counted in each direction (rx, tx) since the last
+	// flush, and released is set once the connection has closed.
+	pending  [2]atomic.Int64
+	released atomic.Bool
 }
 
 // ioAttrSet is a cached proxy.io attribute set and the lookup results it was
