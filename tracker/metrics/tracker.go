@@ -82,7 +82,13 @@ func (t *MetricsTracker) Close() error {
 	t.closed = true
 	t.liveMu.Unlock()
 	t.releasing.Wait()
-	t.flushAll()
+	// The final sweep holds the lock, so a release that started after the
+	// gate either published before it or finds its bytes added by it.
+	t.liveMu.Lock()
+	for a := range t.live {
+		a.flush()
+	}
+	t.liveMu.Unlock()
 	return nil
 }
 
@@ -120,20 +126,25 @@ func (t *MetricsTracker) register(attrs *attributes) {
 }
 
 // release adds attrs' remaining counts and stops the flush loop adding them.
-// Until it has, Close waits for it.
+// Close waits for a release that started before it; one that starts after
+// Close has stopped waiting publishes holding the live map's lock, which
+// Close's final sweep takes, so whichever runs second finds the bytes
+// already added and Close returns only after they are.
 func (t *MetricsTracker) release(attrs *attributes) {
 	t.liveMu.Lock()
-	delete(t.live, attrs)
-	tracked := !t.closed
-	if tracked {
-		t.releasing.Add(1)
+	if t.closed {
+		attrs.released.Store(true)
+		attrs.flush()
+		delete(t.live, attrs)
+		t.liveMu.Unlock()
+		return
 	}
+	delete(t.live, attrs)
+	t.releasing.Add(1)
 	t.liveMu.Unlock()
 	attrs.released.Store(true)
 	attrs.flush()
-	if tracked {
-		t.releasing.Done()
-	}
+	t.releasing.Done()
 }
 
 func (t *MetricsTracker) flushLoop() {

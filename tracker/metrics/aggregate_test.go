@@ -276,3 +276,80 @@ func TestConnCloseDurationExcludesFlush(t *testing.T) {
 	require.Len(t, durations, 1)
 	assert.Less(t, durations[0], int64(250), "the session's duration (ms) included its final flush")
 }
+
+// gatedCounter is a proxy.io counter whose Adds of particular sizes block
+// until released, holding the flushes publishing them.
+type gatedCounter struct {
+	metric.Int64Counter
+	entered, release map[int64]chan struct{}
+	total            atomic.Int64
+}
+
+func newGatedCounter(sizes ...int64) *gatedCounter {
+	c := &gatedCounter{entered: map[int64]chan struct{}{}, release: map[int64]chan struct{}{}}
+	for _, n := range sizes {
+		c.entered[n], c.release[n] = make(chan struct{}), make(chan struct{})
+	}
+	return c
+}
+
+func (c *gatedCounter) Add(ctx context.Context, n int64, opts ...metric.AddOption) {
+	if e, ok := c.entered[n]; ok {
+		close(e)
+		<-c.release[n]
+	}
+	c.total.Add(n)
+}
+
+// A release that starts after Close has stopped taking in-flight releases
+// still publishes before Close returns: Close's final sweep and the release
+// can't both miss its bytes.
+func TestTrackerCloseCoversLateRelease(t *testing.T) {
+	newAggregateReader(t)
+	counter := newGatedCounter(111, 222)
+	prev := metrics.ProxyIO
+	metrics.ProxyIO = counter
+	defer func() { metrics.ProxyIO = prev }()
+
+	var tracker *MetricsTracker
+	withInterval(time.Hour, func() { tracker = NewTracker(context.Background()) })
+	early, late := testAttributes(), testAttributes()
+	early.client, late.client = &testInfo, &testInfo
+	tracker.register(early)
+	tracker.register(late)
+	tracker.TrackIO(rx, 111, early)
+
+	// An early release, held mid-publish, keeps Close waiting after it has
+	// closed its gate.
+	go tracker.release(early)
+	<-counter.entered[111]
+	closed := make(chan struct{})
+	go func() {
+		_ = tracker.Close()
+		close(closed)
+	}()
+	require.Eventually(t, func() bool {
+		tracker.liveMu.Lock()
+		defer tracker.liveMu.Unlock()
+		return tracker.closed
+	}, time.Second, time.Millisecond)
+
+	// Bytes counted, then a release, after the gate; the release is held
+	// before it publishes.
+	tracker.TrackIO(rx, 222, late)
+	go tracker.release(late)
+	select {
+	case <-counter.entered[222]:
+	case <-time.After(200 * time.Millisecond):
+		// It waits on the lock while Close's sweep has it, or is to come.
+	}
+	close(counter.release[111])
+	select {
+	case <-closed:
+		assert.Equal(t, int64(333), counter.total.Load(), "Close returned before the late release's bytes were published")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(counter.release[222])
+	<-closed
+	assert.Equal(t, int64(333), counter.total.Load())
+}
