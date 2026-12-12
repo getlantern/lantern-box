@@ -112,6 +112,7 @@ func tmPairWith(t *testing.T, h tmHandler) (cl, srv *tmSession) {
 	t.Helper()
 	a, b := net.Pipe()
 	srv = newTmSession(&prefaceStripper{Conn: b}, pipeBuffers{b}, b, false, h)
+	go srv.readLoop()
 	cl = newTmSession(a, pipeBuffers{a}, a, true, tmClient{})
 	go srv.sendPreface()
 	t.Cleanup(func() { _ = cl.Close(); _ = srv.Close() })
@@ -216,6 +217,7 @@ func rawPeer(t *testing.T, h tmHandler) (srv *tmSession, raw net.Conn) {
 	t.Helper()
 	a, b := net.Pipe()
 	srv = newTmSession(b, pipeBuffers{b}, b, false, h)
+	go srv.readLoop()
 	go func() { _, _ = io.Copy(io.Discard, a) }()
 	t.Cleanup(func() { _ = srv.Close(); _ = a.Close() })
 	return srv, a
@@ -442,6 +444,7 @@ func TestTmuxCloseReleasesEverything(t *testing.T) {
 	h := sinkHandler{streams: make(chan *tmStream, 8)}
 	a, b := net.Pipe()
 	srv := newTmSession(&prefaceStripper{Conn: b}, pipeBuffers{b}, b, false, h)
+	go srv.readLoop()
 	cl := newTmSession(a, pipeBuffers{a}, a, true, tmClient{})
 	go srv.sendPreface()
 	var peers []*tmStream

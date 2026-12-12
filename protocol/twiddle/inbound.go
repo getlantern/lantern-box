@@ -198,7 +198,7 @@ func (i *Inbound) serveTmux(ctx context.Context, mc *muxConn, tconn buffersConn,
 		_ = N.CloseOnHandshakeFailure(mc, onClose, err)
 		return
 	}
-	s := newTmSession(mc, tconn, mc, false, &tmServer{i: i, ctx: ctx, metadata: metadata})
+	s := newTmServerSession(mc, tconn, mc, &tmServer{i: i, ctx: ctx, metadata: metadata})
 	i.tmMu.Lock()
 	closing := i.tmClosed
 	if !closing {
@@ -212,7 +212,7 @@ func (i *Inbound) serveTmux(ctx context.Context, mc *muxConn, tconn buffersConn,
 	if closing {
 		_ = s.GoAway()
 	}
-	<-s.closed
+	s.readLoop()
 	i.tmMu.Lock()
 	delete(i.tmSessions, s)
 	i.tmMu.Unlock()

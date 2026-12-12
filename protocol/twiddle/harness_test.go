@@ -29,6 +29,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
 	boxoption "github.com/sagernet/sing-box/option"
+	sbufio "github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -56,7 +57,18 @@ import (
 // slow reader at once, for live memory per busy session),
 // TWIDDLE_HARNESS_PROFILE (a directory for the egress's heap profiles, idle
 // and per active phase, and one CPU profile per throughput phase:
-// egress-1.cpu download, egress-2.cpu upload).
+// egress-1.cpu download, egress-2.cpu upload, egress-5.cpu datagrams),
+// TWIDDLE_HARNESS_MUX (the clients' mux, "yamux" or "tmux"; default yamux),
+// TWIDDLE_HARNESS_UDP_MB (default 256, 0 to skip: datagrams of
+// TWIDDLE_HARNESS_UDP_SIZE bytes, default 1200, echoed by the egress, counted
+// both ways).
+//
+// To compare the muxes, run it once with each and compare the CPU-s/GB:
+//
+//	TWIDDLE_HARNESS=1 TWIDDLE_HARNESS_SESSIONS=200 TWIDDLE_HARNESS_ACTIVE=0 TWIDDLE_HARNESS_MUX=yamux \
+//	  go test ./protocol/twiddle -run TestEgressHarness -v -timeout 30m
+//	TWIDDLE_HARNESS=1 TWIDDLE_HARNESS_SESSIONS=200 TWIDDLE_HARNESS_ACTIVE=0 TWIDDLE_HARNESS_MUX=tmux \
+//	  go test ./protocol/twiddle -run TestEgressHarness -v -timeout 30m
 const (
 	envHarness      = "TWIDDLE_HARNESS"
 	envHarnessChild = "TWIDDLE_HARNESS_EGRESS"
@@ -69,6 +81,8 @@ const (
 	// portSlowUpload is an upload the stand-in upstream drains slowly, so the
 	// egress buffers what the client sends faster than the upstream takes.
 	portSlowUpload = 4
+	// portDatagrams echoes datagrams through the relay's batch copy.
+	portDatagrams = 5
 
 	harnessCover = "www.cloudflare.com"
 )
@@ -145,9 +159,18 @@ func (r *harnessRouter) RouteConnectionEx(_ context.Context, conn net.Conn, meta
 	closeHandled(onClose, err)
 }
 
-func (r *harnessRouter) RoutePacketConnectionEx(_ context.Context, conn N.PacketConn, _ adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	conn.Close()
-	closeHandled(onClose, nil)
+func (r *harnessRouter) RoutePacketConnectionEx(_ context.Context, conn N.PacketConn, md adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	if md.Destination.Port != portDatagrams {
+		_ = conn.Close()
+		closeHandled(onClose, nil)
+		return
+	}
+	go func() {
+		// The copy loop a relay runs, batching where both ends can.
+		_, err := sbufio.CopyPacket(conn, conn)
+		_ = conn.Close()
+		closeHandled(onClose, err)
+	}()
 }
 
 // TestHarnessEgress is the child: an egress that answers "stats" on stdin.
@@ -349,6 +372,8 @@ type harnessResult struct {
 	MB                            int      `json:"mb"`
 	Download                      flowCost `json:"download"`
 	Upload                        flowCost `json:"upload"`
+	Datagrams                     flowCost `json:"datagrams"`
+	Mux                           string   `json:"mux"`
 }
 
 type flowCost struct {
@@ -364,6 +389,9 @@ func TestEgressHarness(t *testing.T) {
 	sessions := harnessEnvInt(t, "TWIDDLE_HARNESS_SESSIONS", 1000)
 	mb := harnessEnvInt(t, "TWIDDLE_HARNESS_MB", 1024)
 	streams := harnessEnvInt(t, "TWIDDLE_HARNESS_STREAMS", 4)
+	udpMB := harnessEnvIntMin(t, "TWIDDLE_HARNESS_UDP_MB", 256, 0)
+	udpSize := harnessEnvInt(t, "TWIDDLE_HARNESS_UDP_SIZE", 1200)
+	mux := os.Getenv("TWIDDLE_HARNESS_MUX")
 
 	key, err := tw.NewTicketKey()
 	if err != nil {
@@ -384,20 +412,21 @@ func TestEgressHarness(t *testing.T) {
 			Ticket:        base64.StdEncoding.EncodeToString(cred.Ticket),
 			PSK:           hex.EncodeToString(cred.PSK[:]),
 			CoverSNI:      harnessCover,
+			Mux:           mux,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return ob.(*Outbound)
 	}
-	res := harnessResult{Sessions: sessions, Streams: streams, MB: mb}
+	res := harnessResult{Sessions: sessions, Streams: streams, MB: mb, Mux: mux}
 
 	// Idle sessions, then one idle stream on each.
 	base := egress.stats(t)
 	obs := make([]*Outbound, sessions)
 	for i := range obs {
 		obs[i] = newOutbound()
-		if _, err := obs[i].ensureSession(ctx); err != nil {
+		if err := harnessIdleSession(ctx, obs[i]); err != nil {
 			t.Fatalf("session %d: %v", i, err)
 		}
 	}
@@ -531,6 +560,22 @@ func TestEgressHarness(t *testing.T) {
 	}
 	res.Download = flow(portDownload)
 	res.Upload = flow(portUpload)
+	if udpMB > 0 {
+		egress.profile(t, "cpu-start", fmt.Sprintf("egress-%d.cpu", portDatagrams))
+		before := egress.cpu(t)
+		start := time.Now()
+		moved, err := runDatagrams(ctx, ob, int64(udpMB)<<20, udpSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		after := egress.cpu(t)
+		egress.profile(t, "cpu-stop", "")
+		gb := float64(moved) / (1 << 30)
+		res.Datagrams = flowCost{MBps: float64(moved) / (1 << 20) / elapsed.Seconds(), ServerCPUSecPerGB: float64(after-before) / 1e9 / gb}
+		t.Logf("datagram %7.0f MB/s  egress %.2f CPU-s/GB  (%d-byte datagrams echoed, both ways counted)",
+			res.Datagrams.MBps, res.Datagrams.ServerCPUSecPerGB, udpSize)
+	}
 
 	t.Logf("idle session: %.0f B live on the egress, %.1f goroutines (over %d sessions)",
 		res.BytesPerIdleSession, res.GoroutinesPerSession, sessions)
@@ -645,4 +690,71 @@ func runSlowFlow(ctx context.Context, ob *Outbound, port uint16, moving func()) 
 			moving()
 		}
 	}
+}
+
+// harnessIdleSession opens ob's tunnel and has it reach the egress's mux, so
+// the egress holds a session as it would for a client between requests.
+func harnessIdleSession(ctx context.Context, ob *Outbound) error {
+	if !ob.wantTmux {
+		_, err := ob.ensureSession(ctx)
+		return err
+	}
+	s, err := ob.ensureTmSession(ctx)
+	if err != nil {
+		return err
+	}
+	// A tmux client sends nothing until its first frame; a ping makes the
+	// egress read the preface and build the session.
+	if err := s.writeControl(frPing, 0, 0); err != nil {
+		return err
+	}
+	select {
+	case <-s.confirmed:
+		return nil
+	case <-s.closed:
+		return s.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// runDatagrams sends total bytes of size-byte datagrams for the egress to
+// echo, keeping a bounded number in flight so none is dropped for want of
+// room, and returns the bytes moved both ways.
+func runDatagrams(ctx context.Context, ob *Outbound, total int64, size int) (int64, error) {
+	conn, err := ob.DialContext(ctx, N.NetworkUDP, M.ParseSocksaddrHostPort("192.0.2.1", portDatagrams))
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = conn.Close() }()
+	count := int(total / int64(size))
+	const inFlight = 128
+	credits := make(chan struct{}, inFlight)
+	for range inFlight {
+		credits <- struct{}{}
+	}
+	errc := make(chan error, 1)
+	go func() {
+		p := make([]byte, size)
+		for range count {
+			<-credits
+			if _, err := conn.Write(p); err != nil {
+				errc <- err
+				return
+			}
+		}
+		errc <- nil
+	}()
+	p := make([]byte, size+64)
+	var got int64
+	for i := 0; i < count; i++ {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, err := conn.Read(p)
+		if err != nil {
+			return 2 * got, fmt.Errorf("after %d of %d datagrams: %w", i, count, err)
+		}
+		got += int64(n)
+		credits <- struct{}{}
+	}
+	return 2 * got, <-errc
 }

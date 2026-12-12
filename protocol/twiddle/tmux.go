@@ -72,8 +72,13 @@ const (
 	// tmWindowSize is each stream's receive window. At yamux's 256 KiB a
 	// stream moved about half yamux's bulk throughput on loopback.
 	tmWindowSize = 1 << 20
-	// tmMaxFrame is the largest DATA payload.
-	tmMaxFrame = 32 << 10
+	// tmMaxFrame bounds a DATA frame, header and payload: twiddle's 64 KiB
+	// write batch, four maximum-size records. A writer with more to send
+	// fills frames to exactly this, so a bulk transfer is a run of
+	// maximum-size records with no short record between frames: a 32 KiB
+	// payload and its header spilled into a short third record, one record
+	// in three, where yamux's 256 KiB frames leave one in seventeen.
+	tmMaxFrame = 64 << 10
 	// tmPendMax bounds the bytes queued behind the writer on the wire; past
 	// it writers wait their turn.
 	tmPendMax = 256 << 10
@@ -181,9 +186,15 @@ func newTmSession(r io.Reader, w buffersConn, closer io.Closer, client bool, h t
 	if client {
 		s.coalesce = tmClientCoalesce
 		go s.keepalive(tmKeepAlive)
+		go s.readLoop()
 	}
-	go s.readLoop()
 	return s
+}
+
+// newTmServerSession is newTmSession for the egress, without a goroutine of
+// its own: the caller runs readLoop, which returns once the session closes.
+func newTmServerSession(r io.Reader, w buffersConn, closer io.Closer, h tmHandler) *tmSession {
+	return newTmSession(r, w, closer, false, h)
 }
 
 type countingReader struct {
@@ -779,7 +790,7 @@ func (s *tmSession) register(st *tmStream, d *tmDgram) (uint64, error) {
 	id := s.nextID
 	s.nextID += 2
 	if st != nil {
-		st.id = id
+		st.setID(id)
 		s.streams[id] = st
 	} else {
 		d.id = id
@@ -872,12 +883,13 @@ type tmStream struct {
 	notify                  chan struct{}
 	closeTimer              *time.Timer
 
-	credit    atomic.Int64
-	creditCh  chan struct{}
-	broken    atomic.Bool
-	wclosed   atomic.Bool
-	wmu       sync.Mutex
-	wdeadline atomic.Pointer[time.Time]
+	maxPayload int64
+	credit     atomic.Int64
+	creditCh   chan struct{}
+	broken     atomic.Bool
+	wclosed    atomic.Bool
+	wmu        sync.Mutex
+	wdeadline  atomic.Pointer[time.Time]
 	// finSent is set under wmu, so no DATA follows FIN, and read without
 	// it, so the read loop never waits on a writer.
 	finSent atomic.Bool
@@ -887,7 +899,15 @@ type tmStream struct {
 func newTmStream(s *tmSession, id uint64) *tmStream {
 	st := &tmStream{s: s, id: id, notify: make(chan struct{}, 1), creditCh: make(chan struct{}, 1)}
 	st.credit.Store(tmWindowSize)
+	st.setID(id)
 	return st
+}
+
+// setID sets the stream's id and the largest payload that, with its header,
+// fills a frame to tmMaxFrame.
+func (st *tmStream) setID(id uint64) {
+	st.id = id
+	st.maxPayload = int64(tmMaxFrame - len(appendFrameHeader(st.hdr[:0], frData, id, tmMaxFrame)))
 }
 
 func signal(ch chan struct{}) {
@@ -1082,7 +1102,7 @@ func (st *tmStream) Write(b []byte) (int, error) {
 			}
 			continue
 		}
-		n := min(int64(len(b)), credit, tmMaxFrame)
+		n := min(int64(len(b)), credit, st.maxPayload)
 		st.credit.Add(-n)
 		if err := st.s.write(appendFrameHeader(st.hdr[:0], frData, st.id, uint64(n)), b[:n]); err != nil {
 			return written, err
