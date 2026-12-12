@@ -204,11 +204,10 @@ type tmSession struct {
 	// push replaces that grace.
 	dlMu    sync.Mutex
 	closing bool
-	// batch numbers the pending buffer being filled; flushedWait, when set,
-	// runs once batch flushedAt is written to the transport.
-	batch       uint64
-	flushedAt   uint64
-	flushedWait func()
+	// batch numbers the pending buffer being filled; each of flushedWaits
+	// runs once its batch is written to the transport.
+	batch        uint64
+	flushedWaits []flushedWait
 
 	// maxActive bounds the streams and flows a peer may hold open on an
 	// egress session, counted by their slots; 0 is no bound.
@@ -293,24 +292,47 @@ func (s *tmSession) sendPreface() { _ = s.write() }
 
 // keepalive pings as yamux's client does, so the egress's idle timeout
 // spares a quiet but live session, and closes a session whose egress has
-// sent nothing since the last ping: every egress answers a ping.
+// answered nothing for an interval after a ping reached the transport: every
+// egress answers a ping. The clock starts when the ping is written, not
+// queued, so a ping waiting behind a slow upload is not taken for a dead
+// egress; a write that makes no progress at all ends the session through
+// tmWriteTimeout instead.
 func (s *tmSession) keepalive(interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
-	var seen uint64
-	pinged := false
+	type ping struct {
+		at    time.Time
+		reads uint64
+	}
+	var mu sync.Mutex
+	var queued bool
+	var written *ping
 	for {
 		select {
 		case <-t.C:
-			reads := s.reads.Load()
-			if pinged && reads == seen {
-				s.close(fmt.Errorf("tmux: no reply from the egress in %v", 2*interval))
-				return
+			mu.Lock()
+			if w := written; w != nil {
+				if s.reads.Load() != w.reads {
+					written = nil
+				} else if time.Since(w.at) >= interval {
+					mu.Unlock()
+					s.close(fmt.Errorf("tmux: no reply from the egress in %v after a ping", interval))
+					return
+				}
 			}
-			seen, pinged = reads, true
-			// Queued, so a tunnel whose writes are stuck cannot stop the
-			// next check from closing it.
-			s.queueControl(frPing, 0, 0)
+			send := !queued && written == nil
+			queued = queued || send
+			mu.Unlock()
+			if send {
+				// Reads counted from now: a reply can arrive before the
+				// write that carried the ping returns.
+				reads := s.reads.Load()
+				s.queueControlThen(frPing, 0, 0, func() {
+					mu.Lock()
+					queued, written = false, &ping{at: time.Now(), reads: reads}
+					mu.Unlock()
+				})
+			}
 		case <-s.closed:
 			return
 		}
@@ -560,11 +582,24 @@ func (s *tmSession) flush(turns int) {
 			s.endFlush(err)
 			return
 		}
-		if fn := s.flushedWait; fn != nil && len(out) > 0 && taken >= s.flushedAt {
-			s.flushedWait = nil
-			s.wmu.Unlock()
-			fn()
-			s.wmu.Lock()
+		if len(out) > 0 && len(s.flushedWaits) > 0 {
+			var due []func()
+			keep := s.flushedWaits[:0]
+			for _, w := range s.flushedWaits {
+				if taken >= w.batch {
+					due = append(due, w.fn)
+				} else {
+					keep = append(keep, w)
+				}
+			}
+			s.flushedWaits = keep
+			if len(due) > 0 {
+				s.wmu.Unlock()
+				for _, fn := range due {
+					fn()
+				}
+				s.wmu.Lock()
+			}
 		}
 	}
 	s.endFlush(nil)
@@ -609,6 +644,11 @@ func (s *tmSession) closeWhenFlushed() {
 	}
 	s.wmu.Unlock()
 	_ = s.Close()
+}
+
+type flushedWait struct {
+	batch uint64
+	fn    func()
 }
 
 var tmPendPool = sync.Pool{New: func() any { b := make([]byte, 0, tmPendMax); return &b }}
@@ -690,7 +730,7 @@ func (s *tmSession) queueControlThen(typ byte, id, value uint64, written func())
 	}
 	s.enqueue(f)
 	if written != nil {
-		s.flushedWait, s.flushedAt = written, s.batch
+		s.flushedWaits = append(s.flushedWaits, flushedWait{s.batch, written})
 	}
 	if s.flushing {
 		s.wmu.Unlock()
@@ -755,24 +795,24 @@ func (s *tmSession) IsClosed() bool {
 }
 
 var (
-	// tmGoAwayGrace is how long after GO_AWAY an egress still serves OPENs:
-	// those the client sent before it read GO_AWAY, which a client opens
-	// nothing after. A variable for tests.
-	tmGoAwayGrace = 10 * time.Second
+	// tmGoAwayGrace bounds how long after GO_AWAY is written an egress waits
+	// for the client's echo before it stops admitting opens anyway: a
+	// fallback for a client that never echoes, generous because a slow link
+	// can hold GO_AWAY in the socket buffers for long. A variable for tests.
+	tmGoAwayGrace = time.Minute
 	// tmDrainTimeout bounds how long a session going away may carry the
 	// streams it already had. A variable for tests.
 	tmDrainTimeout = 5 * time.Minute
 )
 
 // GoAway asks the client to open no more streams or flows on this session.
-// For tmGoAwayGrace after GO_AWAY is written to the transport it is
-// advisory, as HTTP/2's is for streams the peer already sent, so no dial
-// racing it fails: timing it from the write, not the call, keeps the time
-// GO_AWAY waits behind queued data on a slow link out of the grace, which
-// then only covers its flight to the client and the client's OPENs already
-// on the way back. After that the egress refuses opens and closes the
-// session once its streams and flows end, or at tmDrainTimeout from the call.
-// It does not wait on the tunnel.
+// The client echoes GO_AWAY when it reads it, after the last OPEN it sent
+// before then, so the egress serves every OPEN that arrives before the echo,
+// as HTTP/2 serves streams the peer already sent, and no dial racing it
+// fails; it refuses those after. Without an echo, admission ends
+// tmGoAwayGrace after GO_AWAY is written. The session then closes once its
+// streams and flows end, or at tmDrainTimeout from the call. It does not
+// wait on the tunnel.
 func (s *tmSession) GoAway() {
 	s.mu.Lock()
 	if s.localGoAway || s.dead {
@@ -914,14 +954,34 @@ func (s *tmSession) readFrames() error {
 		case frPong:
 		case frGoAway:
 			if !s.client {
+				// The client's echo: every OPEN it sent before reading our
+				// GO_AWAY has been read.
+				s.mu.Lock()
+				ours := s.localGoAway
+				s.mu.Unlock()
+				if ours {
+					s.endAdmission()
+				}
 				break
 			}
 			s.mu.Lock()
+			first := !s.remoteGoAway
 			s.remoteGoAway = true
 			empty := len(s.streams)+len(s.dgrams) == 0
 			s.mu.Unlock()
-			if empty {
-				s.closeWhenFlushed()
+			if first {
+				// Echo it behind any OPEN already past register, which
+				// holds openMu until its frame is queued; no OPEN follows,
+				// since register now refuses. Not on the read loop, which
+				// must not wait on an opener.
+				go func() {
+					s.openMu.Lock()
+					s.queueControl(frGoAway, 0, 0)
+					s.openMu.Unlock()
+					if empty {
+						s.closeWhenFlushed()
+					}
+				}()
 			}
 		default:
 			return fmt.Errorf("tmux: unknown frame type %d", typ)

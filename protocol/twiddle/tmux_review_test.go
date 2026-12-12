@@ -253,20 +253,17 @@ func TestTmuxEgressDatagramBatchIsSplit(t *testing.T) {
 	}
 }
 
-// A ping stuck behind a tunnel that takes no writes does not stop the client's
-// keepalive from closing the session, and closing it unblocks the write.
+// A ping stuck behind a tunnel that takes no writes does not keep a session
+// alive: the stalled write ends it, so the keepalive need not.
 func TestTmuxKeepaliveWithStuckWrites(t *testing.T) {
-	old := tmKeepAlive
-	tmKeepAlive = 30 * time.Millisecond
-	t.Cleanup(func() { tmKeepAlive = old })
+	oldKA, oldWT := tmKeepAlive, tmWriteTimeout
+	tmKeepAlive, tmWriteTimeout = 30*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { tmKeepAlive, tmWriteTimeout = oldKA, oldWT })
 	pr, pw := io.Pipe()
-	release, started := make(chan struct{}), make(chan struct{})
-	var c *hookConn
-	c = newHookConn(pr, blockFirst(release, started, &c))
+	c := &stallConn{hookConn: *newHookConn(pr, nil)}
 	go func() { _, _ = pw.Write(tmuxPreface) }()
 	// The keepalive's own ping is the tunnel's first write, and sticks.
 	cl := newTmSession(c, c, c, true, tmClient{})
-	<-started
 	select {
 	case <-cl.closed:
 	case <-time.After(5 * time.Second):
