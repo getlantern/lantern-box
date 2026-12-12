@@ -194,9 +194,21 @@ type tmSession struct {
 	// preface goes out with the session's first write.
 	preface []byte
 
-	// wdlSet is when writeOut last pushed the transport's write deadline.
-	// Only the writer holding flushing touches it.
+	// wdlSet is when writeOut last pushed the transport's write deadline,
+	// and group the slices of its current write. Only the writer holding
+	// flushing touches them.
 	wdlSet time.Time
+	group  [][]byte
+	// dlMu orders writeOut's deadline pushes against close, which sets
+	// closing before its closer bounds the last write with closeGrace: no
+	// push replaces that grace.
+	dlMu    sync.Mutex
+	closing bool
+	// batch numbers the pending buffer being filled; flushedWait, when set,
+	// runs once batch flushedAt is written to the transport.
+	batch       uint64
+	flushedAt   uint64
+	flushedWait func()
 
 	// maxActive bounds the streams and flows a peer may hold open on an
 	// egress session, counted by their slots; 0 is no bound.
@@ -445,23 +457,67 @@ func (s *tmSession) enqueue(bufs ...[]byte) {
 	}
 }
 
-// tmWriteTimeout bounds one transport write: a peer that stops reading for
-// this long, while its reads still reach us, ends the session. It is long
-// enough for the largest write, the pending buffer and a frame, at about
-// 64 kbit/s. A variable for tests.
+// tmWriteTimeout bounds how long the transport may take no write group: a
+// peer that stops reading for this long, while its reads still reach us,
+// ends the session. It bounds progress, not a whole write: writeOut writes in
+// groups of at most tmWriteGroup bytes and pushes the deadline before each,
+// so a link that moves a group a minute, about 1 KB/s, keeps its session. A
+// variable for tests.
 var tmWriteTimeout = time.Minute
 
-// writeOut writes to the transport, as the writer holding s.flushing, with a
-// write deadline pushed forward at most every eighth of tmWriteTimeout, so a
-// busy tunnel does not reset a timer per write. A write starts with at least
-// 7/8 of the timeout ahead of it.
+// tmWriteGroup is the most writeOut hands the transport at once: twiddle's
+// write batch, four maximum-size records, so grouping changes no record
+// boundary that a whole write would have had.
+const tmWriteGroup = 64 << 10
+
+var errStalled = errors.New("tmux: the peer took no write group in the write timeout")
+
+// writeOut writes bufs to the transport, as the writer holding s.flushing,
+// in groups of at most tmWriteGroup bytes, pushing the write deadline before
+// each (at most every 64th of tmWriteTimeout, so small writes do not reset a
+// timer each). It stops once the session is closing.
 func (s *tmSession) writeOut(bufs ...[]byte) error {
-	if now := time.Now(); now.Sub(s.wdlSet) >= tmWriteTimeout/8 {
+	for len(bufs) > 0 {
+		g, size := s.group[:0], 0
+		for len(bufs) > 0 && size < tmWriteGroup {
+			b := bufs[0]
+			if room := tmWriteGroup - size; len(b) > room {
+				g = append(g, b[:room])
+				bufs[0] = b[room:]
+				size += room
+				break
+			}
+			g = append(g, b)
+			size += len(b)
+			bufs = bufs[1:]
+		}
+		s.group = g
+		if err := s.pushWriteDeadline(); err != nil {
+			return err
+		}
+		_, err := s.w.WriteBuffers(g...)
+		clear(g)
+		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return fmt.Errorf("%w: %w", errStalled, err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *tmSession) pushWriteDeadline() error {
+	s.dlMu.Lock()
+	defer s.dlMu.Unlock()
+	if s.closing {
+		return errTmuxClosed
+	}
+	if now := time.Now(); now.Sub(s.wdlSet) >= tmWriteTimeout/64 {
 		_ = s.w.SetWriteDeadline(now.Add(tmWriteTimeout))
 		s.wdlSet = now
 	}
-	_, err := s.w.WriteBuffers(bufs...)
-	return err
+	return nil
 }
 
 // flush sends what is pending, as the writer that holds s.flushing: at most
@@ -469,7 +525,7 @@ func (s *tmSession) writeOut(bufs ...[]byte) error {
 // no limit.
 func (s *tmSession) flush(turns int) {
 	s.wmu.Lock()
-	for len(s.pend) > 0 || s.preface != nil {
+	for (len(s.pend) > 0 || s.preface != nil) && s.werr == nil {
 		if turns == 0 {
 			s.wmu.Unlock()
 			go s.flush(-1)
@@ -479,6 +535,10 @@ func (s *tmSession) flush(turns int) {
 		out, ends := s.pend, s.pendEnds
 		s.pend, s.pendEnds = s.spare, s.spareEnds
 		s.spare, s.spareEnds = nil, nil
+		taken := s.batch
+		if len(out) > 0 {
+			s.batch++
+		}
 		pre := s.preface
 		s.preface = nil
 		s.wcond.Broadcast()
@@ -499,6 +559,12 @@ func (s *tmSession) flush(turns int) {
 		if err != nil {
 			s.endFlush(err)
 			return
+		}
+		if fn := s.flushedWait; fn != nil && len(out) > 0 && taken >= s.flushedAt {
+			s.flushedWait = nil
+			s.wmu.Unlock()
+			fn()
+			s.wmu.Lock()
 		}
 	}
 	s.endFlush(nil)
@@ -605,7 +671,11 @@ var errControlBacklog = errors.New("tmux: control frames backed up")
 // until we read would deadlock it), and for timers and the keepalive. It
 // joins the pending buffer, in order with data, and when no writer is on the
 // wire a flusher goroutine takes it out.
-func (s *tmSession) queueControl(typ byte, id, value uint64) {
+func (s *tmSession) queueControl(typ byte, id, value uint64) { s.queueControlThen(typ, id, value, nil) }
+
+// queueControlThen is queueControl that runs written, if not nil, once the
+// frame has been written to the transport.
+func (s *tmSession) queueControlThen(typ byte, id, value uint64, written func()) {
 	var hdr [24]byte
 	f := appendFrameHeader(hdr[:0], typ, id, value)
 	s.wmu.Lock()
@@ -619,6 +689,9 @@ func (s *tmSession) queueControl(typ byte, id, value uint64) {
 		return
 	}
 	s.enqueue(f)
+	if written != nil {
+		s.flushedWait, s.flushedAt = written, s.batch
+	}
 	if s.flushing {
 		s.wmu.Unlock()
 		return
@@ -652,6 +725,9 @@ func (s *tmSession) close(err error) {
 		for _, d := range dgrams {
 			d.fail()
 		}
+		s.dlMu.Lock()
+		s.closing = true
+		s.dlMu.Unlock()
 		_ = s.closer.Close()
 		// Routes still dialing, for streams already forgotten too.
 		if s.cancelCtx != nil {
@@ -689,10 +765,14 @@ var (
 )
 
 // GoAway asks the client to open no more streams or flows on this session.
-// For tmGoAwayGrace it is advisory, as HTTP/2's is for streams the peer
-// already sent, so no dial racing it fails; after that the egress refuses
-// opens and closes the session once its streams and flows end, or at
-// tmDrainTimeout. It does not wait on the tunnel.
+// For tmGoAwayGrace after GO_AWAY is written to the transport it is
+// advisory, as HTTP/2's is for streams the peer already sent, so no dial
+// racing it fails: timing it from the write, not the call, keeps the time
+// GO_AWAY waits behind queued data on a slow link out of the grace, which
+// then only covers its flight to the client and the client's OPENs already
+// on the way back. After that the egress refuses opens and closes the
+// session once its streams and flows end, or at tmDrainTimeout from the call.
+// It does not wait on the tunnel.
 func (s *tmSession) GoAway() {
 	s.mu.Lock()
 	if s.localGoAway || s.dead {
@@ -701,11 +781,16 @@ func (s *tmSession) GoAway() {
 	}
 	s.localGoAway = true
 	s.goAwayTimers = []*time.Timer{
-		time.AfterFunc(tmGoAwayGrace, s.endAdmission),
 		time.AfterFunc(tmDrainTimeout, func() { s.close(errors.New("tmux: drain timed out")) }),
 	}
 	s.mu.Unlock()
-	s.queueControl(frGoAway, 0, 0)
+	s.queueControlThen(frGoAway, 0, 0, func() {
+		s.mu.Lock()
+		if !s.dead {
+			s.goAwayTimers = append(s.goAwayTimers, time.AfterFunc(tmGoAwayGrace, s.endAdmission))
+		}
+		s.mu.Unlock()
+	})
 }
 
 // endAdmission refuses opens from now on, closing the session if it has
