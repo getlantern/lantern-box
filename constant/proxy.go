@@ -3,6 +3,7 @@ package constant
 const (
 	TypeAmnezia    = "amnezia"
 	TypeALGeneva   = "algeneva"
+	TypeGlamour    = "glamour"
 	TypeHysteria2X = "hysteria2x"
 	TypeMeek       = "meek"
 	TypeOutline    = "outline"

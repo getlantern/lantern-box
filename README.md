@@ -162,6 +162,7 @@ Pick the protocol that fits your threat model.
 | **AmneziaWG** | WireGuard protocol fingerprinting | WireGuard keys | Yes |
 | **ALGeneva** | HTTP-level DPI (header inspection) | No | Yes |
 | **Hysteria2X** | QUIC Initial / SNI inspection (China's GFW) | Same as hysteria2 | Yes (stock hysteria2) |
+| **Glamour** | TLS ClientHello / SNI inspection, under any TLS outbound | No | No (any TLS server) |
 
 ---
 
@@ -723,6 +724,42 @@ The outbound is only registered in `with_quic` builds, the same as sing-box's hy
         "server_name": "example.com",
         "insecure": true
       }
+    }
+  ]
+}
+```
+
+### Glamour
+
+A TCP dialer that shapes the TLS ClientHello another outbound writes, with a [glamour](https://github.com/getlantern/glamour) spec's `tls.client_hello` rules. Other outbounds use it as their `detour`: vless, trojan, anytls, samizdat, or any outbound that honours `detour`. Their TLS stack's ClientHello goes out cut into the TLS records and TCP writes the spec asks for. The hello itself never changes, so the handshake still verifies, and the server needs nothing. Every byte after the ClientHello goes through untouched.
+
+| Option | Effect |
+|---|---|
+| `spec` | A glamour spec with `tls.client_hello` rules, **as a JSON string**. sing-box drops empty objects when it reads an outbound's options, which would change a spec written as an object. |
+| dial fields | As for any outbound. It dials the server address the outbound using it passes along, and resolves a domain with `domain_resolver` or `route.default_domain_resolver`. |
+
+A spec that doesn't compile, or has no `tls.client_hello` rules, doesn't stop the box. The outbound logs why at startup, and every dial through it fails with that reason. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
+
+Don't combine it with sing-box's own `tls.fragment` or `tls.record_fragment`, or samizdat's SNI fragmenting. The glamour outbound holds the first flight until the whole ClientHello has arrived, so it rejoins their pieces and then cuts the hello its own way.
+
+#### Client config
+
+```json
+{
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "YOUR_SERVER",
+      "server_port": 443,
+      "uuid": "YOUR_UUID",
+      "tls": { "enabled": true, "server_name": "example.com" },
+      "detour": "shape"
+    },
+    {
+      "type": "glamour",
+      "tag": "shape",
+      "spec": "{\"shaping\":1,\"rules\":[{\"on\":{\"unit\":\"tls.client_hello\",\"dir\":\"out\"},\"do\":[{\"split\":{\"field\":\"records\",\"pieces\":2,\"at\":[\"tls.sni.middle\"]}}]}]}"
     }
   ]
 }
