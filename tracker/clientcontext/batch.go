@@ -46,10 +46,12 @@ func (r *readPacketBatchReader) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr,
 		packet := r.cached.ReadCachedPacket()
 		r.cached = nil
 		if packet != nil {
+			// Copy leaves the rear headroom free rather than reserved, as
+			// sing's own cached-packet copy does, so there is nothing for
+			// PostReturn to give back.
 			buffer := r.options.Copy(packet.Buffer)
 			destination := packet.Destination
 			N.PutPacketBuffer(packet)
-			r.options.PostReturn(buffer)
 			return []*buf.Buffer{buffer}, []M.Socksaddr{destination}, nil
 		}
 	}

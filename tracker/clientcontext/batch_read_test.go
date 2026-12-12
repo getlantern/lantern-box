@@ -152,6 +152,28 @@ func TestReadPacketConnBatchReadReplaysFirstPacket(t *testing.T) {
 	assert.Equal(t, 3, batches)
 }
 
+// The replayed first datagram comes back with the headroom the copy loop
+// asked for, front and rear, whether or not its cached buffer had room.
+func TestReadPacketConnBatchReadReplayHeadroom(t *testing.T) {
+	for _, options := range []N.ReadWaitOptions{
+		{RearHeadroom: 16},
+		{FrontHeadroom: 32, RearHeadroom: 16},
+		{FrontHeadroom: 32, RearHeadroom: buf.BufferSize},
+	} {
+		c := newRead(t, [][]string{{"first"}, {"a"}})
+		r, ok := bufio.CreatePacketBatchReadWaiter(c)
+		require.True(t, ok)
+		r.InitializeReadWaiter(options)
+		bufs, _, err := r.WaitReadPackets()
+		require.NoError(t, err)
+		require.Len(t, bufs, 1)
+		assert.Equal(t, "first", string(bufs[0].Bytes()))
+		assert.GreaterOrEqual(t, bufs[0].Start(), options.FrontHeadroom)
+		assert.GreaterOrEqual(t, bufs[0].FreeLen(), options.RearHeadroom)
+		buf.ReleaseMulti(bufs)
+	}
+}
+
 // Creating a batch reader takes nothing: a copy loop that creates one and
 // then reads packet by packet still gets the first datagram first.
 func TestReadPacketConnBatchReaderUnusedKeepsFirstPacket(t *testing.T) {
