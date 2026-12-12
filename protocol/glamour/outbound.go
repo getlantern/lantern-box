@@ -1,9 +1,11 @@
 // Package glamour provides the glamour outbound: a TCP dialer that shapes,
 // with a glamour spec's tls.client_hello rules, the ClientHello that the
 // outbound dialing through it writes first. It is a detour: vless, trojan,
-// anytls, samizdat or any other outbound that honours `detour` dials its
-// server through it, and its TLS stack's ClientHello goes out cut into the
-// records and TCP writes the spec says, with every later byte untouched.
+// anytls or any other outbound that honours `detour` dials its server
+// through it, and its TLS stack's ClientHello goes out cut into the records
+// and TCP writes the spec says, with every later byte untouched. A server
+// that reads the ClientHello from its first record alone, as samizdat's
+// does, takes `segment` but not `split`.
 package glamour
 
 import (
@@ -18,6 +20,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
+	sbOption "github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -76,6 +79,25 @@ func compile(spec string) (*glamour.Program, error) {
 		return nil, errors.New("spec has no tls.client_hello rules")
 	}
 	return prog, nil
+}
+
+// CheckOptions compiles the spec of every glamour outbound in options and
+// returns the first that fails. A box still starts with a bad spec, with
+// that outbound disabled; a config check uses this to refuse it instead.
+func CheckOptions(options sbOption.Options) error {
+	for _, ob := range options.Outbounds {
+		if ob.Type != constant.TypeGlamour {
+			continue
+		}
+		o, ok := ob.Options.(*option.GlamourOutboundOptions)
+		if !ok {
+			continue
+		}
+		if _, err := compile(o.Spec); err != nil {
+			return fmt.Errorf("outbound %s: %w", ob.Tag, err)
+		}
+	}
+	return nil
 }
 
 // DialContext dials destination over TCP and returns the connection with

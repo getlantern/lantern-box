@@ -30,8 +30,9 @@ const glamourSNI = "proxy.glamour.example"
 // TestGlamourDetour sends an HTTPS-proxy outbound through a glamour
 // outbound as its detour. The proxy's ClientHello must reach the server cut
 // into the records the spec asks for, none holding the whole server name,
-// and a page must load through the proxy. The server address is given as a
-// domain, which the glamour outbound resolves.
+// and a page must load through the proxy. The server address is a domain
+// that only the route's default domain resolver knows, and the glamour
+// outbound resolves it there.
 func TestGlamourDetour(t *testing.T) {
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "ok")
@@ -46,15 +47,18 @@ func TestGlamourDetour(t *testing.T) {
 		clientPort = port("tcp")
 		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
 			"log": {"level": "error"},
-			"dns": {"servers": [{"type": "local", "tag": "local"}]},
+			"dns": {"servers": [
+				{"type": "local", "tag": "local"},
+				{"type": "hosts", "tag": "hosts", "predefined": {"proxy.glamour.test": "127.0.0.1"}}
+			]},
 			"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
 			"outbounds": [
-				{"type": "http", "tag": "proxy", "server": "localhost", "server_port": %d,
+				{"type": "http", "tag": "proxy", "server": "proxy.glamour.test", "server_port": %d,
 				 "tls": {"enabled": true, "server_name": %q, "insecure": true},
 				 "detour": "shape"},
 				{"type": "glamour", "tag": "shape", "spec": %q}
 			],
-			"route": {"final": "proxy", "default_domain_resolver": "local"}
+			"route": {"final": "proxy", "default_domain_resolver": "hosts"}
 		}`, clientPort, relay.port, glamourSNI,
 			`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"},
 			  "do": [{"split": {"field": "records", "pieces": 3, "at": ["tls.sni.middle"]}}]}]}`))
@@ -80,23 +84,30 @@ func TestGlamourDetour(t *testing.T) {
 	require.Contains(t, string(bytes.Join(recs, nil)), glamourSNI, "the records rejoin to the ClientHello")
 }
 
-// TestGlamourBadSpec builds a glamour outbound whose spec has no
-// tls.client_hello rules. The box must still start, and dialing through the
-// outbound must fail with the reason. The spec's empty objects must reach
-// glamour intact: it compiles, so the reason is the missing rules.
+// TestGlamourBadSpec builds glamour outbounds whose spec is missing,
+// doesn't compile, or has no tls.client_hello rules. The box must still
+// start, and dialing through each must fail with its reason. The last
+// spec's empty objects must reach glamour intact: it compiles, so the
+// reason is the missing rules.
 func TestGlamourBadSpec(t *testing.T) {
-	boxCtx := box.BaseContext()
-	b := startBoxOnFreePorts(t, boxCtx, func(func(string) uint16) option.Options {
-		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
-			"log": {"level": "panic"},
-			"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q}]
-		}`, `{"shaping": 1, "rules": [{"on": {"unit": "quic.datagram", "dir": "out"},
-			"do": [{"duplicate": {}, "branches": [[], [{"inject": {"size": 8, "content": {"random": {}}}}]]}]}]}`))
-	})
-	out, ok := b.Outbound().Outbound("shape")
-	require.True(t, ok)
-	_, err := out.DialContext(context.Background(), "tcp", M.ParseSocksaddr("127.0.0.1:1"))
-	require.ErrorContains(t, err, "no tls.client_hello rules")
+	for _, c := range []struct{ spec, want string }{
+		{``, "missing spec"},
+		{`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 99}}]}]}`, "compiling spec"},
+		{`{"shaping": 1, "rules": [{"on": {"unit": "quic.datagram", "dir": "out"},
+			"do": [{"duplicate": {}, "branches": [[], [{"inject": {"size": 8, "content": {"random": {}}}}]]}]}]}`, "no tls.client_hello rules"},
+	} {
+		boxCtx := box.BaseContext()
+		b := startBoxOnFreePorts(t, boxCtx, func(func(string) uint16) option.Options {
+			return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+				"log": {"level": "panic"},
+				"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q}]
+			}`, c.spec))
+		})
+		out, ok := b.Outbound().Outbound("shape")
+		require.True(t, ok)
+		_, err := out.DialContext(context.Background(), "tcp", M.ParseSocksaddr("127.0.0.1:1"))
+		require.ErrorContains(t, err, c.want)
+	}
 }
 
 func glamourOptions(ctx context.Context, t *testing.T, raw string) option.Options {

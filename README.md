@@ -731,16 +731,18 @@ The outbound is only registered in `with_quic` builds, the same as sing-box's hy
 
 ### Glamour
 
-A TCP dialer that shapes the TLS ClientHello another outbound writes, with a [glamour](https://github.com/getlantern/glamour) spec's `tls.client_hello` rules. Other outbounds use it as their `detour`: vless, trojan, anytls, samizdat, or any outbound that honours `detour`. Their TLS stack's ClientHello goes out cut into the TLS records and TCP writes the spec asks for. The hello itself never changes, so the handshake still verifies, and the server needs nothing. Every byte after the ClientHello goes through untouched.
+A TCP dialer that shapes the TLS ClientHello another outbound writes, with a [glamour](https://github.com/getlantern/glamour) spec's `tls.client_hello` rules. Other outbounds use it as their `detour`: vless, trojan, anytls, or any outbound that honours `detour`. Their TLS stack's ClientHello goes out cut into the TLS records and TCP writes the spec asks for. The hello itself never changes, so the handshake still verifies, and the server needs nothing. Every byte after the ClientHello goes through untouched.
 
 | Option | Effect |
 |---|---|
 | `spec` | A glamour spec with `tls.client_hello` rules, **as a JSON string**. sing-box drops empty objects when it reads an outbound's options, which would change a spec written as an object. |
 | dial fields | As for any outbound. It dials the server address the outbound using it passes along, and resolves a domain with `domain_resolver` or `route.default_domain_resolver`. |
 
-A spec that doesn't compile, or has no `tls.client_hello` rules, doesn't stop the box. The outbound logs why at startup, and every dial through it fails with that reason. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
+A spec that doesn't compile, or has no `tls.client_hello` rules, doesn't stop the box. The outbound logs why at startup, and every dial through it fails with that reason. `lantern-box check`, which a SIGHUP reload also runs first, refuses such a config.
 
-Don't combine it with sing-box's own `tls.fragment` or `tls.record_fragment`, or samizdat's SNI fragmenting. The glamour outbound holds the first flight until the whole ClientHello has arrived, so it rejoins their pieces and then cuts the hello its own way.
+**Samizdat:** use `segment` only. The samizdat server reads the ClientHello from the first TLS record alone to authenticate it, so a `split` into records fails authentication and the connection is masqueraded. TCP writes are fine, since the server reassembles them. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
+
+Don't combine it with sing-box's own `tls.fragment` or `tls.record_fragment`, or samizdat's own fragmenting. The glamour outbound holds the first flight until the whole ClientHello has arrived, so it rejoins their pieces and then cuts the hello its own way.
 
 #### Client config
 
