@@ -122,4 +122,14 @@ type TwiddleOutboundOptions struct {
 	// the cost of padding alone, and matches real TLS much less closely.
 	// twiddle rejects it.
 	StartShaping string `json:"start_shaping,omitempty"`
+
+	// Mux is the multiplexer the tunnel carries: "yamux", the default, which
+	// every egress speaks, or "tmux", twiddle's own, which costs an egress
+	// less CPU per byte and carries UDP as datagrams rather than over a
+	// stream. An egress tells the two apart from a tunnel's first byte, so
+	// one serves both. With "tmux", the outbound's first tunnel waits for
+	// the egress to answer in kind; an egress from before tmux rejects it,
+	// and the outbound then uses yamux for the rest of its life. Both twiddle
+	// and twiddle2 take it.
+	Mux string `json:"mux,omitempty"`
 }

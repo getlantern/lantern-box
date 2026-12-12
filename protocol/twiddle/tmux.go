@@ -1,0 +1,1513 @@
+package twiddle
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+// tmux is twiddle's own multiplexer, which a client opts into with the
+// outbound's mux option and an egress recognises from the session's first
+// byte (see Inbound.serveSession).
+//
+// It has no send loop. A writer that finds the tunnel idle writes its frame
+// to the twiddle conn itself; one that finds another writer mid-write appends
+// its frame to the session's pending buffer and returns, and the writer
+// already on the wire sends everything pending before it lets go. Frames
+// queued behind one another therefore leave as one twiddle write -- as few
+// full-size records and one socket write -- and none waits on a clock. The
+// pending buffer is bounded, past which writers wait their turn.
+//
+// One goroutine per session reads frames and hands DATA straight to the
+// stream's receive queue. Datagrams are frames of their own on a datagram
+// flow (OPEN_UDP), so UDP needs no UDP-over-stream framing, no per-flow
+// stream flow control, and a burst of them from the upstream is one write.
+//
+// Wire format, after the preface: every frame is a type (1 byte), an id
+// (varint) and a length (varint), then length bytes of payload. WINDOW, PING,
+// PONG and GO_AWAY carry their value in length and no payload. Varints are
+// QUIC's: the top two bits of the first byte give the length (1, 2, 4 or 8
+// bytes). Ids are odd and chosen by the client, which alone opens streams and
+// flows; id 0 is the session.
+const (
+	frData    = 0x0 // payload: stream bytes
+	frOpen    = 0x1 // payload: destination host:port
+	frOpenUDP = 0x2 // payload: connected (1 byte), destination host:port
+	frDgram   = 0x3 // payload: datagram, after a UoT address on an unconnected flow
+	frFin     = 0x4 // the sender writes no more on the stream
+	frRst     = 0x5 // the stream or flow is gone, both ways
+	frWindow  = 0x6 // length: credit granted
+	frPing    = 0x7 // length: opaque, echoed by PONG
+	frPong    = 0x8
+	frGoAway  = 0x9 // the sender takes no new streams; the session closes once empty
+)
+
+// tmuxPreface opens a tmux session in each direction: the client's first
+// application bytes, in the same record as its first frame, and the egress's
+// first bytes in reply. yamux's first byte is its version, 0, so an egress
+// tells the two apart from the first byte it reads, and a client knows from
+// the egress's that it speaks tmux.
+var tmuxPreface = []byte{0xf7, 'T', 'M', 0x01}
+
+// yamuxHeaderMin is how many bytes an egress that speaks only yamux reads
+// before it rejects the session (yamux's frame header). A client's first
+// write is padded to at least this, so such an egress always reads far
+// enough to reject it rather than waiting for more.
+const yamuxHeaderMin = yamuxHeaderLen
+
+const (
+	// tmWindowSize is each stream's receive window. At yamux's 256 KiB a
+	// stream moved about half yamux's bulk throughput on loopback.
+	tmWindowSize = 1 << 20
+	// tmMaxFrame is the largest DATA payload.
+	tmMaxFrame = 32 << 10
+	// tmPendMax bounds the bytes queued behind the writer on the wire; past
+	// it writers wait their turn.
+	tmPendMax = 256 << 10
+	// tmDgramQueue is how many datagrams a flow queues for its reader, past
+	// which new ones drop, as a socket's receive buffer would.
+	tmDgramQueue = 512
+	// tmReadBuffer is the frame reader's buffer, yamux's size. DATA and
+	// datagram payloads larger than it are read past it, straight into
+	// their own buffers.
+	tmReadBuffer = 4 << 10
+	// tmMaxOpen bounds an OPEN's payload, as the yamux path's prologue is.
+	tmMaxOpen = 1 + 4096
+	// tmMaxDgram is the largest DGRAM payload: a UoT address for a 255-byte
+	// domain and a 64 KiB datagram.
+	tmMaxDgram = 1 + 1 + 255 + 2 + 65535
+	// tmClientCoalesce caps a client write of frames queued together, so
+	// coalescing never makes a client record larger than one frame alone
+	// would: a burst of uplink datagrams leaves as packet-sized records, as
+	// each would over yamux, rather than as bulk-size records, which from a
+	// client read as an upload. A frame larger than it still goes whole.
+	tmClientCoalesce = 1400
+)
+
+var (
+	// tmKeepAlive is how often a client pings. A client that hears nothing
+	// from the egress across two pings closes the session. A variable for
+	// tests.
+	tmKeepAlive = 30 * time.Second
+	// tmCloseTimeout bounds how long a stream closed locally waits for the
+	// peer's FIN before it resets the stream, as yamux's StreamCloseTimeout
+	// does. A variable for tests.
+	tmCloseTimeout = time.Minute
+)
+
+var (
+	errTmuxClosed  = errors.New("tmux: session closed")
+	errStreamReset = errors.New("tmux: stream reset")
+	errTmGoAway    = errors.New("tmux: session going away")
+	// errNotTmux is a session whose egress answered with something other
+	// than tmux's preface: an egress that speaks only yamux.
+	errNotTmux    = errors.New("tmux: egress does not speak tmux")
+	errFlowWindow = errors.New("tmux: peer exceeded a stream's window")
+)
+
+// tmHandler takes the streams and flows a peer opens. Only the egress has
+// one that routes them.
+type tmHandler interface {
+	tmStream(st *tmStream, dest string)
+	tmDgram(d *tmDgram)
+}
+
+type tmSession struct {
+	r      *bufio.Reader
+	w      buffersConn
+	closer io.Closer
+	client bool
+	h      tmHandler
+	// reads counts reads from the conn, so a client's keepalive can tell a
+	// silent egress from a live one.
+	reads atomic.Uint64
+
+	wmu      sync.Mutex
+	wcond    sync.Cond
+	flushing bool
+	pend     []byte
+	// pendEnds marks where each queued write ends in pend, on a client,
+	// which flushes queued writes in groups of at most coalesce bytes.
+	pendEnds []int
+	coalesce int
+	werr     error
+	// preface goes out with the session's first write.
+	preface []byte
+
+	// openMu orders opens, so OPEN frames leave in the order of their ids,
+	// which the egress requires to grow. The read loop never takes it.
+	openMu       sync.Mutex
+	mu           sync.Mutex
+	streams      map[uint64]*tmStream
+	dgrams       map[uint64]*tmDgram
+	nextID       uint64
+	lastPeerID   uint64
+	dead         bool
+	localGoAway  bool
+	remoteGoAway bool
+
+	// confirmed closes when a client reads the egress's preface.
+	confirmed chan struct{}
+	pongBusy  atomic.Bool
+
+	closed    chan struct{}
+	closeOnce sync.Once
+	err       error
+}
+
+func newTmSession(r io.Reader, w buffersConn, closer io.Closer, client bool, h tmHandler) *tmSession {
+	s := &tmSession{
+		w: w, closer: closer, client: client, h: h,
+		streams: map[uint64]*tmStream{}, dgrams: map[uint64]*tmDgram{}, nextID: 1,
+		preface:   tmuxPreface,
+		confirmed: make(chan struct{}),
+		closed:    make(chan struct{}),
+	}
+	s.r = bufio.NewReaderSize(countingReader{r, &s.reads}, tmReadBuffer)
+	s.wcond.L = &s.wmu
+	if client {
+		s.coalesce = tmClientCoalesce
+		go s.keepalive(tmKeepAlive)
+	}
+	go s.readLoop()
+	return s
+}
+
+type countingReader struct {
+	io.Reader
+	n *atomic.Uint64
+}
+
+func (r countingReader) Read(b []byte) (int, error) {
+	r.n.Add(1)
+	return r.Reader.Read(b)
+}
+
+// sendPreface sends the egress's preface on its own, at once, so a client
+// learns the egress speaks tmux without waiting on its first stream's reply.
+func (s *tmSession) sendPreface() { _ = s.write() }
+
+// keepalive pings as yamux's client does, so the egress's idle timeout
+// spares a quiet but live session, and closes a session whose egress has
+// sent nothing since the last ping: every egress answers a ping.
+func (s *tmSession) keepalive(interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	var seen uint64
+	pinged := false
+	for {
+		select {
+		case <-t.C:
+			reads := s.reads.Load()
+			if pinged && reads == seen {
+				s.close(fmt.Errorf("tmux: no reply from the egress in %v", 2*interval))
+				return
+			}
+			seen, pinged = reads, true
+			if s.writeControl(frPing, 0, 0) != nil {
+				return
+			}
+		case <-s.closed:
+			return
+		}
+	}
+}
+
+func appendVarint(b []byte, v uint64) []byte {
+	switch {
+	case v < 1<<6:
+		return append(b, byte(v))
+	case v < 1<<14:
+		return append(b, 0x40|byte(v>>8), byte(v))
+	case v < 1<<30:
+		return append(b, 0x80|byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	default:
+		return append(b, 0xc0|byte(v>>56), byte(v>>48), byte(v>>40), byte(v>>32), byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+	}
+}
+
+func readVarint(r *bufio.Reader) (uint64, error) {
+	b, err := r.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	n := 1 << (b >> 6)
+	v := uint64(b & 0x3f)
+	for i := 1; i < n; i++ {
+		if b, err = r.ReadByte(); err != nil {
+			return 0, err
+		}
+		v = v<<8 | uint64(b)
+	}
+	return v, nil
+}
+
+func appendFrameHeader(b []byte, typ byte, id, length uint64) []byte {
+	b = append(b, typ)
+	b = appendVarint(b, id)
+	return appendVarint(b, length)
+}
+
+// write puts bufs on the tunnel as one write, or queues them behind the
+// writer already there. bufs are only read until write returns.
+func (s *tmSession) write(bufs ...[]byte) error {
+	n := 0
+	for _, b := range bufs {
+		n += len(b)
+	}
+	s.wmu.Lock()
+	for {
+		if s.werr != nil {
+			err := s.werr
+			s.wmu.Unlock()
+			return err
+		}
+		if !s.flushing {
+			break
+		}
+		if len(s.pend)+n <= tmPendMax || len(s.pend) == 0 {
+			if s.pend == nil {
+				s.pend = (*tmPendPool.Get().(*[]byte))[:0]
+			}
+			for _, b := range bufs {
+				s.pend = append(s.pend, b...)
+			}
+			if s.coalesce > 0 {
+				s.pendEnds = append(s.pendEnds, len(s.pend))
+			}
+			s.wmu.Unlock()
+			return nil
+		}
+		s.wcond.Wait()
+	}
+	s.flushing = true
+	if s.preface != nil {
+		bufs = s.withPreface(bufs, n)
+		s.preface = nil
+	}
+	s.wmu.Unlock()
+	_, err := s.w.WriteBuffers(bufs...)
+	s.wmu.Lock()
+	var spare []byte
+	var spareEnds []int
+	for err == nil && len(s.pend) > 0 {
+		out, ends := s.pend, s.pendEnds
+		s.pend, s.pendEnds = spare, spareEnds
+		s.wcond.Broadcast()
+		s.wmu.Unlock()
+		err = s.flushPending(out, ends)
+		s.wmu.Lock()
+		spare, spareEnds = out[:0], ends[:0]
+	}
+	// Pending buffers go back to the pool while the session is idle: an idle
+	// session holds none.
+	for _, b := range [][]byte{spare, s.pend} {
+		if b != nil && len(b) == 0 && cap(b) <= tmPendMax*2 {
+			tmPendPool.Put(&b)
+		}
+	}
+	if len(s.pend) == 0 {
+		s.pend, s.pendEnds = nil, nil
+	}
+	s.flushing = false
+	if err != nil && s.werr == nil {
+		s.werr = err
+	}
+	s.wcond.Broadcast()
+	s.wmu.Unlock()
+	if err != nil {
+		s.close(err)
+	}
+	return err
+}
+
+var tmPendPool = sync.Pool{New: func() any { b := make([]byte, 0, tmPendMax); return &b }}
+
+// withPreface puts the preface before the session's first frames. A
+// client's first write is padded with pings to the length a yamux-only
+// egress reads before it rejects the session.
+func (s *tmSession) withPreface(bufs [][]byte, n int) [][]byte {
+	out := make([][]byte, 0, len(bufs)+2)
+	out = append(out, s.preface)
+	out = append(out, bufs...)
+	if s.client {
+		var pad []byte
+		for total := len(s.preface) + n; total < yamuxHeaderMin; total += 3 {
+			pad = appendFrameHeader(pad, frPing, 0, 0)
+		}
+		if pad != nil {
+			out = append(out, pad)
+		}
+	}
+	return out
+}
+
+// flushPending writes what was queued. On a client it writes groups of whole
+// queued writes of at most s.coalesce bytes each: see tmClientCoalesce.
+func (s *tmSession) flushPending(out []byte, ends []int) error {
+	if s.coalesce == 0 {
+		_, err := s.w.WriteBuffers(out)
+		return err
+	}
+	start, cut := 0, 0
+	for _, end := range ends {
+		if end-start > s.coalesce && cut > start {
+			if _, err := s.w.WriteBuffers(out[start:cut]); err != nil {
+				return err
+			}
+			start = cut
+		}
+		cut = end
+	}
+	if cut > start {
+		_, err := s.w.WriteBuffers(out[start:cut])
+		return err
+	}
+	return nil
+}
+
+func (s *tmSession) writeControl(typ byte, id, value uint64) error {
+	var hdr [24]byte
+	return s.write(appendFrameHeader(hdr[:0], typ, id, value))
+}
+
+// writeControlAsync is writeControl for the read loop, which must not wait on
+// a write: a peer blocked writing to us until we read would deadlock it.
+func (s *tmSession) writeControlAsync(typ byte, id, value uint64) {
+	go func() { _ = s.writeControl(typ, id, value) }()
+}
+
+func (s *tmSession) close(err error) {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.err = err
+		s.dead = true
+		streams, dgrams := s.streams, s.dgrams
+		s.streams, s.dgrams = map[uint64]*tmStream{}, map[uint64]*tmDgram{}
+		s.mu.Unlock()
+		s.wmu.Lock()
+		if s.werr == nil {
+			s.werr = errTmuxClosed
+		}
+		s.wcond.Broadcast()
+		s.wmu.Unlock()
+		for _, st := range streams {
+			st.fail(errTmuxClosed)
+		}
+		for _, d := range dgrams {
+			d.fail()
+		}
+		_ = s.closer.Close()
+		// Last, so whoever waits on closed finds every stream and flow
+		// already failed and the conn closed.
+		close(s.closed)
+	})
+}
+
+// Close ends the session and every stream and flow on it at once.
+func (s *tmSession) Close() error {
+	s.close(errTmuxClosed)
+	return nil
+}
+
+func (s *tmSession) IsClosed() bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// GoAway tells the peer this end takes no new streams or flows. Those
+// running carry on, and the session closes once the last of them ends.
+func (s *tmSession) GoAway() error {
+	s.mu.Lock()
+	if s.localGoAway || s.dead {
+		s.mu.Unlock()
+		return nil
+	}
+	s.localGoAway = true
+	empty := len(s.streams)+len(s.dgrams) == 0
+	s.mu.Unlock()
+	err := s.writeControl(frGoAway, 0, 0)
+	if empty {
+		_ = s.Close()
+	}
+	return err
+}
+
+// goingAway reports whether either end has sent GO_AWAY: the session takes
+// no new streams.
+func (s *tmSession) goingAway() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.localGoAway || s.remoteGoAway
+}
+
+// active is how many streams and flows the session holds.
+func (s *tmSession) active() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.streams) + len(s.dgrams)
+}
+
+func (s *tmSession) readLoop() {
+	err := s.readPreface()
+	if err == nil {
+		err = s.readFrames()
+	}
+	s.close(err)
+}
+
+// readPreface reads the egress's preface on a client. The egress has read
+// the client's before the session exists.
+func (s *tmSession) readPreface() error {
+	if !s.client {
+		return nil
+	}
+	var p [4]byte
+	if _, err := io.ReadFull(s.r, p[:1]); err != nil {
+		return err
+	}
+	if p[0] != tmuxPreface[0] {
+		return errNotTmux
+	}
+	if _, err := io.ReadFull(s.r, p[1:]); err != nil {
+		return err
+	}
+	if !bytes.Equal(p[:], tmuxPreface) {
+		return errNotTmux
+	}
+	close(s.confirmed)
+	return nil
+}
+
+func (s *tmSession) readFrames() error {
+	for {
+		typ, err := s.r.ReadByte()
+		if err != nil {
+			return err
+		}
+		id, err := readVarint(s.r)
+		if err != nil {
+			return err
+		}
+		length, err := readVarint(s.r)
+		if err != nil {
+			return err
+		}
+		switch typ {
+		case frData:
+			if length > tmMaxFrame {
+				return fmt.Errorf("tmux: DATA frame of %d bytes", length)
+			}
+			if err := s.handleData(id, int(length)); err != nil {
+				return err
+			}
+		case frDgram:
+			if length > tmMaxDgram {
+				return fmt.Errorf("tmux: datagram of %d bytes", length)
+			}
+			if err := s.handleDgram(id, int(length)); err != nil {
+				return err
+			}
+		case frOpen, frOpenUDP:
+			if err := s.handleOpen(typ, id, length); err != nil {
+				return err
+			}
+		case frFin:
+			if st := s.stream(id); st != nil {
+				st.remoteFin()
+			}
+		case frRst:
+			s.mu.Lock()
+			st, d := s.streams[id], s.dgrams[id]
+			s.mu.Unlock()
+			if st != nil {
+				st.fail(errStreamReset)
+				st.forget()
+			}
+			if d != nil {
+				d.fail()
+				s.forget(id)
+			}
+		case frWindow:
+			if st := s.stream(id); st != nil {
+				st.grant(int64(length))
+			}
+		case frPing:
+			// One pong in flight at a time, so a peer flooding pings costs
+			// no more than one goroutine.
+			if s.pongBusy.CompareAndSwap(false, true) {
+				go func() {
+					_ = s.writeControl(frPong, 0, length)
+					s.pongBusy.Store(false)
+				}()
+			}
+		case frPong:
+		case frGoAway:
+			s.mu.Lock()
+			s.remoteGoAway = true
+			empty := len(s.streams)+len(s.dgrams) == 0
+			s.mu.Unlock()
+			if empty {
+				return nil
+			}
+		default:
+			return fmt.Errorf("tmux: unknown frame type %d", typ)
+		}
+	}
+}
+
+func (s *tmSession) stream(id uint64) *tmStream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.streams[id]
+}
+
+func (s *tmSession) handleOpen(typ byte, id, length uint64) error {
+	if s.client {
+		return errors.New("tmux: egress opened a stream")
+	}
+	if length == 0 || length > tmMaxOpen {
+		return fmt.Errorf("tmux: OPEN of %d bytes", length)
+	}
+	b := make([]byte, length)
+	if _, err := io.ReadFull(s.r, b); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	// Ids only grow, so one forgotten is never reused: frames for it are
+	// stale and dropped.
+	if id&1 == 0 || id <= s.lastPeerID {
+		s.mu.Unlock()
+		return fmt.Errorf("tmux: OPEN of id %d after %d", id, s.lastPeerID)
+	}
+	s.lastPeerID = id
+	if s.localGoAway || s.dead {
+		s.mu.Unlock()
+		s.writeControlAsync(frRst, id, 0)
+		return nil
+	}
+	if typ == frOpen {
+		st := newTmStream(s, id)
+		s.streams[id] = st
+		s.mu.Unlock()
+		go s.h.tmStream(st, string(b))
+		return nil
+	}
+	var dest M.Socksaddr
+	if len(b) > 1 {
+		dest = M.ParseSocksaddr(string(b[1:]))
+	}
+	if !dest.IsValid() {
+		s.mu.Unlock()
+		s.writeControlAsync(frRst, id, 0)
+		return nil
+	}
+	d := newTmDgram(s, id, b[0] == 1, dest)
+	s.dgrams[id] = d
+	s.mu.Unlock()
+	go s.h.tmDgram(d)
+	return nil
+}
+
+// tmChunk is a DATA payload held in a pooled buffer until it is read.
+type tmChunk struct {
+	bp  *[]byte
+	off int
+	n   int
+}
+
+var tmChunkPools = [...]struct {
+	size int
+	pool sync.Pool
+}{{size: 2 << 10}, {size: 16 << 10}, {size: tmMaxFrame}}
+
+func getChunk(n int) *[]byte {
+	for i := range tmChunkPools {
+		p := &tmChunkPools[i]
+		if n <= p.size {
+			if bp, ok := p.pool.Get().(*[]byte); ok {
+				return bp
+			}
+			b := make([]byte, p.size)
+			return &b
+		}
+	}
+	b := make([]byte, n)
+	return &b
+}
+
+func putChunk(bp *[]byte) {
+	for i := range tmChunkPools {
+		if p := &tmChunkPools[i]; len(*bp) == p.size {
+			p.pool.Put(bp)
+			return
+		}
+	}
+}
+
+func (s *tmSession) handleData(id uint64, n int) error {
+	st := s.stream(id)
+	if st == nil || n == 0 {
+		_, err := s.r.Discard(n)
+		return err
+	}
+	bp := getChunk(n)
+	if _, err := io.ReadFull(s.r, (*bp)[:n]); err != nil {
+		putChunk(bp)
+		return err
+	}
+	return st.push(tmChunk{bp: bp, n: n})
+}
+
+func (s *tmSession) handleDgram(id uint64, n int) error {
+	s.mu.Lock()
+	d := s.dgrams[id]
+	s.mu.Unlock()
+	if d == nil {
+		_, err := s.r.Discard(n)
+		return err
+	}
+	b := d.newBuffer(n)
+	if _, err := io.ReadFull(s.r, b.Extend(n)); err != nil {
+		b.Release()
+		return err
+	}
+	d.postReturn(b)
+	dest := d.dest
+	if !d.connect {
+		var err error
+		if dest, err = cutUoTAddr(b); err != nil {
+			b.Release()
+			return err
+		}
+	}
+	d.push(b, dest)
+	return nil
+}
+
+// cutUoTAddr removes a UoT address from the front of b and returns it.
+func cutUoTAddr(b *buf.Buffer) (M.Socksaddr, error) {
+	p := b.Bytes()
+	var d M.Socksaddr
+	var alen int
+	if len(p) < 1 {
+		return d, io.ErrUnexpectedEOF
+	}
+	switch p[0] {
+	case 0x00:
+		alen = 4
+	case 0x01:
+		alen = 16
+	case 0x02:
+		if len(p) < 2 {
+			return d, io.ErrUnexpectedEOF
+		}
+		alen = 1 + int(p[1])
+	default:
+		return d, fmt.Errorf("tmux: unknown address family %d", p[0])
+	}
+	if len(p) < 1+alen+2 {
+		return d, io.ErrUnexpectedEOF
+	}
+	switch p[0] {
+	case 0x00:
+		d.Addr = netip.AddrFrom4([4]byte(p[1:5]))
+	case 0x01:
+		// sing's UoT reader unmaps an IPv4-mapped address, and route rules
+		// and destination NAT compare against the IPv4 form.
+		d.Addr = netip.AddrFrom16([16]byte(p[1:17])).Unmap()
+	default:
+		d = M.ParseSocksaddrHostPort(string(p[2:2+int(p[1])]), 0)
+	}
+	d.Port = binary.BigEndian.Uint16(p[1+alen:])
+	b.Advance(1 + alen + 2)
+	return d, nil
+}
+
+// appendUoTAddr appends d as a UoT address: the form an unconnected flow's
+// datagrams carry their address in.
+func appendUoTAddr(w []byte, d M.Socksaddr) ([]byte, error) {
+	switch {
+	case d.IsDomain():
+		if len(d.Fqdn) > 255 {
+			return w, fmt.Errorf("tmux: domain too long")
+		}
+		w = append(w, 0x02, byte(len(d.Fqdn)))
+		w = append(w, d.Fqdn...)
+	case d.Addr.Is4() || d.Addr.Is4In6():
+		a := d.Addr.Unmap().As4()
+		w = append(w, 0x00)
+		w = append(w, a[:]...)
+	case d.Addr.Is6():
+		a := d.Addr.As16()
+		w = append(w, 0x01)
+		w = append(w, a[:]...)
+	default:
+		return w, fmt.Errorf("tmux: invalid destination %v", d)
+	}
+	return binary.BigEndian.AppendUint16(w, d.Port), nil
+}
+
+// register adds a stream or flow the client is opening. It fails once the
+// session is closed or going away.
+func (s *tmSession) register(st *tmStream, d *tmDgram) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.dead:
+		return 0, errTmuxClosed
+	case s.localGoAway || s.remoteGoAway:
+		return 0, errTmGoAway
+	}
+	id := s.nextID
+	s.nextID += 2
+	if st != nil {
+		st.id = id
+		s.streams[id] = st
+	} else {
+		d.id = id
+		s.dgrams[id] = d
+	}
+	return id, nil
+}
+
+// openStream opens a TCP stream to dest, sending its destination with the
+// open: no prologue, no round trip.
+func (s *tmSession) openStream(dest string) (*tmStream, error) {
+	if len(dest) == 0 || len(dest) > tmMaxOpen-1 {
+		return nil, fmt.Errorf("tmux: destination length %d out of range", len(dest))
+	}
+	st := newTmStream(s, 0)
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	id, err := s.register(st, nil)
+	if err != nil {
+		return nil, err
+	}
+	var hdr [24]byte
+	if err := s.write(appendFrameHeader(hdr[:0], frOpen, id, uint64(len(dest))), []byte(dest)); err != nil {
+		st.forget()
+		return nil, err
+	}
+	return st, nil
+}
+
+func (s *tmSession) openDgram(dest M.Socksaddr, connect bool) (*tmDgram, error) {
+	addr := dest.String()
+	if !dest.IsValid() || len(addr) > tmMaxOpen-1 {
+		return nil, fmt.Errorf("tmux: invalid destination %v", dest)
+	}
+	d := newTmDgram(s, 0, connect, dest)
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
+	id, err := s.register(nil, d)
+	if err != nil {
+		return nil, err
+	}
+	payload := make([]byte, 1, 1+len(addr))
+	if connect {
+		payload[0] = 1
+	}
+	payload = append(payload, addr...)
+	var hdr [24]byte
+	if err := s.write(appendFrameHeader(hdr[:0], frOpenUDP, id, uint64(len(payload))), payload); err != nil {
+		d.fail()
+		s.forget(id)
+		return nil, err
+	}
+	return d, nil
+}
+
+// forget drops id from the session. A session going away closes once it has
+// nothing left.
+func (s *tmSession) forget(id uint64) {
+	s.mu.Lock()
+	delete(s.streams, id)
+	delete(s.dgrams, id)
+	drained := !s.dead && (s.localGoAway || s.remoteGoAway) && len(s.streams)+len(s.dgrams) == 0
+	s.mu.Unlock()
+	if drained {
+		_ = s.Close()
+	}
+}
+
+// tmStream is one TCP stream: a net.Conn.
+//
+// Close is a full close, as yamux's is: it sends FIN, and drops what arrives
+// afterwards. The stream is forgotten once both ends have sent FIN, on a
+// reset, or tmCloseTimeout after a local Close the peer never answered.
+// CloseWrite sends FIN alone.
+type tmStream struct {
+	s  *tmSession
+	id uint64
+
+	mu sync.Mutex
+	q  []tmChunk
+	// qlen is the bytes queued; unacked the bytes received and not yet
+	// credited back, which the peer may not take past the window; consumed
+	// the bytes read since the last credit.
+	qlen, unacked, consumed int
+	rfin                    bool
+	rerr                    error
+	closed                  bool
+	forgotten               bool
+	rdeadline               time.Time
+	notify                  chan struct{}
+	closeTimer              *time.Timer
+
+	credit    atomic.Int64
+	creditCh  chan struct{}
+	broken    atomic.Bool
+	wclosed   atomic.Bool
+	wmu       sync.Mutex
+	wdeadline atomic.Pointer[time.Time]
+	// finSent is set under wmu, so no DATA follows FIN, and read without
+	// it, so the read loop never waits on a writer.
+	finSent atomic.Bool
+	hdr     [24]byte
+}
+
+func newTmStream(s *tmSession, id uint64) *tmStream {
+	st := &tmStream{s: s, id: id, notify: make(chan struct{}, 1), creditCh: make(chan struct{}, 1)}
+	st.credit.Store(tmWindowSize)
+	return st
+}
+
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (st *tmStream) push(c tmChunk) error {
+	st.mu.Lock()
+	if st.rerr != nil || st.closed || st.rfin {
+		st.mu.Unlock()
+		putChunk(c.bp)
+		return nil
+	}
+	st.unacked += c.n
+	if st.unacked > tmWindowSize {
+		st.mu.Unlock()
+		putChunk(c.bp)
+		return errFlowWindow
+	}
+	st.q = append(st.q, c)
+	st.qlen += c.n
+	st.mu.Unlock()
+	signal(st.notify)
+	return nil
+}
+
+func (st *tmStream) remoteFin() {
+	st.mu.Lock()
+	st.rfin = true
+	st.mu.Unlock()
+	signal(st.notify)
+	if st.finSent.Load() {
+		st.forget()
+	}
+}
+
+// fail ends the stream both ways with err.
+func (st *tmStream) fail(err error) {
+	st.mu.Lock()
+	if st.rerr == nil {
+		st.rerr = err
+	}
+	st.releaseQueue()
+	st.mu.Unlock()
+	st.broken.Store(true)
+	signal(st.notify)
+	signal(st.creditCh)
+}
+
+// releaseQueue returns what is queued to the pools. Call with st.mu held.
+func (st *tmStream) releaseQueue() {
+	for _, c := range st.q {
+		putChunk(c.bp)
+	}
+	st.q, st.qlen = nil, 0
+}
+
+func (st *tmStream) forget() {
+	st.mu.Lock()
+	if st.forgotten {
+		st.mu.Unlock()
+		return
+	}
+	st.forgotten = true
+	t := st.closeTimer
+	st.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
+	st.s.forget(st.id)
+}
+
+func (st *tmStream) grant(n int64) {
+	st.credit.Add(n)
+	signal(st.creditCh)
+}
+
+// wait blocks on ch until it fires, the session closes or deadline passes.
+func wait(ch chan struct{}, closed chan struct{}, deadline time.Time) error {
+	if deadline.IsZero() {
+		select {
+		case <-ch:
+			return nil
+		case <-closed:
+			return errTmuxClosed
+		}
+	}
+	d := time.Until(deadline)
+	if d <= 0 {
+		return os.ErrDeadlineExceeded
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return nil
+	case <-closed:
+		return errTmuxClosed
+	case <-t.C:
+		return os.ErrDeadlineExceeded
+	}
+}
+
+func (st *tmStream) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	for {
+		st.mu.Lock()
+		if st.closed {
+			st.mu.Unlock()
+			return 0, net.ErrClosed
+		}
+		if st.qlen > 0 {
+			n := 0
+			for n < len(b) && len(st.q) > 0 {
+				c := &st.q[0]
+				k := copy(b[n:], (*c.bp)[c.off:c.off+c.n])
+				n += k
+				c.off += k
+				c.n -= k
+				if c.n == 0 {
+					putChunk(c.bp)
+					st.q[0] = tmChunk{}
+					st.q = st.q[1:]
+				}
+			}
+			if len(st.q) == 0 {
+				st.q = st.q[:0:0]
+			}
+			st.qlen -= n
+			st.consumed += n
+			var credit int
+			if st.consumed >= tmWindowSize/2 && !st.rfin {
+				credit, st.consumed = st.consumed, 0
+				st.unacked -= credit
+			}
+			st.mu.Unlock()
+			if credit > 0 {
+				_ = st.s.writeControl(frWindow, st.id, uint64(credit))
+			}
+			return n, nil
+		}
+		if st.rerr != nil {
+			err := st.rerr
+			st.mu.Unlock()
+			return 0, err
+		}
+		if st.rfin {
+			st.mu.Unlock()
+			return 0, io.EOF
+		}
+		deadline := st.rdeadline
+		st.mu.Unlock()
+		if err := wait(st.notify, st.s.closed, deadline); err != nil {
+			return 0, err
+		}
+	}
+}
+
+func (st *tmStream) readErr() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.rerr != nil {
+		return st.rerr
+	}
+	return net.ErrClosed
+}
+
+func (st *tmStream) Write(b []byte) (int, error) {
+	st.wmu.Lock()
+	defer st.wmu.Unlock()
+	written := 0
+	for len(b) > 0 {
+		if st.broken.Load() {
+			return written, st.readErr()
+		}
+		if st.finSent.Load() || st.wclosed.Load() {
+			return written, net.ErrClosed
+		}
+		credit := st.credit.Load()
+		if credit <= 0 {
+			var deadline time.Time
+			if d := st.wdeadline.Load(); d != nil {
+				deadline = *d
+			}
+			if err := wait(st.creditCh, st.s.closed, deadline); err != nil {
+				return written, err
+			}
+			continue
+		}
+		n := min(int64(len(b)), credit, tmMaxFrame)
+		st.credit.Add(-n)
+		if err := st.s.write(appendFrameHeader(st.hdr[:0], frData, st.id, uint64(n)), b[:n]); err != nil {
+			return written, err
+		}
+		written += int(n)
+		b = b[n:]
+	}
+	return written, nil
+}
+
+// sendFin sends FIN once, after any Write in progress gives up, and reports
+// whether the peer had already sent its own.
+func (st *tmStream) sendFin() (bool, error) {
+	st.wclosed.Store(true)
+	signal(st.creditCh)
+	st.wmu.Lock()
+	var err error
+	if !st.finSent.Load() {
+		st.finSent.Store(true)
+		if !st.broken.Load() {
+			err = st.s.writeControl(frFin, st.id, 0)
+		}
+	}
+	st.wmu.Unlock()
+	st.mu.Lock()
+	done := st.rfin || st.rerr != nil
+	st.mu.Unlock()
+	return done, err
+}
+
+// Close ends the stream: see tmStream.
+func (st *tmStream) Close() error {
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return nil
+	}
+	st.closed = true
+	st.releaseQueue()
+	st.mu.Unlock()
+	signal(st.notify)
+	done, err := st.sendFin()
+	if done {
+		st.forget()
+		return err
+	}
+	st.mu.Lock()
+	if !st.forgotten {
+		st.closeTimer = time.AfterFunc(tmCloseTimeout, st.closeTimedOut)
+	}
+	st.mu.Unlock()
+	return err
+}
+
+// closeTimedOut resets a stream whose peer never answered its FIN.
+func (st *tmStream) closeTimedOut() {
+	st.mu.Lock()
+	gone := st.forgotten
+	st.mu.Unlock()
+	if gone {
+		return
+	}
+	st.fail(errStreamReset)
+	st.forget()
+	_ = st.s.writeControl(frRst, st.id, 0)
+}
+
+// CloseWrite sends FIN, leaving the stream readable.
+func (st *tmStream) CloseWrite() error {
+	done, err := st.sendFin()
+	if done {
+		st.forget()
+	}
+	return err
+}
+
+func (st *tmStream) LocalAddr() net.Addr  { return tmAddr{} }
+func (st *tmStream) RemoteAddr() net.Addr { return tmAddr{} }
+
+func (st *tmStream) SetDeadline(t time.Time) error {
+	_ = st.SetReadDeadline(t)
+	return st.SetWriteDeadline(t)
+}
+
+func (st *tmStream) SetReadDeadline(t time.Time) error {
+	st.mu.Lock()
+	st.rdeadline = t
+	st.mu.Unlock()
+	signal(st.notify)
+	return nil
+}
+
+func (st *tmStream) SetWriteDeadline(t time.Time) error {
+	st.wdeadline.Store(&t)
+	signal(st.creditCh)
+	return nil
+}
+
+type tmAddr struct{}
+
+func (tmAddr) Network() string { return "tmux" }
+func (tmAddr) String() string  { return "tmux" }
+
+// tmDgram is one UDP flow: an N.PacketConn with batch reads and writes for
+// the egress's relay, and a net.PacketConn (and, connected, a net.Conn) for
+// the client. It keeps its own idle timeout, so sing-box's canceler uses it
+// as it is rather than wrapping it in a conn that hides the batch read.
+type tmDgram struct {
+	s       *tmSession
+	id      uint64
+	connect bool
+	dest    M.Socksaddr
+
+	mu        sync.Mutex
+	q         []*buf.Buffer
+	qd        []M.Socksaddr
+	out       []*buf.Buffer
+	outd      []M.Socksaddr
+	closed    bool
+	rdeadline time.Time
+	notify    chan struct{}
+	// options is the copy loop's read options, so the read loop can leave
+	// the headroom it asks for in each datagram's buffer and a batch read
+	// needs no copy.
+	options atomic.Pointer[N.ReadWaitOptions]
+
+	timeout atomic.Int64
+	// active is when the last datagram went either way, as an offset from
+	// base, so idleness is timed on the monotonic clock.
+	base   time.Time
+	active atomic.Int64
+
+	wmu  sync.Mutex
+	hdrs []byte
+	ends []int
+	vec  [][]byte
+}
+
+var (
+	_ N.PacketConn            = (*tmDgram)(nil)
+	_ N.PacketBatchWriter     = (*tmDgram)(nil)
+	_ N.PacketBatchReadWaiter = (*tmDgram)(nil)
+)
+
+func newTmDgram(s *tmSession, id uint64, connect bool, dest M.Socksaddr) *tmDgram {
+	d := &tmDgram{s: s, id: id, connect: connect, dest: dest, notify: make(chan struct{}, 1), base: time.Now()}
+	return d
+}
+
+func (d *tmDgram) touch() {
+	now := int64(time.Since(d.base))
+	for {
+		last := d.active.Load()
+		if now <= last || d.active.CompareAndSwap(last, now) {
+			return
+		}
+	}
+}
+
+func (d *tmDgram) newBuffer(n int) *buf.Buffer {
+	if o := d.options.Load(); o != nil && o.NeedHeadroom() {
+		return o.NewBufferSize(n)
+	}
+	return buf.NewSize(n)
+}
+
+func (d *tmDgram) postReturn(b *buf.Buffer) {
+	if o := d.options.Load(); o != nil && o.RearHeadroom > 0 && b.Cap()+o.RearHeadroom <= b.RawCap() {
+		o.PostReturn(b)
+	}
+}
+
+func (d *tmDgram) push(b *buf.Buffer, from M.Socksaddr) {
+	d.mu.Lock()
+	if d.closed || len(d.q) >= tmDgramQueue {
+		d.mu.Unlock()
+		b.Release()
+		return
+	}
+	d.q = append(d.q, b)
+	d.qd = append(d.qd, from)
+	d.mu.Unlock()
+	d.touch()
+	signal(d.notify)
+}
+
+func (d *tmDgram) fail() {
+	d.mu.Lock()
+	d.closed = true
+	buf.ReleaseMulti(d.q)
+	d.q, d.qd = nil, nil
+	d.mu.Unlock()
+	signal(d.notify)
+}
+
+func (d *tmDgram) isClosed() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.closed
+}
+
+// Timeout and SetTimeout make the flow a canceler.PacketConn: a flow silent
+// both ways for the timeout ends with its next read.
+func (d *tmDgram) Timeout() time.Duration { return time.Duration(d.timeout.Load()) }
+
+func (d *tmDgram) SetTimeout(t time.Duration) bool {
+	d.timeout.Store(int64(t))
+	signal(d.notify)
+	return true
+}
+
+// waitQueue waits for queued datagrams, honouring the read deadline and the
+// idle timeout. d.mu is held on return when err is nil.
+func (d *tmDgram) waitQueue() error {
+	for {
+		d.mu.Lock()
+		if len(d.q) > 0 {
+			return nil
+		}
+		if d.closed {
+			d.mu.Unlock()
+			return net.ErrClosed
+		}
+		deadline := d.rdeadline
+		d.mu.Unlock()
+		if t := time.Duration(d.timeout.Load()); t > 0 {
+			idle := d.base.Add(time.Duration(d.active.Load()) + t)
+			if !time.Now().Before(idle) {
+				return os.ErrDeadlineExceeded
+			}
+			if deadline.IsZero() || idle.Before(deadline) {
+				deadline = idle
+			}
+		}
+		err := wait(d.notify, d.s.closed, deadline)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			d.mu.Lock()
+			own := d.rdeadline
+			d.mu.Unlock()
+			if !own.IsZero() && !time.Now().Before(own) {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (d *tmDgram) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
+	if err := d.waitQueue(); err != nil {
+		return M.Socksaddr{}, err
+	}
+	p, from := d.q[0], d.qd[0]
+	d.q[0], d.qd[0] = nil, M.Socksaddr{}
+	d.q, d.qd = d.q[1:], d.qd[1:]
+	d.mu.Unlock()
+	defer p.Release()
+	if p.Len() > b.FreeLen() {
+		return from, io.ErrShortBuffer
+	}
+	_, err := b.Write(p.Bytes())
+	return from, err
+}
+
+func (d *tmDgram) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	d.options.Store(&options)
+	return false
+}
+
+// WaitReadPackets hands over the queued datagrams, up to the copy loop's
+// batch size, each with the headroom it asked for.
+func (d *tmDgram) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	if err := d.waitQueue(); err != nil {
+		return nil, nil, err
+	}
+	k := len(d.q)
+	o := d.options.Load()
+	if o != nil && o.BatchSize > 0 && k > o.BatchSize {
+		k = o.BatchSize
+	}
+	clear(d.out)
+	d.out = append(d.out[:0], d.q[:k]...)
+	d.outd = append(d.outd[:0], d.qd[:k]...)
+	rest := copy(d.q, d.q[k:])
+	copy(d.qd, d.qd[k:])
+	clear(d.q[rest:])
+	d.q, d.qd = d.q[:rest], d.qd[:rest]
+	d.mu.Unlock()
+	if o != nil && o.NeedHeadroom() {
+		for i, b := range d.out {
+			if o.FrontHeadroom > b.Start() || o.RearHeadroom > b.FreeLen() {
+				nb := o.NewBufferSize(b.Len())
+				_, _ = nb.Write(b.Bytes())
+				o.PostReturn(nb)
+				b.Release()
+				d.out[i] = nb
+			}
+		}
+	}
+	return d.out, d.outd, nil
+}
+
+func (d *tmDgram) WritePacket(b *buf.Buffer, dest M.Socksaddr) error {
+	return d.WritePacketBatch([]*buf.Buffer{b}, []M.Socksaddr{dest})
+}
+
+// WritePacketBatch sends the datagrams as DGRAM frames, gathered straight
+// from the buffers: in one tunnel write from the egress, and from a client in
+// writes of at most tmClientCoalesce bytes unless one datagram is larger. It
+// releases the buffers.
+func (d *tmDgram) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	defer buf.ReleaseMulti(buffers)
+	if len(destinations) != len(buffers) {
+		return os.ErrInvalid
+	}
+	if len(buffers) == 0 {
+		return nil
+	}
+	if d.isClosed() {
+		return net.ErrClosed
+	}
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	h, ends := d.hdrs[:0], d.ends[:0]
+	for i, b := range buffers {
+		var addr [260]byte
+		a := addr[:0]
+		if !d.connect {
+			var err error
+			if a, err = appendUoTAddr(a, destinations[i]); err != nil {
+				return err
+			}
+		}
+		if len(a)+b.Len() > tmMaxDgram {
+			return fmt.Errorf("tmux: datagram too long: %d", b.Len())
+		}
+		h = appendFrameHeader(h, frDgram, d.id, uint64(len(a)+b.Len()))
+		h = append(h, a...)
+		ends = append(ends, len(h))
+	}
+	vec := d.vec[:0]
+	var err error
+	start, size, hstart := 0, 0, 0
+	for i, b := range buffers {
+		frame := ends[i] - hstart + b.Len()
+		if d.s.coalesce > 0 && size > 0 && size+frame > d.s.coalesce {
+			if err = d.s.write(vec[start:]...); err != nil {
+				break
+			}
+			start, size = len(vec), 0
+		}
+		vec = append(vec, h[hstart:ends[i]], b.Bytes())
+		size += frame
+		hstart = ends[i]
+	}
+	if err == nil {
+		err = d.s.write(vec[start:]...)
+	}
+	clear(vec)
+	d.hdrs, d.vec, d.ends = h[:0], vec[:0], ends[:0]
+	if err == nil {
+		d.touch()
+	}
+	return err
+}
+
+func (d *tmDgram) ReadFrom(p []byte) (int, net.Addr, error) {
+	b := buf.NewPacket()
+	defer b.Release()
+	from, err := d.ReadPacket(b)
+	if err != nil {
+		return 0, nil, err
+	}
+	n := copy(p, b.Bytes())
+	return n, from.UDPAddr(), nil
+}
+
+func (d *tmDgram) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if err := d.WritePacket(buf.As(p), M.SocksaddrFromNet(addr)); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (d *tmDgram) Read(p []byte) (int, error) {
+	n, _, err := d.ReadFrom(p)
+	return n, err
+}
+
+func (d *tmDgram) Write(p []byte) (int, error) {
+	if err := d.WritePacket(buf.As(p), d.dest); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// Close ends the flow both ways and tells the peer.
+func (d *tmDgram) Close() error {
+	d.mu.Lock()
+	was := d.closed
+	d.mu.Unlock()
+	d.fail()
+	if was {
+		return nil
+	}
+	d.s.forget(d.id)
+	if d.s.IsClosed() {
+		return nil
+	}
+	return d.s.writeControl(frRst, d.id, 0)
+}
+
+func (d *tmDgram) LocalAddr() net.Addr  { return tmAddr{} }
+func (d *tmDgram) RemoteAddr() net.Addr { return d.dest.UDPAddr() }
+
+func (d *tmDgram) SetDeadline(t time.Time) error { return d.SetReadDeadline(t) }
+
+func (d *tmDgram) SetReadDeadline(t time.Time) error {
+	d.mu.Lock()
+	d.rdeadline = t
+	d.mu.Unlock()
+	signal(d.notify)
+	return nil
+}
+
+func (d *tmDgram) SetWriteDeadline(time.Time) error { return nil }

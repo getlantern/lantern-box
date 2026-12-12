@@ -1,6 +1,7 @@
 package twiddle
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -42,6 +43,15 @@ type Inbound struct {
 	cfg                tw.ServerConfig
 	masqueradeUpstream string
 	typ                string
+
+	// tmMu guards the tmux sessions being served, which Close tells to go
+	// away.
+	tmMu       sync.Mutex
+	tmSessions map[*tmSession]struct{}
+	tmClosed   bool
+	// yamuxOnly serves every session with yamux without looking at its
+	// first byte, as an egress from before tmux did. For tests.
+	yamuxOnly bool
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
@@ -145,13 +155,106 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		return
 	}
 	peeked.release()
+	go i.serveSession(ctx, tconn, metadata, onClose)
+}
 
-	sess, err := yamux.Server(newServerMuxConn(tconn, serverIdleTimeout), serverMuxConfig())
+// serveSession runs the session's multiplexer: tmux when the client's first
+// bytes are tmux's preface, yamux otherwise. Every client from before tmux
+// speaks yamux, whose first byte is its version, 0. The byte read to tell
+// them apart is handed back to yamux's first read, so a yamux session costs
+// only that one-byte read, of a record that is a stream's opening.
+func (i *Inbound) serveSession(ctx context.Context, tconn buffersConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	mc := newServerMuxConn(tconn, serverIdleTimeout)
+	if !i.yamuxOnly {
+		var first [1]byte
+		if _, err := io.ReadFull(mc, first[:]); err != nil {
+			_ = mc.Close()
+			if onClose != nil {
+				onClose(masquerade.FirstRealError(err))
+			}
+			return
+		}
+		if first[0] == tmuxPreface[0] {
+			i.serveTmux(ctx, mc, tconn, metadata, onClose)
+			return
+		}
+		mc.prefix, mc.hasPrefix = first[0], true
+	}
+	sess, err := yamux.Server(mc, serverMuxConfig())
 	if err != nil {
-		N.CloseOnHandshakeFailure(tconn, onClose, err)
+		_ = N.CloseOnHandshakeFailure(mc, onClose, err)
 		return
 	}
-	go i.acceptStreams(ctx, sess, metadata, onClose)
+	i.acceptStreams(ctx, sess, metadata, onClose)
+}
+
+// serveTmux serves a tmux session whose preface's first byte mc has read.
+func (i *Inbound) serveTmux(ctx context.Context, mc *muxConn, tconn buffersConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	var rest [3]byte
+	if _, err := io.ReadFull(mc, rest[:]); err != nil || !bytes.Equal(rest[:], tmuxPreface[1:]) {
+		if err == nil {
+			err = errors.New("twiddle: bad tmux preface")
+		}
+		_ = N.CloseOnHandshakeFailure(mc, onClose, err)
+		return
+	}
+	s := newTmSession(mc, tconn, mc, false, &tmServer{i: i, ctx: ctx, metadata: metadata})
+	i.tmMu.Lock()
+	closing := i.tmClosed
+	if !closing {
+		if i.tmSessions == nil {
+			i.tmSessions = map[*tmSession]struct{}{}
+		}
+		i.tmSessions[s] = struct{}{}
+	}
+	i.tmMu.Unlock()
+	s.sendPreface()
+	if closing {
+		_ = s.GoAway()
+	}
+	<-s.closed
+	i.tmMu.Lock()
+	delete(i.tmSessions, s)
+	i.tmMu.Unlock()
+	if onClose != nil {
+		onClose(tmEndError(s.err))
+	}
+}
+
+// tmEndError is acceptEndError for tmux: a session that ended because
+// either end closed it reports nil.
+func tmEndError(err error) error {
+	if err == nil || errors.Is(err, errTmuxClosed) {
+		return nil
+	}
+	return masquerade.FirstRealError(err)
+}
+
+// tmServer routes a tmux session's streams and datagram flows.
+type tmServer struct {
+	i        *Inbound
+	ctx      context.Context
+	metadata adapter.InboundContext
+}
+
+func (h *tmServer) tmStream(st *tmStream, dest string) {
+	destination := M.ParseSocksaddr(dest)
+	h.i.logger.TraceContext(h.ctx, "twiddle tmux stream from ", h.metadata.Source, " to ", destination)
+	md := h.metadata
+	md.Inbound = h.i.Tag()
+	md.InboundType = h.i.typ
+	md.Destination = destination
+	h.i.router.RouteConnectionEx(h.ctx, st, md, nil)
+}
+
+func (h *tmServer) tmDgram(d *tmDgram) {
+	h.i.logger.TraceContext(h.ctx, "twiddle tmux datagram flow from ", h.metadata.Source, " to ", d.dest)
+	md := h.metadata
+	md.Inbound = h.i.Tag()
+	md.InboundType = h.i.typ
+	md.Network = N.NetworkUDP
+	md.Destination = d.dest
+	h.i.router.RoutePacketConnectionEx(h.ctx, d, md, nil)
 }
 
 func (i *Inbound) acceptStreams(ctx context.Context, sess *yamux.Session, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -302,7 +405,20 @@ func (i *Inbound) Start(stage adapter.StartStage) error {
 	return i.listener.Start()
 }
 
+// Close stops accepting connections and tells every tmux session to go away:
+// its streams and flows run on, and its client opens new ones on a new
+// tunnel. yamux sessions run on as they always have.
 func (i *Inbound) Close() error {
+	i.tmMu.Lock()
+	i.tmClosed = true
+	sessions := make([]*tmSession, 0, len(i.tmSessions))
+	for s := range i.tmSessions {
+		sessions = append(sessions, s)
+	}
+	i.tmMu.Unlock()
+	for _, s := range sessions {
+		_ = s.GoAway()
+	}
 	if i.listener != nil {
 		return i.listener.Close()
 	}
