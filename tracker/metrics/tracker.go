@@ -45,6 +45,10 @@ type MetricsTracker struct {
 	// byte counts the flush loop moves to proxy.io and proxy.destination.io.
 	liveMu sync.Mutex
 	live   map[*attributes]struct{}
+	// releasing counts releases taken off live but not yet flushed, so
+	// Close can wait for them; closed is set once Close has started waiting.
+	releasing sync.WaitGroup
+	closed    bool
 }
 
 // flushInterval is how often the bytes counted on open connections are added
@@ -67,12 +71,17 @@ func NewTracker(ctx context.Context) *MetricsTracker {
 }
 
 // Close stops the flush loop and adds the bytes counted on connections still
-// open.
+// open, and on connections closing, before it returns: call it after the
+// connections' box has closed and before the meter provider shuts down.
 func (t *MetricsTracker) Close() error {
 	if t.cancel != nil {
 		t.cancel()
 		<-t.loopDone
 	}
+	t.liveMu.Lock()
+	t.closed = true
+	t.liveMu.Unlock()
+	t.releasing.Wait()
 	t.flushAll()
 	return nil
 }
@@ -111,12 +120,20 @@ func (t *MetricsTracker) register(attrs *attributes) {
 }
 
 // release adds attrs' remaining counts and stops the flush loop adding them.
+// Until it has, Close waits for it.
 func (t *MetricsTracker) release(attrs *attributes) {
 	t.liveMu.Lock()
 	delete(t.live, attrs)
+	tracked := !t.closed
+	if tracked {
+		t.releasing.Add(1)
+	}
 	t.liveMu.Unlock()
 	attrs.released.Store(true)
 	attrs.flush()
+	if tracked {
+		t.releasing.Done()
+	}
 }
 
 func (t *MetricsTracker) flushLoop() {
@@ -126,6 +143,10 @@ func (t *MetricsTracker) flushLoop() {
 	for {
 		select {
 		case <-t.ctx.Done():
+			// Cancelled with the box's context rather than closed: add what
+			// open connections have counted, so a shutdown that never reaches
+			// Close loses nothing the meter provider can still export.
+			t.flushAll()
 			return
 		case <-tick.C:
 			t.flushAll()

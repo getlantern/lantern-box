@@ -58,8 +58,9 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 // Close mirrors Conn.Close: metrics once, then forward the close.
 func (c *PacketConn) Close() error {
 	if !c.closed.Swap(true) {
-		c.tracker.release(c.attrs)
+		// The session's duration ends now, not after the final flush.
 		duration := time.Since(c.startTime).Milliseconds()
+		c.tracker.release(c.attrs)
 		c.tracker.Leave(duration, c.attrs)
 		c.tracker.recordGoodput(c.rxBytes.Load(), duration, c.attrs)
 	}
