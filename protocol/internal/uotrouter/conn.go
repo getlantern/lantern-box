@@ -91,7 +91,16 @@ func (c *serverConn) touch() { c.active.Store(time.Now().UnixNano()) }
 func (c *serverConn) Timeout() time.Duration { return time.Duration(c.timeout.Load()) }
 
 func (c *serverConn) SetTimeout(timeout time.Duration) bool {
-	if err := c.stream.SetReadDeadline(time.Time{}); err != nil {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	previous := c.idleDeadline
+	c.idleDeadline = time.Time{}
+	if timeout > 0 {
+		c.idleDeadline = time.Now().Add(timeout)
+	}
+	// A blocked read keeps the caller's deadline and gets the new idle one.
+	if err := c.stream.SetReadDeadline(c.effectiveDeadline()); err != nil {
+		c.idleDeadline = previous
 		return false
 	}
 	c.timeout.Store(int64(timeout))
@@ -122,9 +131,9 @@ func (c *serverConn) effectiveDeadline() time.Time {
 // eighth of the timeout stale, so a busy association does not reset a timer
 // per read.
 func (c *serverConn) pushIdleDeadline(now time.Time) {
-	t := time.Duration(c.timeout.Load())
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
+	t := time.Duration(c.timeout.Load())
 	if t <= 0 {
 		if !c.idleDeadline.IsZero() {
 			c.idleDeadline = time.Time{}
@@ -179,11 +188,22 @@ func (c *serverConn) fill(need int) error {
 		if err == nil {
 			continue
 		}
-		if errors.Is(err, os.ErrDeadlineExceeded) && !c.deadlineExpired(time.Now()) {
+		if isTimeout(err) && !c.deadlineExpired(time.Now()) {
 			continue
 		}
 		return err
 	}
+}
+
+// isTimeout reports whether err is a read deadline passing. Streams that
+// aren't sockets, such as yamux's, report it with their own net.Error rather
+// than os.ErrDeadlineExceeded.
+func isTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // next parses one datagram from the buffer. When the buffer does not hold a
@@ -216,7 +236,9 @@ func (c *serverConn) next() (payload []byte, destination M.Socksaddr, need int, 
 		case 0x00:
 			destination.Addr = netip.AddrFrom4([4]byte(b[1:5]))
 		case 0x01:
-			destination.Addr = netip.AddrFrom16([16]byte(b[1:17]))
+			// sing's UoT reader unmaps an IPv4-mapped address, and route
+			// rules and destination NAT compare against the IPv4 form.
+			destination.Addr = netip.AddrFrom16([16]byte(b[1:17])).Unmap()
 		case 0x02:
 			destination = M.ParseSocksaddrHostPort(string(b[2:2+int(b[1])]), 0)
 		}

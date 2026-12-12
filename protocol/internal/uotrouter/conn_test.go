@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/netip"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/yamux"
 
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -100,12 +105,54 @@ func TestServerConnReadsBurstAsOneBatch(t *testing.T) {
 	buf.ReleaseMulti(bs)
 }
 
-// An association idle both ways for its timeout ends with its next read;
-// writes the other way keep it open.
-func TestServerConnIdleTimeout(t *testing.T) {
+// yamuxPipe returns the two ends of a yamux stream, the stream twiddle
+// carries UoT on, whose deadline error is yamux's own rather than
+// os.ErrDeadlineExceeded.
+func yamuxPipe(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
+	ca, cb := net.Pipe()
+	client, err := yamux.Client(ca, nil)
+	require.NoError(t, err)
+	server, err := yamux.Server(cb, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		s, err := server.AcceptStream()
+		if err == nil {
+			accepted <- s
+		}
+		close(accepted)
+	}()
+	a, err := client.OpenStream()
+	require.NoError(t, err)
+	// yamux announces a stream with its first frame.
+	_, err = a.Write([]byte{})
+	require.NoError(t, err)
+	b, ok := <-accepted
+	require.True(t, ok)
+	return a, b
+}
+
+func netPipe(t *testing.T) (net.Conn, net.Conn) {
+	t.Helper()
 	a, b := net.Pipe()
 	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
-	go func() { _, _ = bytes.NewBuffer(nil).ReadFrom(a) }()
+	return a, b
+}
+
+// An association idle both ways for its timeout ends with its next read;
+// writes the other way keep it open, with nothing read, whichever error the
+// stream gives for a passed deadline.
+func TestServerConnIdleTimeout(t *testing.T) {
+	for name, streams := range map[string]func(*testing.T) (net.Conn, net.Conn){"pipe": netPipe, "yamux": yamuxPipe} {
+		t.Run(name, func(t *testing.T) { testServerConnIdleTimeout(t, streams) })
+	}
+}
+
+func testServerConnIdleTimeout(t *testing.T, streams func(*testing.T) (net.Conn, net.Conn)) {
+	a, b := streams(t)
+	go func() { _, _ = io.Copy(io.Discard, a) }()
 	server := newServerConn(b, uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")})
 	require.True(t, server.SetTimeout(300*time.Millisecond))
 	server.InitializeReadWaiter(N.ReadWaitOptions{})
@@ -138,7 +185,7 @@ func TestServerConnIdleTimeout(t *testing.T) {
 	close(stop)
 	select {
 	case err := <-done:
-		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.True(t, isTimeout(err), "read ended with %v", err)
 		assert.Less(t, time.Since(start), 1500*time.Millisecond)
 	case <-time.After(3 * time.Second):
 		t.Fatal("an idle association's read never ended")
@@ -156,6 +203,102 @@ func TestServerConnCallerDeadline(t *testing.T) {
 	_, err := server.ReadPacket(buf.New())
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 	assert.Less(t, time.Since(start), time.Second)
+}
+
+// Changing the timeout under a blocked read keeps the caller's deadline and
+// applies the new idle one, rather than leaving the read without either.
+func TestServerConnSetTimeoutDuringRead(t *testing.T) {
+	read := func(server *serverConn) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := server.ReadPacket(buf.New())
+			done <- err
+		}()
+		time.Sleep(50 * time.Millisecond)
+		return done
+	}
+	wait := func(t *testing.T, done <-chan error) {
+		t.Helper()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		case <-time.After(2 * time.Second):
+			t.Fatal("the blocked read lost its deadline")
+		}
+	}
+
+	t.Run("caller deadline", func(t *testing.T) {
+		_, b := netPipe(t)
+		server := newServerConn(b, uot.Request{IsConnect: true})
+		require.True(t, server.SetTimeout(time.Minute))
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+		done := read(server)
+		require.True(t, server.SetTimeout(2*time.Minute))
+		wait(t, done)
+	})
+	t.Run("shorter timeout", func(t *testing.T) {
+		_, b := netPipe(t)
+		server := newServerConn(b, uot.Request{IsConnect: true})
+		require.True(t, server.SetTimeout(time.Minute))
+		done := read(server)
+		require.True(t, server.SetTimeout(200*time.Millisecond))
+		wait(t, done)
+	})
+}
+
+// An IPv4 destination sent in IPv4-mapped IPv6 form reads as IPv4, as sing's
+// UoT reader gives it, so route rules and destination NAT match it.
+func TestServerConnUnmapsMappedIPv4(t *testing.T) {
+	mapped := netip.MustParseAddr("::ffff:192.0.2.9").As16()
+	frame := append([]byte{0x01}, mapped[:]...)
+	frame = append(frame, 0, 53, 0, 2, 'h', 'i')
+
+	a, b := netPipe(t)
+	go func() { _, _ = a.Write(frame) }()
+	server := newServerConn(b, uot.Request{})
+	server.InitializeReadWaiter(N.ReadWaitOptions{})
+	bs, ds, err := server.WaitReadPackets()
+	require.NoError(t, err)
+	buf.ReleaseMulti(bs)
+
+	c, d := netPipe(t)
+	go func() { _, _ = c.Write(frame) }()
+	sing := uot.NewConn(d, uot.Request{})
+	pb := buf.New()
+	defer pb.Release()
+	want, err := sing.ReadPacket(pb)
+	require.NoError(t, err)
+
+	require.Equal(t, want, ds[0])
+	assert.True(t, ds[0].Addr.Is4(), "got %v", ds[0])
+}
+
+// writeCounter counts the writes to the stream beneath.
+type writeCounter struct {
+	net.Conn
+	writes atomic.Int32
+}
+
+func (c *writeCounter) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(p)
+}
+
+// A batch from the destination goes out in one stream write, not one per
+// datagram.
+func TestServerConnWritesBatchInOneWrite(t *testing.T) {
+	a, b := netPipe(t)
+	go func() { _, _ = io.Copy(io.Discard, a) }()
+	stream := &writeCounter{Conn: b}
+	server := newServerConn(stream, uot.Request{})
+	bufs := make([]*buf.Buffer, 16)
+	dests := make([]M.Socksaddr, 16)
+	for i := range bufs {
+		bufs[i] = buf.As(bytes.Repeat([]byte{byte(i)}, 1200))
+		dests[i] = M.ParseSocksaddr("192.0.2.1:443")
+	}
+	require.NoError(t, server.WritePacketBatch(bufs, dests))
+	assert.Equal(t, int32(1), stream.writes.Load())
 }
 
 type noDeadlineConn struct{ net.Conn }
