@@ -45,7 +45,10 @@ type serverConn struct {
 	dests   []M.Socksaddr
 
 	timeout atomic.Int64 // ns; 0 is none
-	active  atomic.Int64 // unix ns of the last datagram either way
+	// active is when the last whole datagram went either way, as an offset
+	// from base, so idleness is timed on the monotonic clock.
+	base   time.Time
+	active atomic.Int64
 
 	// deadlineMu orders the read deadlines set on the stream: the idle
 	// deadline the reader sets and the one a caller sets with SetReadDeadline.
@@ -78,12 +81,27 @@ const (
 )
 
 func newServerConn(stream net.Conn, request uot.Request) *serverConn {
-	c := &serverConn{stream: stream, isConnect: request.IsConnect, destination: request.Destination}
+	c := &serverConn{stream: stream, isConnect: request.IsConnect, destination: request.Destination, base: time.Now()}
 	c.touch()
 	return c
 }
 
-func (c *serverConn) touch() { c.active.Store(time.Now().UnixNano()) }
+// touch records a whole datagram going either way now. The reader and a
+// writer touch concurrently, so it only ever moves the time on.
+func (c *serverConn) touch() {
+	now := int64(time.Since(c.base))
+	for {
+		last := c.active.Load()
+		if now <= last || c.active.CompareAndSwap(last, now) {
+			return
+		}
+	}
+}
+
+// idleFor is how long since the last whole datagram either way.
+func (c *serverConn) idleFor() time.Duration {
+	return time.Since(c.base) - time.Duration(c.active.Load())
+}
 
 // Timeout and SetTimeout make the conn a canceler.PacketConn: an association
 // silent both ways for the timeout ends with its next read. A stream without
@@ -130,7 +148,7 @@ func (c *serverConn) effectiveDeadline() time.Time {
 // idleFrom is when the association goes idle for timeout t: t after the
 // last whole datagram either way. A fragment of a datagram doesn't count.
 func (c *serverConn) idleFrom(t time.Duration) time.Time {
-	return time.Unix(0, c.active.Load()).Add(t)
+	return c.base.Add(time.Duration(c.active.Load()) + t)
 }
 
 // pushIdleDeadline moves the idle deadline to a timeout after the last
@@ -165,7 +183,7 @@ func (c *serverConn) deadlineExpired(now time.Time) bool {
 		return true
 	}
 	t := time.Duration(c.timeout.Load())
-	if t > 0 && now.Sub(time.Unix(0, c.active.Load())) >= t {
+	if t > 0 && c.idleFor() >= t {
 		return true
 	}
 	// The deadline that fired is no longer in force: the association was
@@ -360,6 +378,9 @@ func (c *serverConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.So
 			if _, err := c.stream.Write(w); err != nil {
 				return err
 			}
+			// The rest of the batch can wait on the stream's flow control;
+			// what has gone out is activity.
+			c.touch()
 			w = w[:0]
 		}
 		if !c.isConnect {
@@ -375,7 +396,9 @@ func (c *serverConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.So
 	if cap(w) <= writeChunk+maxFrame {
 		c.wbuf = w[:0]
 	}
-	c.touch()
+	if err == nil {
+		c.touch()
+	}
 	return err
 }
 

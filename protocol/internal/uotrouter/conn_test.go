@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -243,6 +244,95 @@ func TestServerConnIdleCountsWholeDatagrams(t *testing.T) {
 			require.NoError(t, err)
 		}
 	})
+}
+
+// The idle deadline is timed on the monotonic clock, so a step in the wall
+// clock neither ends an active association nor keeps an idle one open.
+func TestServerConnIdleDeadlineMonotonic(t *testing.T) {
+	_, b := netPipe(t)
+	server := newServerConn(b, uot.Request{IsConnect: true})
+	idle := server.idleFrom(time.Minute)
+	assert.Contains(t, idle.String(), " m=", "the idle deadline has no monotonic reading")
+	assert.InDelta(t, float64(time.Minute), float64(time.Until(idle)), float64(time.Second))
+}
+
+// touch only ever moves the last activity on, whichever of the reader and
+// the writer gets there last.
+func TestServerConnTouchNeverGoesBack(t *testing.T) {
+	_, b := netPipe(t)
+	server := newServerConn(b, uot.Request{IsConnect: true})
+	later := server.active.Load() + int64(time.Hour)
+	server.active.Store(later)
+	server.touch()
+	assert.Equal(t, later, server.active.Load())
+
+	server = newServerConn(b, uot.Request{IsConnect: true})
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	backwards := atomic.Bool{}
+	go func() {
+		last := server.active.Load()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			now := server.active.Load()
+			if now < last {
+				backwards.Store(true)
+			}
+			last = now
+		}
+	}()
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20000 {
+				server.touch()
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	assert.False(t, backwards.Load(), "the last activity moved back")
+}
+
+// slowWriter's writes each take a while to get through, as a stream's do
+// under backpressure, and go nowhere.
+type slowWriter struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (c *slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(c.delay)
+	return len(p), nil
+}
+
+// A batch written in several stream writes counts as activity as each
+// write gets through, so a download-only flow whose batch waits on the
+// stream isn't timed out with part of it delivered.
+func TestServerConnChunkedWriteKeepsActive(t *testing.T) {
+	_, b := netPipe(t)
+	stream := &slowWriter{Conn: b, delay: 250 * time.Millisecond}
+	server := newServerConn(stream, uot.Request{IsConnect: true, Destination: M.ParseSocksaddr("192.0.2.1:443")})
+	require.True(t, server.SetTimeout(300*time.Millisecond))
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.ReadPacket(buf.New())
+		done <- err
+	}()
+	// Two datagrams too big for one write: two stream writes, 250ms each.
+	bufs := []*buf.Buffer{buf.As(make([]byte, 40000)), buf.As(make([]byte, 40000))}
+	dests := []M.Socksaddr{{}, {}}
+	require.NoError(t, server.WritePacketBatch(bufs, dests))
+	select {
+	case err := <-done:
+		t.Fatalf("the read ended while the batch was being written: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
 }
 
 // A read deadline a caller sets ends a read even with an idle timeout set.
