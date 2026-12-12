@@ -110,3 +110,41 @@ func (w *packetBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer, dest
 	}
 	return N.WritePacketBatchProgress(w.writer, buffers, destinations, progress)
 }
+
+// CreatePacketBatchReadWaiter passes batch reads through to the connection
+// beneath, when it can give them, so a burst read at once can be written
+// out in one batch. The batch is tracked as ReadPacket tracks each packet.
+func (c *PacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	r, ok := bufio.CreatePacketBatchReadWaiter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &packetBatchReader{conn: c, reader: r}, true
+}
+
+type packetBatchReader struct {
+	conn   *PacketConn
+	reader N.PacketBatchReadWaiter
+}
+
+func (r *packetBatchReader) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	return r.reader.InitializeReadWaiter(options)
+}
+
+func (r *packetBatchReader) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	buffers, destinations, err := r.reader.WaitReadPackets()
+	if err != nil {
+		return nil, nil, err
+	}
+	c := r.conn
+	total := 0
+	for i, buffer := range buffers {
+		c.attrs.notePacketDestination(destinations[i])
+		total += buffer.Len()
+	}
+	if total > 0 {
+		c.rxBytes.Add(int64(total))
+		c.tracker.TrackIO(rx, total, c.attrs)
+	}
+	return buffers, destinations, nil
+}
