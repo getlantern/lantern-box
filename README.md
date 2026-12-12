@@ -740,7 +740,9 @@ A TCP dialer that shapes the TLS ClientHello another outbound writes, with a [gl
 
 A spec that doesn't compile, or has no `tls.client_hello` rules, doesn't stop the box. The outbound logs why at startup, and every dial through it fails with that reason. `lantern-box check`, which a SIGHUP reload also runs first, refuses such a config.
 
-**Samizdat:** use `segment` only. The samizdat server reads the ClientHello from the first TLS record alone to authenticate it, so a `split` into records fails authentication and the connection is masqueraded. TCP writes are fine, since the server reassembles them. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
+**Samizdat:** use `segment` only. The samizdat server reads the ClientHello from the first TLS record alone to authenticate it. Its v2 authentication needs the whole ClientHello there, so a `split` into records fails it, and the server forwards the connection to its cover site, or closes it if it has none. TCP writes are fine, since the server reassembles them.
+
+**TLS engines:** it works under sing-box's Go TLS and uTLS. sing-box's Apple TLS engine (`tls.engine: apple`) needs the raw TCP socket, so it can't dial through any wrapper, this one included. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
 
 Don't combine it with sing-box's own `tls.fragment` or `tls.record_fragment`, or samizdat's own fragmenting. The glamour outbound holds the first flight until the whole ClientHello has arrived, so it rejoins their pieces and then cuts the hello its own way.
 

@@ -110,6 +110,102 @@ func TestGlamourBadSpec(t *testing.T) {
 	}
 }
 
+// TestGlamourSegment sends the proxy's ClientHello through a segment-only
+// spec, cut inside the server name with a gap long enough that TCP can't
+// coalesce the writes. The relay must see the name's first half arrive
+// alone, the ClientHello must stay one record, and the page must load.
+func TestGlamourSegment(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	defer origin.Close()
+	relay := startRecordingRelay(t, startTLSConnectProxy(t, origin))
+
+	boxCtx := box.BaseContext()
+	var clientPort uint16
+	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
+		clientPort = port("tcp")
+		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+			"log": {"level": "error"},
+			"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
+			"outbounds": [
+				{"type": "http", "tag": "proxy", "server": "127.0.0.1", "server_port": %d,
+				 "tls": {"enabled": true, "server_name": %q, "insecure": true},
+				 "detour": "shape"},
+				{"type": "glamour", "tag": "shape", "spec": %q}
+			],
+			"route": {"final": "proxy"}
+		}`, clientPort, relay.port, glamourSNI,
+			`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"},
+			  "do": [{"segment": {"pieces": 2, "at": ["tls.sni.middle"], "delay_ms": 150}}]}]}`))
+	})
+
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", clientPort))
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		DisableKeepAlives: true,
+	}}
+	resp, err := client.Get(origin.URL)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.Equal(t, "ok", string(body))
+
+	require.Len(t, helloRecords(t, relay.received()), 1, "segmenting keeps the stack's one record")
+	before := relay.beforeGap(100 * time.Millisecond)
+	half := glamourSNI[:len(glamourSNI)/2]
+	require.Contains(t, string(before), half, "the first write carries the name's first half")
+	require.NotContains(t, string(before), glamourSNI, "the first write holds the whole name")
+}
+
+// TestGlamourHalfClose routes a plain TCP connection straight through a
+// glamour outbound to a server that answers only once it reads EOF. The
+// client's half-close must reach the server as a half-close, so the answer
+// comes back.
+func TestGlamourHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		got, _ := io.ReadAll(c) // until the client's EOF
+		io.WriteString(c, "got "+string(got))
+	}()
+
+	boxCtx := box.BaseContext()
+	var clientPort uint16
+	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
+		clientPort = port("tcp")
+		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+			"log": {"level": "error"},
+			"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
+			"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q}],
+			"route": {"final": "shape"}
+		}`, clientPort,
+			`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 2}}]}]}`))
+	})
+
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", clientPort))
+	require.NoError(t, err)
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", ln.Addr(), ln.Addr())
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	io.WriteString(c, "hello")
+	require.NoError(t, c.(*net.TCPConn).CloseWrite())
+	reply, err := io.ReadAll(br)
+	require.NoError(t, err)
+	require.Equal(t, "got hello", string(reply))
+}
+
 func glamourOptions(ctx context.Context, t *testing.T, raw string) option.Options {
 	t.Helper()
 	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(raw))
@@ -155,10 +251,16 @@ func startTLSConnectProxy(t *testing.T, origin *httptest.Server) string {
 // recordingRelay forwards TCP connections to a target and keeps the bytes
 // the first connection's client sent.
 type recordingRelay struct {
-	port uint16
-	mu   sync.Mutex
-	buf  []byte
-	seen bool
+	port  uint16
+	mu    sync.Mutex
+	buf   []byte
+	reads []timedRead
+	seen  bool
+}
+
+type timedRead struct {
+	at time.Time
+	n  int
 }
 
 func startRecordingRelay(t *testing.T, target string) *recordingRelay {
@@ -192,6 +294,7 @@ func startRecordingRelay(t *testing.T, target string) *recordingRelay {
 						if first {
 							r.mu.Lock()
 							r.buf = append(r.buf, b[:n]...)
+							r.reads = append(r.reads, timedRead{time.Now(), n})
 							r.mu.Unlock()
 						}
 						if _, werr := up.Write(b[:n]); werr != nil {
@@ -207,6 +310,21 @@ func startRecordingRelay(t *testing.T, target string) *recordingRelay {
 		}
 	}()
 	return r
+}
+
+// beforeGap returns the bytes the first connection's client sent before the
+// first pause of at least gap between two reads.
+func (r *recordingRelay) beforeGap(gap time.Duration) []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for i, rd := range r.reads {
+		if i > 0 && rd.at.Sub(r.reads[i-1].at) >= gap {
+			return bytes.Clone(r.buf[:n])
+		}
+		n += rd.n
+	}
+	return bytes.Clone(r.buf)
 }
 
 func (r *recordingRelay) received() []byte {

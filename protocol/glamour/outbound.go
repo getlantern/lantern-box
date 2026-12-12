@@ -118,7 +118,20 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		conn.Close()
 		return nil, err
 	}
-	return shaped, nil
+	return &shapedConn{Conn: shaped, raw: conn}, nil
+}
+
+// shapedConn is a connection WrapStream shaped. It forwards CloseWrite to
+// the socket beneath, which WrapStream's wrapper hides, so sing-box's relay
+// half-closes it rather than closing it outright. It has no Upstream: one
+// would let sing-box find the socket and write past the shaping.
+type shapedConn struct {
+	net.Conn
+	raw net.Conn
+}
+
+func (c *shapedConn) CloseWrite() error {
+	return N.CloseWrite(c.raw)
 }
 
 // ListenPacket is not supported: the outbound shapes TLS over TCP.
