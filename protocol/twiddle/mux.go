@@ -132,6 +132,11 @@ type muxConn struct {
 	// and yamux's receive loop is the conn's only reader.
 	extended  time.Time
 	unbounded bool
+
+	// prefix is the byte the egress read to tell yamux from tmux, handed
+	// back to yamux's first read when hasPrefix is set.
+	prefix    byte
+	hasPrefix bool
 }
 
 func newMuxConn(c buffersConn) *muxConn { return &muxConn{Conn: c, tw: c} }
@@ -143,6 +148,11 @@ func newServerMuxConn(c buffersConn, idle time.Duration) *muxConn {
 }
 
 func (c *muxConn) Read(b []byte) (int, error) {
+	if c.hasPrefix && len(b) > 0 {
+		c.hasPrefix = false
+		b[0] = c.prefix
+		return 1, nil
+	}
 	if c.idle > 0 && !c.unbounded {
 		if now := time.Now(); now.Sub(c.extended) >= c.idle/idleSlack {
 			if err := c.Conn.SetReadDeadline(now.Add(c.idle)); err != nil {
