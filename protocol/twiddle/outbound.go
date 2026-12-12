@@ -372,7 +372,7 @@ func (o *Outbound) useTmux() bool { return o.wantTmux && o.muxState.Load() != mu
 // version and closes the tunnel, and the dial then returns errTmuxFallback,
 // having moved the outbound to yamux for good. That costs one round trip on
 // the outbound's first tunnel, and no connection fails over it.
-func (o *Outbound) dialTmux(ctx context.Context, open func(*tmSession) (net.Conn, error)) (net.Conn, error) {
+func (o *Outbound) dialTmux(ctx context.Context, open func(context.Context, *tmSession) (net.Conn, error)) (net.Conn, error) {
 	if o.muxState.Load() == muxUnknown {
 		// One dial at a time learns whether the egress speaks tmux; the rest
 		// wait for its answer rather than racing it onto tunnels of their own.
@@ -400,7 +400,7 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(*tmSession) (net.Conn
 		if err != nil {
 			return nil, err
 		}
-		c, err := open(s)
+		c, err := open(ctx, s)
 		if errors.Is(err, errTmBadDestination) {
 			// The caller's mistake, not the tunnel's.
 			return nil, err
@@ -423,12 +423,12 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(*tmSession) (net.Conn
 // negotiateTmux is a dial on an outbound whose egress has not answered yet:
 // it opens a tunnel, opens with open on it, and waits for the egress's
 // preface or the tunnel's end. Call holding negSem.
-func (o *Outbound) negotiateTmux(ctx context.Context, open func(*tmSession) (net.Conn, error)) (net.Conn, error) {
+func (o *Outbound) negotiateTmux(ctx context.Context, open func(context.Context, *tmSession) (net.Conn, error)) (net.Conn, error) {
 	s, err := o.ensureTmSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	c, openErr := open(s)
+	c, openErr := open(ctx, s)
 	if errors.Is(openErr, errTmBadDestination) {
 		return nil, openErr
 	}
@@ -698,9 +698,9 @@ func (o *Outbound) Close() error {
 
 // openStreamConn and openDgramConn open with dialTmux, returning a nil
 // net.Conn, not a nil *tmStream or *tmDgram in one, when the open fails.
-func openStreamConn(dest string) func(*tmSession) (net.Conn, error) {
-	return func(s *tmSession) (net.Conn, error) {
-		st, err := s.openStream(dest)
+func openStreamConn(dest string) func(context.Context, *tmSession) (net.Conn, error) {
+	return func(ctx context.Context, s *tmSession) (net.Conn, error) {
+		st, err := s.openStream(ctx, dest)
 		if err != nil {
 			return nil, err
 		}
@@ -708,9 +708,9 @@ func openStreamConn(dest string) func(*tmSession) (net.Conn, error) {
 	}
 }
 
-func openDgramConn(dest M.Socksaddr, connect bool) func(*tmSession) (net.Conn, error) {
-	return func(s *tmSession) (net.Conn, error) {
-		d, err := s.openDgram(dest, connect)
+func openDgramConn(dest M.Socksaddr, connect bool) func(context.Context, *tmSession) (net.Conn, error) {
+	return func(ctx context.Context, s *tmSession) (net.Conn, error) {
+		d, err := s.openDgram(ctx, dest, connect)
 		if err != nil {
 			return nil, err
 		}

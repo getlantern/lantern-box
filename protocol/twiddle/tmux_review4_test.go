@@ -2,6 +2,7 @@ package twiddle
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"sync"
 	"testing"
@@ -51,7 +52,7 @@ func TestTmuxKeepaliveSparesASlowUpload(t *testing.T) {
 	tmKeepAlive = 30 * time.Millisecond
 	t.Cleanup(func() { tmKeepAlive = old })
 	cl, _ := slowUplinkSession(t, true)
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	data := bytes.Repeat([]byte{'x'}, 640<<10)
 	errc := make(chan error, 4)
@@ -68,13 +69,15 @@ func TestTmuxKeepaliveSparesASlowUpload(t *testing.T) {
 	require.False(t, cl.IsClosed(), "a slow upload's session was taken for dead: %v", cl.err)
 }
 
-// An egress that answers nothing is still found dead, writes slow or not.
+// An egress that answers nothing is still found dead, writes slow or not:
+// within the write timeout after the upload's last group, the allowance for
+// its tail to drain.
 func TestTmuxKeepaliveFindsADeadEgressBehindASlowUpload(t *testing.T) {
-	old := tmKeepAlive
-	tmKeepAlive = 30 * time.Millisecond
-	t.Cleanup(func() { tmKeepAlive = old })
+	oldKA, oldWT := tmKeepAlive, tmWriteTimeout
+	tmKeepAlive, tmWriteTimeout = 30*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { tmKeepAlive, tmWriteTimeout = oldKA, oldWT })
 	cl, _ := slowUplinkSession(t, false)
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	go func() { _, _ = st.Write(bytes.Repeat([]byte{'x'}, 300<<10)) }()
 	select {
@@ -115,7 +118,7 @@ func TestTmuxGoAwayAdmitsUntilTheEcho(t *testing.T) {
 // the fallback.
 func TestTmuxClientEchoesGoAway(t *testing.T) {
 	cl, srv := tmEchoPair(t)
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	srv.GoAway()
 	require.Eventually(t, func() bool { srv.mu.Lock(); defer srv.mu.Unlock(); return srv.admitClosed }, 5*time.Second, time.Millisecond)

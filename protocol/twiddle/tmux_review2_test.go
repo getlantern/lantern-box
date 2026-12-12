@@ -21,10 +21,10 @@ import (
 func TestTmuxFailedOpenIsANilConn(t *testing.T) {
 	cl, _ := tmEchoPair(t)
 	require.NoError(t, cl.Close())
-	c, err := openStreamConn("a.example:1")(cl)
+	c, err := openStreamConn("a.example:1")(context.Background(), cl)
 	require.Error(t, err)
 	require.True(t, c == nil, "a failed stream open returned a non-nil net.Conn")
-	c, err = openDgramConn(M.ParseSocksaddr("192.0.2.1:53"), true)(cl)
+	c, err = openDgramConn(M.ParseSocksaddr("192.0.2.1:53"), true)(context.Background(), cl)
 	require.Error(t, err)
 	require.True(t, c == nil, "a failed flow open returned a non-nil net.Conn")
 }
@@ -167,7 +167,7 @@ func (i ignoringHandler) tmDgram(context.Context, *tmDgram)           { i.route(
 func TestTmuxDatagramBytesAreBounded(t *testing.T) {
 	h := dgramHandler{flows: make(chan *tmDgram, 1)}
 	cl, srv := tmPairWith(t, h)
-	d, err := cl.openDgram(M.ParseSocksaddr("192.0.2.1:443"), true)
+	d, err := cl.openDgram(context.Background(), M.ParseSocksaddr("192.0.2.1:443"), true)
 	require.NoError(t, err)
 	big := make([]byte, 60000)
 	for range 64 {
@@ -239,7 +239,7 @@ func TestTmuxStalledWriteEndsTheSession(t *testing.T) {
 // waiting for room wakes when its deadline is set.
 func TestTmuxWriteDeadlines(t *testing.T) {
 	cl, _ := tmEchoPair(t)
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	require.NoError(t, st.SetWriteDeadline(time.Now().Add(-time.Second)))
 	_, err = st.Write([]byte("late"))
@@ -293,7 +293,7 @@ func TestTmuxDrainWaitsForQueuedReset(t *testing.T) {
 	t.Cleanup(func() { _ = cl.Close() })
 	go func() { _ = cl.writeControl(frPing, 0, 0) }()
 	<-started
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	in := append(append([]byte(nil), tmuxPreface...), appendFrameHeader(nil, frGoAway, 0, 0)...)
 	go func() { _, _ = pw.Write(in) }()
@@ -334,7 +334,7 @@ func TestTmuxFinIsPublishedWhenOrdered(t *testing.T) {
 	t.Cleanup(func() { close(slowFlush); _ = cl.Close() })
 	go func() { _, _ = pw.Write(tmuxPreface) }()
 	<-cl.confirmed
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	finDone := make(chan error, 1)
 	go func() { finDone <- st.CloseWrite() }()

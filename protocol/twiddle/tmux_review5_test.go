@@ -2,6 +2,7 @@ package twiddle
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"sync"
 	"testing"
@@ -74,7 +75,7 @@ func TestTmuxKeepaliveSparesAPingInTheSocketBuffer(t *testing.T) {
 	cl := newTmSession(c, c, c, true, tmClient{})
 	t.Cleanup(func() { _ = cl.Close(); _ = pw.Close() })
 	<-cl.confirmed
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	_, err = st.Write(bytes.Repeat([]byte{'x'}, 400<<10))
 	require.NoError(t, err)

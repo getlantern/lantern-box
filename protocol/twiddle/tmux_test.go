@@ -145,7 +145,7 @@ func TestTmuxStreamsUnderLoad(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			st, err := cl.openStream("example.com:443")
+			st, err := cl.openStream(context.Background(), "example.com:443")
 			if !assertNoErr(t, err) {
 				return
 			}
@@ -190,7 +190,7 @@ func (sinkHandler) tmDgram(_ context.Context, d *tmDgram)                {}
 func TestTmuxFlowControl(t *testing.T) {
 	h := sinkHandler{streams: make(chan *tmStream, 1)}
 	cl, _ := tmPairWith(t, h)
-	st, err := cl.openStream("example.com:443")
+	st, err := cl.openStream(context.Background(), "example.com:443")
 	require.NoError(t, err)
 	peer := <-h.streams
 	data := make([]byte, 3*tmWindowSize)
@@ -277,7 +277,7 @@ func TestTmuxDatagrams(t *testing.T) {
 	cl, _ := tmEchoPair(t)
 	for _, connect := range []bool{true, false} {
 		dest := M.ParseSocksaddr("192.0.2.1:443")
-		d, err := cl.openDgram(dest, connect)
+		d, err := cl.openDgram(context.Background(), dest, connect)
 		require.NoError(t, err)
 		targets := []M.Socksaddr{dest, M.ParseSocksaddr("[2001:db8::1]:53"), M.ParseSocksaddrHostPort("example.com", 53), M.ParseSocksaddr("[::ffff:192.0.2.7]:9")}
 		if connect {
@@ -321,7 +321,7 @@ func TestTmuxDatagramBatchRead(t *testing.T) {
 	h := dgramHandler{flows: make(chan *tmDgram, 1)}
 	cl, _ := tmPairWith(t, h)
 	dest := M.ParseSocksaddr("192.0.2.1:443")
-	d, err := cl.openDgram(dest, true)
+	d, err := cl.openDgram(context.Background(), dest, true)
 	require.NoError(t, err)
 	_, err = d.Write([]byte("first"))
 	require.NoError(t, err)
@@ -398,7 +398,7 @@ func (w *batchWriter) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) { re
 func TestTmuxDatagramQueueIsBounded(t *testing.T) {
 	h := dgramHandler{flows: make(chan *tmDgram, 1)}
 	cl, _ := tmPairWith(t, h)
-	d, err := cl.openDgram(M.ParseSocksaddr("192.0.2.1:443"), true)
+	d, err := cl.openDgram(context.Background(), M.ParseSocksaddr("192.0.2.1:443"), true)
 	require.NoError(t, err)
 	for range tmDgramQueue + 100 {
 		_, err := d.Write([]byte("x"))
@@ -421,7 +421,7 @@ func TestTmuxDatagramQueueIsBounded(t *testing.T) {
 func TestTmuxDatagramIdleTimeout(t *testing.T) {
 	h := dgramHandler{flows: make(chan *tmDgram, 1)}
 	cl, _ := tmPairWith(t, h)
-	d, err := cl.openDgram(M.ParseSocksaddr("192.0.2.1:443"), true)
+	d, err := cl.openDgram(context.Background(), M.ParseSocksaddr("192.0.2.1:443"), true)
 	require.NoError(t, err)
 	_, err = d.Write([]byte("x"))
 	require.NoError(t, err)
@@ -450,14 +450,14 @@ func TestTmuxCloseReleasesEverything(t *testing.T) {
 	var peers []*tmStream
 	var mine []*tmStream
 	for range 4 {
-		st, err := cl.openStream("example.com:443")
+		st, err := cl.openStream(context.Background(), "example.com:443")
 		require.NoError(t, err)
 		_, err = st.Write(make([]byte, 100<<10))
 		require.NoError(t, err)
 		mine = append(mine, st)
 		peers = append(peers, <-h.streams)
 	}
-	d, err := cl.openDgram(M.ParseSocksaddr("192.0.2.1:53"), false)
+	d, err := cl.openDgram(context.Background(), M.ParseSocksaddr("192.0.2.1:53"), false)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		for _, p := range peers {
@@ -493,7 +493,7 @@ func TestTmuxCloseReleasesEverything(t *testing.T) {
 	}
 	_, err = d.Write([]byte("x"))
 	require.Error(t, err)
-	_, err = cl.openStream("example.com:443")
+	_, err = cl.openStream(context.Background(), "example.com:443")
 	require.ErrorIs(t, err, errTmuxClosed)
 	settleGoroutines(t, base)
 }
@@ -502,9 +502,9 @@ func TestTmuxCloseReleasesEverything(t *testing.T) {
 // those running, then closes once they end.
 func TestTmuxGoAway(t *testing.T) {
 	cl, srv := tmEchoPair(t)
-	st, err := cl.openStream("example.com:443")
+	st, err := cl.openStream(context.Background(), "example.com:443")
 	require.NoError(t, err)
-	d, err := cl.openDgram(M.ParseSocksaddr("192.0.2.1:53"), true)
+	d, err := cl.openDgram(context.Background(), M.ParseSocksaddr("192.0.2.1:53"), true)
 	require.NoError(t, err)
 	_, err = st.Write([]byte("before"))
 	require.NoError(t, err)
@@ -512,9 +512,9 @@ func TestTmuxGoAway(t *testing.T) {
 
 	srv.GoAway()
 	require.Eventually(t, cl.goingAway, 5*time.Second, time.Millisecond)
-	_, err = cl.openStream("example.com:443")
+	_, err = cl.openStream(context.Background(), "example.com:443")
 	require.ErrorIs(t, err, errTmGoAway)
-	_, err = cl.openDgram(M.ParseSocksaddr("192.0.2.1:53"), true)
+	_, err = cl.openDgram(context.Background(), M.ParseSocksaddr("192.0.2.1:53"), true)
 	require.ErrorIs(t, err, errTmGoAway)
 
 	_, err = st.Write([]byte(" after"))
@@ -550,7 +550,7 @@ func TestTmuxStreamCloseTimesOut(t *testing.T) {
 	t.Cleanup(func() { tmCloseTimeout = old })
 	h := sinkHandler{streams: make(chan *tmStream, 1)}
 	cl, srv := tmPairWith(t, h)
-	st, err := cl.openStream("example.com:443")
+	st, err := cl.openStream(context.Background(), "example.com:443")
 	require.NoError(t, err)
 	_, err = st.Write([]byte("x"))
 	require.NoError(t, err)
@@ -571,7 +571,7 @@ func TestTmuxStreamCloseTimesOut(t *testing.T) {
 func TestTmuxCloseWriteHalfCloses(t *testing.T) {
 	h := sinkHandler{streams: make(chan *tmStream, 1)}
 	cl, _ := tmPairWith(t, h)
-	st, err := cl.openStream("example.com:443")
+	st, err := cl.openStream(context.Background(), "example.com:443")
 	require.NoError(t, err)
 	require.NoError(t, st.CloseWrite())
 	_, err = st.Write([]byte("x"))

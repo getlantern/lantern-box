@@ -384,7 +384,7 @@ func TestTmuxDrainedSessionFlushesBeforeClosing(t *testing.T) {
 	t.Cleanup(func() { _ = cl.Close() })
 	go func() { _ = cl.writeControl(frPing, 0, 0) }()
 	<-started
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	require.NoError(t, st.CloseWrite())
 	in := append(append([]byte(nil), tmuxPreface...), appendFrameHeader(nil, frGoAway, 0, 0)...)
@@ -479,7 +479,7 @@ func TestTmuxBadDestinationKeepsTheTunnel(t *testing.T) {
 // room for it; a caller without room gets io.ErrShortBuffer.
 func TestTmuxLargeDatagramReadFrom(t *testing.T) {
 	cl, _ := tmEchoPair(t)
-	d, err := cl.openDgram(M.ParseSocksaddr("192.0.2.1:53"), false)
+	d, err := cl.openDgram(context.Background(), M.ParseSocksaddr("192.0.2.1:53"), false)
 	require.NoError(t, err)
 	require.NoError(t, d.SetReadDeadline(time.Now().Add(5*time.Second)))
 	p := bytes.Repeat([]byte{7}, 30000)
@@ -502,7 +502,7 @@ func TestTmuxLargeDatagramReadFrom(t *testing.T) {
 // sing's UoT conn does.
 func TestTmuxConnectedRemoteAddrKeepsTheDomain(t *testing.T) {
 	cl, _ := tmEchoPair(t)
-	d, err := cl.openDgram(M.ParseSocksaddrHostPort("example.com", 53), true)
+	d, err := cl.openDgram(context.Background(), M.ParseSocksaddrHostPort("example.com", 53), true)
 	require.NoError(t, err)
 	require.Equal(t, "example.com:53", d.RemoteAddr().String())
 }
@@ -511,7 +511,7 @@ func TestTmuxConnectedRemoteAddrKeepsTheDomain(t *testing.T) {
 func TestTmuxEveryReaderWakes(t *testing.T) {
 	h := sinkHandler{streams: make(chan *tmStream, 1)}
 	cl, _ := tmPairWith(t, h)
-	st, err := cl.openStream("a.example:1")
+	st, err := cl.openStream(context.Background(), "a.example:1")
 	require.NoError(t, err)
 	peer := <-h.streams
 

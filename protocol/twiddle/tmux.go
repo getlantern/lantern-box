@@ -175,8 +175,12 @@ type tmSession struct {
 	// transport took, so a client's keepalive can tell a silent egress from
 	// a live one.
 	reads, groups atomic.Uint64
-	// inWrite is set while the transport has a write group.
-	inWrite atomic.Bool
+	// inWrite is set while the transport has a write group; lastBulk is
+	// when the last group carrying more than control frames completed, as
+	// nanoseconds since base.
+	inWrite  atomic.Bool
+	lastBulk atomic.Int64
+	base     time.Time
 
 	wmu      sync.Mutex
 	wcond    sync.Cond
@@ -223,9 +227,10 @@ type tmSession struct {
 	// flows, bounded by tmSessionDgramBytes.
 	dgramHeld atomic.Int64
 
-	// openMu orders opens, so OPEN frames leave in the order of their ids,
-	// which the egress requires to grow. The read loop never takes it.
-	openMu       sync.Mutex
+	// openSem orders opens, so OPEN frames leave in the order of their ids,
+	// which the egress requires to grow; a dial waits for it with its
+	// context. The read loop never takes it.
+	openSem      chan struct{}
 	mu           sync.Mutex
 	streams      map[uint64]*tmStream
 	dgrams       map[uint64]*tmDgram
@@ -255,7 +260,9 @@ func newTmSession(r io.Reader, w buffersConn, closer io.Closer, client bool, h t
 		streams: map[uint64]*tmStream{}, dgrams: map[uint64]*tmDgram{}, nextID: 1, ctx: context.Background(),
 		preface:   tmuxPreface,
 		confirmed: make(chan struct{}),
+		openSem:   make(chan struct{}, 1),
 		closed:    make(chan struct{}),
+		base:      time.Now(),
 	}
 	s.r = bufio.NewReaderSize(countingReader{r, &s.reads}, tmReadBuffer)
 	s.wcond.L = &s.wmu
@@ -297,8 +304,9 @@ func (s *tmSession) sendPreface() { _ = s.write() }
 // spares a quiet but live session, and closes a session whose egress has
 // answered nothing for an interval after a ping reached the transport, with
 // no write group completing in that interval either: every egress answers a
-// ping. The clock starts when the ping is written, not queued, and restarts
-// while the uplink keeps moving or a write is under way, so a ping waiting behind a slow upload, in
+// ping. The clock starts when the ping is written, not queued, restarts while
+// the uplink keeps moving or a write is under way, and waits out
+// tmWriteTimeout after the last data write, so a ping waiting behind a slow upload, in
 // the queue or the socket buffer, is not taken for a dead egress; a write
 // that makes no progress ends the session through tmWriteTimeout instead.
 func (s *tmSession) keepalive(interval time.Duration) {
@@ -323,6 +331,12 @@ func (s *tmSession) keepalive(interval time.Duration) {
 					// tmWriteTimeout bounds: the ping may still sit in the
 					// socket buffer behind it. Wait an interval more.
 					w.at, w.groups = time.Now(), g
+				} else if time.Since(s.base)-time.Duration(s.lastBulk.Load()) < tmWriteTimeout && s.lastBulk.Load() != 0 {
+					// An upload finished lately: its tail, and the ping
+					// behind it, may still be draining from the socket
+					// buffer, which twiddle's conn does not let us measure.
+					// Allow it as long as the write timeout allows a group,
+					// the same ~1 KB/s floor.
 				} else if time.Since(w.at) >= interval {
 					mu.Unlock()
 					s.close(fmt.Errorf("tmux: no reply from the egress in %v after a ping", interval))
@@ -385,33 +399,77 @@ func appendFrameHeader(b []byte, typ byte, id, length uint64) []byte {
 
 // write puts bufs on the tunnel as one write, or queues them behind the
 // writer already there. bufs are only read until write returns.
-func (s *tmSession) write(bufs ...[]byte) error { return s.writeFrames(nil, nil, bufs...) }
+func (s *tmSession) write(bufs ...[]byte) error { return s.writeFrames(nil, bufs...) }
 
-// writeFrames is write with an optional deadline and commit hook.
+// writeCtl is what a writer brings to writeFrames besides its frames.
+type writeCtl struct {
+	// deadline gives the caller's current write deadline: a write past it
+	// fails.
+	deadline func() time.Time
+	// done, when it fires, makes a waiting writer check stop, which reports
+	// why the write should give up (a cancelled dial, a reset or closed
+	// stream or flow); setters of what stop reports call wakeWriters.
+	done <-chan struct{}
+	stop func() error
+	// onCommit runs under s.wmu as the frames are ordered on the tunnel
+	// (queued, or taken by the writer on the wire), so a caller can publish
+	// that a frame is on its way exactly when closeWhenFlushed would wait
+	// for it.
+	onCommit func()
+}
+
+// bounded reports whether the caller wants its wait bounded, by a deadline
+// or a cancellation.
+func (c *writeCtl) bounded() bool {
+	return c != nil && (c.done != nil || (c.deadline != nil && !c.deadline().IsZero()))
+}
+
+// check reports why the write should not go ahead, with s.wmu held.
+func (c *writeCtl) check() error {
+	if c == nil {
+		return nil
+	}
+	if c.stop != nil {
+		if err := c.stop(); err != nil {
+			return err
+		}
+	}
+	if c.deadline != nil {
+		if dl := c.deadline(); !dl.IsZero() && !time.Now().Before(dl) {
+			return os.ErrDeadlineExceeded
+		}
+	}
+	return nil
+}
+
+// writeFrames is write with the bounds and hook of ctl, which may be nil.
 //
-// deadline, when not nil, gives the caller's current write deadline: a write
-// past it fails, and while it waits for room in the pending buffer it
-// rechecks the deadline whenever wakeWriters runs, which the deadline setters
-// call. onCommit, when not nil, runs under s.wmu at the moment the frames are
-// ordered on the tunnel (queued, or taken by the writer on the wire), so a
-// caller can publish that a frame is on its way exactly when closeWhenFlushed
-// would wait for it.
-//
-// The writer that finds the tunnel idle writes its own frames, then sends one
-// batch of what queued behind it. If more has queued by then, a flusher
-// goroutine takes over, so a caller returns once its own bytes are out
-// however busy the tunnel stays. Every transport write is bounded by
+// A writer with neither deadline nor cancellation that finds the tunnel idle
+// writes its own frames, then sends one batch of what queued behind it; if
+// more has queued by then, a flusher goroutine takes over, so a caller
+// returns once its own bytes are out however busy the tunnel stays. A writer
+// with a deadline or cancellation never writes to the transport itself: once
+// its frames are ordered on the tunnel they are committed, a frame cannot be
+// cut short without breaking the session, so it queues them (a copy) and
+// leaves the write to a flusher, returning at once rather than waiting on a
+// transport write its deadline cannot bound. While waiting for room it
+// rechecks ctl whenever wakeWriters runs, which deadline setters, resets,
+// closes and its own done channel call. Every transport write is bounded by
 // tmWriteTimeout, so a peer that stops reading ends the session.
-func (s *tmSession) writeFrames(deadline func() time.Time, onCommit func(), bufs ...[]byte) error {
+func (s *tmSession) writeFrames(ctl *writeCtl, bufs ...[]byte) error {
 	n := 0
 	for _, b := range bufs {
 		n += len(b)
 	}
 	var timer *time.Timer
 	var armed time.Time
+	var watch chan struct{}
 	defer func() {
 		if timer != nil {
 			timer.Stop()
+		}
+		if watch != nil {
+			close(watch)
 		}
 	}()
 	s.wmu.Lock()
@@ -421,36 +479,50 @@ func (s *tmSession) writeFrames(deadline func() time.Time, onCommit func(), bufs
 			s.wmu.Unlock()
 			return err
 		}
-		var dl time.Time
-		if deadline != nil {
-			dl = deadline()
-		}
-		if !dl.IsZero() && !time.Now().Before(dl) {
+		if err := ctl.check(); err != nil {
 			s.wmu.Unlock()
-			return os.ErrDeadlineExceeded
+			return err
 		}
-		if !s.flushing {
+		if !s.flushing && !ctl.bounded() {
 			break
 		}
 		if len(s.pend)+n <= tmPendMax || len(s.pend) == 0 {
 			s.enqueue(bufs...)
-			if onCommit != nil {
-				onCommit()
+			if ctl != nil && ctl.onCommit != nil {
+				ctl.onCommit()
 			}
+			if s.flushing {
+				s.wmu.Unlock()
+				return nil
+			}
+			s.flushing = true
 			s.wmu.Unlock()
+			go s.flush(-1)
 			return nil
 		}
-		if !dl.IsZero() && !dl.Equal(armed) {
-			if timer != nil {
-				timer.Stop()
+		if ctl != nil && ctl.deadline != nil {
+			if dl := ctl.deadline(); !dl.IsZero() && !dl.Equal(armed) {
+				if timer != nil {
+					timer.Stop()
+				}
+				timer, armed = time.AfterFunc(time.Until(dl), s.wakeWriters), dl
 			}
-			timer, armed = time.AfterFunc(time.Until(dl), s.wakeWriters), dl
+		}
+		if ctl != nil && ctl.done != nil && watch == nil {
+			watch = make(chan struct{})
+			go func(done <-chan struct{}) {
+				select {
+				case <-done:
+					s.wakeWriters()
+				case <-watch:
+				}
+			}(ctl.done)
 		}
 		s.wcond.Wait()
 	}
 	s.flushing = true
-	if onCommit != nil {
-		onCommit()
+	if ctl != nil && ctl.onCommit != nil {
+		ctl.onCommit()
 	}
 	if s.preface != nil {
 		bufs = s.withPreface(s.preface, bufs, n)
@@ -501,6 +573,10 @@ var tmWriteTimeout = time.Minute
 // boundary that a whole write would have had.
 const tmWriteGroup = 64 << 10
 
+// tmBulkGroup is the size past which a write group is taken to carry data,
+// not just control frames, for the keepalive's drain allowance.
+const tmBulkGroup = 256
+
 var errStalled = errors.New("tmux: the peer took no write group in the write timeout")
 
 // writeOut writes bufs to the transport, as the writer holding s.flushing,
@@ -532,6 +608,9 @@ func (s *tmSession) writeOut(bufs ...[]byte) error {
 		clear(g)
 		if err == nil {
 			s.groups.Add(1)
+			if size > tmBulkGroup {
+				s.lastBulk.Store(int64(time.Since(s.base)))
+			}
 		}
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
@@ -581,11 +660,10 @@ func (s *tmSession) flush(turns int) {
 		s.wmu.Unlock()
 		var err error
 		if pre != nil {
-			// Only when a control frame was the session's first: the preface
-			// goes out on its own, padded.
-			err = s.writeOut(s.withPreface(pre, nil, 0)...)
-		}
-		if err == nil && len(out) > 0 {
+			// The session's first frames were queued, by a bounded writer
+			// or as control frames: the preface goes out with them.
+			err = s.writeOut(s.withPreface(pre, [][]byte{out}, len(out))...)
+		} else if len(out) > 0 {
 			err = s.flushPending(out, ends)
 		}
 		s.wmu.Lock()
@@ -985,13 +1063,13 @@ func (s *tmSession) readFrames() error {
 			s.mu.Unlock()
 			if first {
 				// Echo it behind any OPEN already past register, which
-				// holds openMu until its frame is queued; no OPEN follows,
+				// holds openSem until its frame is queued; no OPEN follows,
 				// since register now refuses. Not on the read loop, which
 				// must not wait on an opener.
 				go func() {
-					s.openMu.Lock()
+					s.openSem <- struct{}{}
 					s.queueControl(frGoAway, 0, 0)
-					s.openMu.Unlock()
+					<-s.openSem
 					if empty {
 						s.closeWhenFlushed()
 					}
@@ -1269,6 +1347,26 @@ func (s *tmSession) register(st *tmStream, d *tmDgram) (uint64, error) {
 	return id, nil
 }
 
+// acquireOpen takes openSem, or gives up with ctx or the session.
+func (s *tmSession) acquireOpen(ctx context.Context) error {
+	select {
+	case s.openSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.closed:
+		return errTmuxClosed
+	}
+}
+
+// openCtl bounds an OPEN's wait for room by the dial's context.
+func openCtl(ctx context.Context) *writeCtl {
+	if ctx.Done() == nil {
+		return nil
+	}
+	return &writeCtl{done: ctx.Done(), stop: ctx.Err}
+}
+
 // checkStreamDest and checkDgramDest fail for a destination tmux cannot
 // carry, before any tunnel is spent on it.
 func checkStreamDest(dest string) error {
@@ -1287,33 +1385,37 @@ func checkDgramDest(dest M.Socksaddr) error {
 
 // openStream opens a TCP stream to dest, sending its destination with the
 // open: no prologue, no round trip.
-func (s *tmSession) openStream(dest string) (*tmStream, error) {
+func (s *tmSession) openStream(ctx context.Context, dest string) (*tmStream, error) {
 	if err := checkStreamDest(dest); err != nil {
 		return nil, err
 	}
 	st := newTmStream(s, 0)
-	s.openMu.Lock()
-	defer s.openMu.Unlock()
+	if err := s.acquireOpen(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-s.openSem }()
 	id, err := s.register(st, nil)
 	if err != nil {
 		return nil, err
 	}
 	var hdr [24]byte
-	if err := s.write(appendFrameHeader(hdr[:0], frOpen, id, uint64(len(dest))), []byte(dest)); err != nil {
+	if err := s.writeFrames(openCtl(ctx), appendFrameHeader(hdr[:0], frOpen, id, uint64(len(dest))), []byte(dest)); err != nil {
 		st.forget()
 		return nil, err
 	}
 	return st, nil
 }
 
-func (s *tmSession) openDgram(dest M.Socksaddr, connect bool) (*tmDgram, error) {
+func (s *tmSession) openDgram(ctx context.Context, dest M.Socksaddr, connect bool) (*tmDgram, error) {
 	if err := checkDgramDest(dest); err != nil {
 		return nil, err
 	}
 	addr := dest.String()
 	d := newTmDgram(s, 0, connect, dest)
-	s.openMu.Lock()
-	defer s.openMu.Unlock()
+	if err := s.acquireOpen(ctx); err != nil {
+		return nil, err
+	}
+	defer func() { <-s.openSem }()
 	id, err := s.register(nil, d)
 	if err != nil {
 		return nil, err
@@ -1324,7 +1426,7 @@ func (s *tmSession) openDgram(dest M.Socksaddr, connect bool) (*tmDgram, error) 
 	}
 	payload = append(payload, addr...)
 	var hdr [24]byte
-	if err := s.write(appendFrameHeader(hdr[:0], frOpenUDP, id, uint64(len(payload))), payload); err != nil {
+	if err := s.writeFrames(openCtl(ctx), appendFrameHeader(hdr[:0], frOpenUDP, id, uint64(len(payload))), payload); err != nil {
 		d.fail()
 		s.forget(id, &d.slot)
 		return nil, err
@@ -1383,12 +1485,15 @@ type tmStream struct {
 	slot tmSlot
 
 	maxPayload int64
-	credit     atomic.Int64
-	creditCh   chan struct{}
-	broken     atomic.Bool
-	wclosed    atomic.Bool
-	wmu        sync.Mutex
-	wdeadline  atomic.Pointer[time.Time]
+	// wctl bounds a Write's wait for room by its deadline, a reset and a
+	// close.
+	wctl      writeCtl
+	credit    atomic.Int64
+	creditCh  chan struct{}
+	broken    atomic.Bool
+	wclosed   atomic.Bool
+	wmu       sync.Mutex
+	wdeadline atomic.Pointer[time.Time]
 	// finSent is set under wmu, so no DATA follows FIN, and read without
 	// it, so the read loop never waits on a writer.
 	finSent atomic.Bool
@@ -1399,7 +1504,20 @@ func newTmStream(s *tmSession, id uint64) *tmStream {
 	st := &tmStream{s: s, id: id, notify: make(chan struct{}, 1), wake: make(chan struct{}), creditCh: make(chan struct{}, 1)}
 	st.credit.Store(tmWindowSize)
 	st.setID(id)
+	st.wctl = writeCtl{deadline: st.writeDeadline, stop: st.writeStop}
 	return st
+}
+
+// writeStop reports why a Write must give up: a reset, the session's close,
+// or a local close or CloseWrite.
+func (st *tmStream) writeStop() error {
+	if st.broken.Load() {
+		return st.readErr()
+	}
+	if st.finSent.Load() || st.wclosed.Load() {
+		return net.ErrClosed
+	}
+	return nil
 }
 
 // setID sets the stream's id and the largest payload that, with its header,
@@ -1511,6 +1629,7 @@ func (st *tmStream) fail(err error) {
 	st.mu.Unlock()
 	st.broken.Store(true)
 	signal(st.creditCh)
+	st.s.wakeWriters()
 	// A reset abandons the route, a dial under way included.
 	st.slot.cancelRoute()
 }
@@ -1615,7 +1734,9 @@ func (st *tmStream) Read(b []byte) (int, error) {
 				signal(st.notify)
 			}
 			if credit > 0 {
-				_ = st.s.writeControl(frWindow, st.id, uint64(credit))
+				// Queued, so a read that has its data never waits on an
+				// upload filling the tunnel.
+				st.s.queueControl(frWindow, st.id, uint64(credit))
 			}
 			return n, nil
 		}
@@ -1666,7 +1787,7 @@ func (st *tmStream) Write(b []byte) (int, error) {
 		}
 		n := min(int64(len(b)), credit, st.maxPayload)
 		st.credit.Add(-n)
-		if err := st.s.writeFrames(st.writeDeadline, nil, appendFrameHeader(st.hdr[:0], frData, st.id, uint64(n)), b[:n]); err != nil {
+		if err := st.s.writeFrames(&st.wctl, appendFrameHeader(st.hdr[:0], frData, st.id, uint64(n)), b[:n]); err != nil {
 			// Unsent, so the credit is still ours.
 			st.credit.Add(n)
 			return written, err
@@ -1693,12 +1814,13 @@ func (st *tmStream) writeDeadline() time.Time {
 func (st *tmStream) sendFin() (bool, error) {
 	st.wclosed.Store(true)
 	signal(st.creditCh)
+	st.s.wakeWriters()
 	st.wmu.Lock()
 	var err error
 	if !st.finSent.Load() {
 		if !st.broken.Load() {
 			var hdr [24]byte
-			err = st.s.writeFrames(nil, func() { st.finSent.Store(true) }, appendFrameHeader(hdr[:0], frFin, st.id, 0))
+			err = st.s.writeFrames(&writeCtl{onCommit: func() { st.finSent.Store(true) }}, appendFrameHeader(hdr[:0], frFin, st.id, 0))
 		}
 		st.finSent.Store(true)
 	}
@@ -1810,6 +1932,9 @@ type tmDgram struct {
 	qbytes int
 	// slot is the flow's admission on an egress, guarded by s.mu.
 	slot tmSlot
+	// wctl bounds a write's wait for room by its deadline and the flow's
+	// close.
+	wctl writeCtl
 	// options is the copy loop's read options, so the read loop can leave
 	// the headroom it asks for in each datagram's buffer and a batch read
 	// needs no copy.
@@ -1835,6 +1960,12 @@ var (
 
 func newTmDgram(s *tmSession, id uint64, connect bool, dest M.Socksaddr) *tmDgram {
 	d := &tmDgram{s: s, id: id, connect: connect, dest: dest, notify: make(chan struct{}, 1), wake: make(chan struct{}), base: time.Now()}
+	d.wctl = writeCtl{deadline: d.writeDeadline, stop: func() error {
+		if d.isClosed() {
+			return net.ErrClosed
+		}
+		return nil
+	}}
 	return d
 }
 
@@ -1939,6 +2070,7 @@ func (d *tmDgram) fail() {
 	d.q, d.qd, d.qbytes = nil, nil, 0
 	d.wakeAll()
 	d.mu.Unlock()
+	d.s.wakeWriters()
 	d.slot.cancelRoute()
 }
 
@@ -2098,7 +2230,7 @@ func (d *tmDgram) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socks
 	for i, b := range buffers {
 		frame := ends[i] - hstart + b.Len()
 		if size > 0 && size+frame > limit {
-			if err = d.s.writeFrames(d.writeDeadline, nil, vec[start:]...); err != nil {
+			if err = d.s.writeFrames(&d.wctl, vec[start:]...); err != nil {
 				break
 			}
 			start, size = len(vec), 0
@@ -2108,7 +2240,7 @@ func (d *tmDgram) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socks
 		hstart = ends[i]
 	}
 	if err == nil {
-		err = d.s.writeFrames(d.writeDeadline, nil, vec[start:]...)
+		err = d.s.writeFrames(&d.wctl, vec[start:]...)
 	}
 	clear(vec)
 	d.hdrs, d.vec, d.ends = h[:0], vec[:0], ends[:0]
@@ -2167,13 +2299,12 @@ func (d *tmDgram) Close() error {
 	if was {
 		return nil
 	}
-	var err error
-	if !d.s.IsClosed() {
-		// Before forget, which may close a drained session.
-		err = d.s.writeFrames(d.writeDeadline, nil, appendFrameHeader(nil, frRst, d.id, 0))
-	}
+	// Queued whatever the flow's write deadline, so the egress always learns
+	// the flow is gone and frees its slot; and before forget, which may
+	// close a drained session.
+	d.s.queueControl(frRst, d.id, 0)
 	d.s.forget(d.id, &d.slot)
-	return err
+	return nil
 }
 
 func (d *tmDgram) LocalAddr() net.Addr { return tmAddr{} }
