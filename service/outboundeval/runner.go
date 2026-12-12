@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/getlantern/common/backoff"
@@ -246,6 +247,11 @@ func (s *Service) acquireAndMeasure() (Report, error) {
 		IdempotencyKey: s.requestKey,
 		ExitCount:      clientExitCount,
 	})
+	if errors.Is(err, ErrNoAssignment) && !s.expiresAt.IsZero() {
+		// The server replays an issued assignment before it looks for work, so
+		// a 503 once one is held is an outage, not an empty queue.
+		err = apiError{status: http.StatusServiceUnavailable}
+	}
 	if err != nil {
 		if errors.Is(err, ErrNoAssignment) {
 			s.logger.Debug("no outbound evaluation assignment available; next poll in ", time.Duration(s.options.NoAssignmentInterval))

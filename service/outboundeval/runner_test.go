@@ -582,10 +582,15 @@ func TestRunCycleErrors(t *testing.T) {
 	for name, test := range map[string]struct {
 		acquireStatus int
 		submitStatus  int
+		acquired      bool
 		assignment    func() Assignment
 		want          error
 	}{
 		"nothing to measure": {acquireStatus: http.StatusServiceUnavailable, want: ErrNoAssignment},
+		"outage once acquired": {
+			acquireStatus: http.StatusServiceUnavailable, acquired: true,
+			want: apiError{status: http.StatusServiceUnavailable},
+		},
 		"credential refused": {acquireStatus: http.StatusUnauthorized, want: apiError{status: http.StatusUnauthorized}},
 		"bad request":        {acquireStatus: http.StatusBadRequest, want: apiError{status: http.StatusBadRequest}},
 		"server trouble":     {acquireStatus: http.StatusInternalServerError, want: apiError{status: http.StatusInternalServerError}},
@@ -618,6 +623,9 @@ func TestRunCycleErrors(t *testing.T) {
 			}
 			s := wiredService(t, api.handler(t))
 			s.measure = reachableMeasure
+			if test.acquired {
+				s.expiresAt = time.Now().Add(time.Hour)
+			}
 
 			assert.ErrorIs(t, s.runCycle(), test.want)
 		})
