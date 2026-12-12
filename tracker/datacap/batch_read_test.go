@@ -1,6 +1,7 @@
 package datacap
 
 import (
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -203,4 +204,51 @@ func TestPacketConnBatchReadThroughCopyLoop(t *testing.T) {
 	assert.Equal(t, 6664, dst.bytes)
 	assert.Equal(t, len(testBursts), dst.batches)
 	assert.Equal(t, int64(6664), c.usage.pendingBytes())
+}
+
+// recordingQueue is a queueConn that keeps the buffers its batch reads hand
+// out, to check each is released, and closes.
+type recordingQueue struct {
+	queueConn
+	handed []*buf.Buffer
+}
+
+func (c *recordingQueue) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	return c, true
+}
+
+func (c *recordingQueue) InitializeReadWaiter(N.ReadWaitOptions) bool { return false }
+
+func (c *recordingQueue) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	bufs, dests, err := (&queueReader{&c.queueConn}).WaitReadPackets()
+	c.handed = append(c.handed, bufs...)
+	return bufs, dests, err
+}
+
+func (c *recordingQueue) Close() error { return nil }
+
+// failingBatchConn fails every batch write.
+type failingBatchConn struct{ batchConn }
+
+func (c *failingBatchConn) WritePacketBatch(buffers []*buf.Buffer, _ []M.Socksaddr) error {
+	buf.ReleaseMulti(buffers)
+	return errors.New("write failed")
+}
+
+// When the copy loop's write fails mid-way through a throttled batch, it
+// stops reading with the rest of the batch still held; closing the
+// connection releases them.
+func TestPacketConnBatchReadThrottledReleasedOnClose(t *testing.T) {
+	throttler := NewThrottler(0)
+	throttler.Enable(1 << 30)
+	under := &recordingQueue{queueConn: queueConn{bursts: [][]int{{100, 100, 100, 100}}}}
+	c := newBatchTestConn(t, under, throttler)
+
+	_, err := bufio.CopyPacket(&failingBatchConn{}, c)
+	require.Error(t, err)
+	require.Len(t, under.handed, 4)
+	require.NoError(t, c.Close())
+	for i, b := range under.handed {
+		assert.Zero(t, b.RawCap(), "buffer %d was never released", i)
+	}
 }

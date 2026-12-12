@@ -2,7 +2,9 @@ package datacap
 
 import (
 	"context"
+	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +38,12 @@ type PacketConn struct {
 
 	// Throttling
 	throttler *Throttler
+
+	// pending holds the rest of a batch read while throttled, handed out a
+	// packet at a time. A packet handed out belongs to the copy loop.
+	pendingMu           sync.Mutex
+	pending             []*buf.Buffer
+	pendingDestinations []M.Socksaddr
 }
 
 // PacketConnConfig holds configuration for creating a datacap-tracked packet connection.
@@ -202,10 +210,6 @@ func (c *PacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, boo
 type packetBatchReader struct {
 	conn   *PacketConn
 	reader N.PacketBatchReadWaiter
-	// pending holds the rest of a batch read while throttled, handed out a
-	// packet at a time.
-	pending      []*buf.Buffer
-	destinations []M.Socksaddr
 }
 
 func (r *packetBatchReader) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
@@ -213,14 +217,14 @@ func (r *packetBatchReader) InitializeReadWaiter(options N.ReadWaitOptions) (nee
 }
 
 func (r *packetBatchReader) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
-	if len(r.pending) > 0 {
-		return r.next()
+	c := r.conn
+	if buffer, destination, ok := c.popPending(); ok {
+		return c.pace(buffer, destination)
 	}
 	buffers, destinations, err := r.reader.WaitReadPackets()
 	if err != nil {
 		return nil, nil, err
 	}
-	c := r.conn
 	if !c.throttler.IsEnabled() {
 		total := 0
 		for _, buffer := range buffers {
@@ -231,25 +235,58 @@ func (r *packetBatchReader) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, err
 		}
 		return buffers, destinations, nil
 	}
-	r.pending = append(r.pending[:0], buffers...)
-	r.destinations = append(r.destinations[:0], destinations...)
-	return r.next()
+	if !c.holdPending(buffers[1:], destinations[1:]) {
+		buf.ReleaseMulti(buffers)
+		return nil, nil, net.ErrClosed
+	}
+	return c.pace(buffers[0], destinations[0])
 }
 
-// next hands out the first pending packet, counted and paced as ReadPacket
-// counts and paces it.
-func (r *packetBatchReader) next() ([]*buf.Buffer, []M.Socksaddr, error) {
-	c := r.conn
-	buffer, destination := r.pending[0], r.destinations[0]
-	r.pending[0], r.destinations[0] = nil, M.Socksaddr{}
-	r.pending, r.destinations = r.pending[1:], r.destinations[1:]
+// holdPending keeps the rest of a throttled batch for the reads after,
+// unless the connection has closed.
+func (c *PacketConn) holdPending(buffers []*buf.Buffer, destinations []M.Socksaddr) bool {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if c.closed.Load() {
+		return false
+	}
+	c.pending = append(c.pending, buffers...)
+	c.pendingDestinations = append(c.pendingDestinations, destinations...)
+	return true
+}
+
+// popPending takes the first packet held from a throttled batch.
+func (c *PacketConn) popPending() (*buf.Buffer, M.Socksaddr, bool) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if len(c.pending) == 0 {
+		return nil, M.Socksaddr{}, false
+	}
+	buffer, destination := c.pending[0], c.pendingDestinations[0]
+	c.pending[0], c.pendingDestinations[0] = nil, M.Socksaddr{}
+	c.pending, c.pendingDestinations = c.pending[1:], c.pendingDestinations[1:]
+	return buffer, destination, true
+}
+
+// releasePending releases the packets held from a throttled batch. The
+// copy loop can stop reading with some held, when its write fails, so
+// Close releases them too.
+func (c *PacketConn) releasePending() {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	buf.ReleaseMulti(c.pending)
+	c.pending, c.pendingDestinations = nil, nil
+}
+
+// pace hands out one packet of a throttled batch, counted and paced as
+// ReadPacket counts and paces it.
+func (c *PacketConn) pace(buffer *buf.Buffer, destination M.Socksaddr) ([]*buf.Buffer, []M.Socksaddr, error) {
 	if n := buffer.Len(); n > 0 {
 		c.usage.addBytes(int64(n), c.trafficCategory)
 		if c.throttler.IsEnabled() {
 			if err := c.throttler.WaitRead(c.ctx, n); err != nil {
 				buffer.Release()
-				buf.ReleaseMulti(r.pending)
-				r.pending, r.destinations = r.pending[:0], r.destinations[:0]
+				c.releasePending()
 				return nil, nil, err
 			}
 		}
@@ -267,6 +304,7 @@ func (c *PacketConn) Close() error {
 
 	// Cancel context to release throttle waits
 	c.cancel()
+	c.releasePending()
 
 	err := c.PacketConn.Close()
 	c.reporter.release(c.usage)
