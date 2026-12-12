@@ -75,7 +75,7 @@ func (echoHandler) tmStream(st *tmStream, _ string) {
 func (echoHandler) tmDgram(d *tmDgram) {
 	defer func() { _ = d.Close() }()
 	for {
-		b := buf.NewPacket()
+		b := buf.NewSize(65535)
 		from, err := d.ReadPacket(b)
 		if err != nil {
 			b.Release()
@@ -510,7 +510,7 @@ func TestTmuxGoAway(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return srv.active() == 2 }, 5*time.Second, time.Millisecond)
 
-	require.NoError(t, srv.GoAway())
+	srv.GoAway()
 	require.Eventually(t, cl.goingAway, 5*time.Second, time.Millisecond)
 	_, err = cl.openStream("example.com:443")
 	require.ErrorIs(t, err, errTmGoAway)

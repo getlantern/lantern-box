@@ -68,6 +68,8 @@ type Outbound struct {
 	// been learned of whether this outbound's egress speaks it.
 	wantTmux bool
 	muxState atomic.Int32
+	// negMu lets one dial at a time wait for an egress's first answer.
+	negMu sync.Mutex
 	// tm is the tmux tunnel, and tmDraining the tunnels retired on GO_AWAY,
 	// as sess and draining are for yamux. Guarded by sessMu.
 	tm         *tmSession
@@ -362,6 +364,20 @@ func (o *Outbound) useTmux() bool { return o.wantTmux && o.muxState.Load() != mu
 // having moved the outbound to yamux for good. That costs one round trip on
 // the outbound's first tunnel, and no connection fails over it.
 func (o *Outbound) dialTmux(ctx context.Context, open func(*tmSession) (net.Conn, error)) (net.Conn, error) {
+	if o.muxState.Load() == muxUnknown {
+		// One dial at a time learns whether the egress speaks tmux; the rest
+		// wait for its answer rather than racing it onto tunnels of their own.
+		o.negMu.Lock()
+		switch o.muxState.Load() {
+		case muxUnknown:
+			defer o.negMu.Unlock()
+			return o.negotiateTmux(ctx, open)
+		case muxYamux:
+			o.negMu.Unlock()
+			return nil, errTmuxFallback
+		}
+		o.negMu.Unlock()
+	}
 	var openErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		s, err := o.ensureTmSession(ctx)
@@ -369,6 +385,10 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(*tmSession) (net.Conn
 			return nil, err
 		}
 		c, err := open(s)
+		if errors.Is(err, errTmBadDestination) {
+			// The caller's mistake, not the tunnel's.
+			return nil, err
+		}
 		if err != nil {
 			// See dialTunnel: a tunnel going away still carries live
 			// streams, so it drains rather than closes.
@@ -379,15 +399,36 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(*tmSession) (net.Conn
 			}
 			continue
 		}
-		if o.muxState.Load() == muxUnknown {
-			if err := o.awaitTmux(ctx, s); err != nil {
-				_ = c.Close()
-				return nil, err
-			}
-		}
 		return c, nil
 	}
 	return nil, fmt.Errorf("twiddle: open tmux stream after replacing session: %w", openErr)
+}
+
+// negotiateTmux is a dial on an outbound whose egress has not answered yet:
+// it opens a tunnel, opens with open on it, and waits for the egress's
+// preface or the tunnel's end. Call with negMu held.
+func (o *Outbound) negotiateTmux(ctx context.Context, open func(*tmSession) (net.Conn, error)) (net.Conn, error) {
+	s, err := o.ensureTmSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c, openErr := open(s)
+	if errors.Is(openErr, errTmBadDestination) {
+		return nil, openErr
+	}
+	// An open that failed to write has closed the tunnel, with the error an
+	// egress that rejected the preface causes: awaitTmux classifies it.
+	if err := o.awaitTmux(ctx, s); err != nil {
+		if c != nil {
+			_ = c.Close()
+		}
+		return nil, err
+	}
+	if openErr != nil {
+		o.retireTmSession(s, true)
+		return nil, openErr
+	}
+	return c, nil
 }
 
 // awaitTmux waits for the egress's answer on a tunnel of an outbound that has
@@ -400,20 +441,24 @@ func (o *Outbound) awaitTmux(ctx context.Context, s *tmSession) error {
 		o.muxState.CompareAndSwap(muxUnknown, muxTmux)
 		return nil
 	case <-s.closed:
-		o.retireTmSession(s, true)
 		select {
 		case <-s.confirmed:
 			// It answered, then closed.
 			o.muxState.CompareAndSwap(muxUnknown, muxTmux)
+			o.retireTmSession(s, true)
 			return fmt.Errorf("twiddle: tmux tunnel closed: %w", s.err)
 		default:
 		}
 		if !rejectedTmux(s.err) {
+			o.retireTmSession(s, true)
 			return fmt.Errorf("twiddle: tmux tunnel closed before the egress answered: %w", s.err)
 		}
+		// Published before the tunnel is retired, so no dial builds another
+		// tmux tunnel in between.
 		if o.muxState.CompareAndSwap(muxUnknown, muxYamux) {
 			o.logger.Warn("twiddle: egress ", o.server, ":", o.port, " does not speak tmux (", s.err, "); using yamux")
 		}
+		o.retireTmSession(s, true)
 		return errTmuxFallback
 	case <-ctx.Done():
 		return ctx.Err()
@@ -442,6 +487,9 @@ func (o *Outbound) ensureTmSession(ctx context.Context) (*tmSession, error) {
 	if o.closed {
 		return nil, net.ErrClosed
 	}
+	if o.muxState.Load() == muxYamux {
+		return nil, errTmuxFallback
+	}
 	if o.tm != nil && !o.tm.IsClosed() && !o.tm.goingAway() {
 		return o.tm, nil
 	}
@@ -454,7 +502,7 @@ func (o *Outbound) ensureTmSession(ctx context.Context) (*tmSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	o.tm = newTmSession(conn, conn, conn, true, tmClient{})
+	o.tm = newTmSession(conn, conn, graceCloser{conn}, true, tmClient{})
 	return o.tm, nil
 }
 

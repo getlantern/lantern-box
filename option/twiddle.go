@@ -43,6 +43,12 @@ type TwiddleInboundOptions struct {
 	// the cost of padding alone, and matches real TLS much less closely.
 	// twiddle rejects it.
 	StartShaping string `json:"start_shaping,omitempty"`
+
+	// TmuxMaxStreams bounds the streams and UDP flows one tmux client may
+	// hold open on a tunnel at once; opens past it are refused with a reset.
+	// 0 uses the default, 1024; -1 removes the bound. yamux tunnels are not
+	// affected.
+	TmuxMaxStreams int `json:"tmux_max_streams,omitempty"`
 }
 
 // TwiddleOutboundOptions configures the twiddle client.

@@ -49,6 +49,8 @@ type Inbound struct {
 	tmMu       sync.Mutex
 	tmSessions map[*tmSession]struct{}
 	tmClosed   bool
+	// tmMaxStreams is the tmux_max_streams option: see tmSession.maxActive.
+	tmMaxStreams int
 	// yamuxOnly serves every session with yamux without looking at its
 	// first byte, as an egress from before tmux did. For tests.
 	yamuxOnly bool
@@ -119,6 +121,13 @@ func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 		},
 		masqueradeUpstream: options.MasqueradeUpstream,
 		typ:                typ,
+		tmMaxStreams:       tmDefaultMaxStreams,
+	}
+	switch {
+	case options.TmuxMaxStreams < 0:
+		ib.tmMaxStreams = 0
+	case options.TmuxMaxStreams > 0:
+		ib.tmMaxStreams = options.TmuxMaxStreams
 	}
 	ib.listener = listener.New(listener.Options{
 		Context: ctx, Logger: lg, Network: []string{N.NetworkTCP},
@@ -199,6 +208,7 @@ func (i *Inbound) serveTmux(ctx context.Context, mc *muxConn, tconn buffersConn,
 		return
 	}
 	s := newTmServerSession(mc, tconn, mc, &tmServer{i: i, ctx: ctx, metadata: metadata})
+	s.maxActive = i.tmMaxStreams
 	i.tmMu.Lock()
 	closing := i.tmClosed
 	if !closing {
@@ -210,7 +220,7 @@ func (i *Inbound) serveTmux(ctx context.Context, mc *muxConn, tconn buffersConn,
 	i.tmMu.Unlock()
 	s.sendPreface()
 	if closing {
-		_ = s.GoAway()
+		s.GoAway()
 	}
 	s.readLoop()
 	i.tmMu.Lock()
@@ -417,7 +427,7 @@ func (i *Inbound) Close() error {
 	}
 	i.tmMu.Unlock()
 	for _, s := range sessions {
-		_ = s.GoAway()
+		s.GoAway()
 	}
 	if i.listener != nil {
 		return i.listener.Close()
