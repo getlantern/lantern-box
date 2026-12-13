@@ -121,27 +121,27 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	return shaped, nil
 }
 
-// halfCloseable gives WrapStream a conn with CloseWrite exactly when sing
-// can half-close conn's write side, as its relay would find it, so the
-// shaped conn offers CloseWrite on the same terms: sing-box's relay closes
-// only the destination when the method is missing, but both ends when it
-// fails.
+// halfCloseable gives WrapStream a conn with CloseWrite, which it then
+// offers on the shaped conn. Whether conn can half-close is decided when
+// CloseWrite is called, not here: a TCP Fast Open conn only reveals its
+// socket after its first write.
 func halfCloseable(conn net.Conn) net.Conn {
-	if _, ok := conn.(N.WriteCloser); ok {
-		return conn
-	}
-	if _, ok := N.UnwrapWriter(conn).(N.WriteCloser); ok {
-		return &halfCloseConn{conn}
-	}
-	return conn
+	return &halfCloseConn{conn}
 }
 
-// halfCloseConn forwards CloseWrite to the write side sing finds beneath
-// it. Its Upstream lets glamour find the socket for TCP_NODELAY; nothing
-// above the shaped conn can see it.
+// halfCloseConn half-closes the write side sing's relay would find beneath
+// it, or returns errors.ErrUnsupported when there is none, so the relay
+// falls back to closing. Its Upstream lets glamour find the socket for
+// TCP_NODELAY; nothing above the shaped conn can see it.
 type halfCloseConn struct{ net.Conn }
 
-func (c *halfCloseConn) CloseWrite() error { return N.CloseWrite(c.Conn) }
+func (c *halfCloseConn) CloseWrite() error {
+	w, _ := N.UnwrapCountWriter(c.Conn, nil)
+	if wc, ok := N.UnwrapWriter(w).(N.WriteCloser); ok {
+		return wc.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
 
 func (c *halfCloseConn) Upstream() any { return c.Conn }
 

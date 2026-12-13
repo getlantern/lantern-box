@@ -1,40 +1,51 @@
 package glamour
 
 import (
+	"errors"
 	"net"
 	"testing"
 
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/stretchr/testify/require"
 )
 
 type plainConn struct{ net.Conn }
 
-type wrapsWriteCloser struct {
+// closesWrite counts its half-closes.
+type closesWrite struct {
 	net.Conn
-	up net.Conn
+	n *int
 }
 
-func (w *wrapsWriteCloser) Upstream() any           { return w.up }
-func (w *wrapsWriteCloser) WriterReplaceable() bool { return true }
+func (c closesWrite) CloseWrite() error { *c.n++; return nil }
 
-type closesWrite struct{ net.Conn }
+// lateReplaceable is a writer that, like a TCP Fast Open conn, exposes the
+// conn beneath it only once it is ready.
+type lateReplaceable struct {
+	net.Conn
+	up    net.Conn
+	ready bool
+}
 
-func (closesWrite) CloseWrite() error { return nil }
+func (l *lateReplaceable) Upstream() any           { return l.up }
+func (l *lateReplaceable) WriterReplaceable() bool { return l.ready }
 
-// halfCloseable offers CloseWrite exactly where sing would find one: on the
-// conn, through a replaceable writer, or nowhere.
+// halfCloseable's CloseWrite finds the write side when it is called, as
+// sing's relay does: directly, under a write counter, or once a late writer
+// is ready; and reports ErrUnsupported where there is none.
 func TestHalfCloseable(t *testing.T) {
-	cw := closesWrite{}
-	require.Equal(t, net.Conn(cw), halfCloseable(cw), "a conn that half-closes passes as is")
+	n := 0
+	cw := closesWrite{n: &n}
+	half := func(c net.Conn) error { return halfCloseable(c).(interface{ CloseWrite() error }).CloseWrite() }
 
-	_, ok := halfCloseable(&wrapsWriteCloser{up: cw}).(interface{ CloseWrite() error })
-	require.True(t, ok, "a replaceable writer over one that half-closes")
+	require.NoError(t, half(cw))
+	require.NoError(t, half(bufio.NewCounterConn(cw, nil, []N.CountFunc{func(int64) {}})))
+	late := &lateReplaceable{up: cw}
+	require.ErrorIs(t, half(late), errors.ErrUnsupported, "not ready yet")
+	late.ready = true
+	require.NoError(t, half(late))
+	require.Equal(t, 3, n)
 
-	for _, c := range []net.Conn{&plainConn{}, &struct {
-		net.Conn
-		up net.Conn
-	}{up: cw}} {
-		_, ok := halfCloseable(c).(interface{ CloseWrite() error })
-		require.False(t, ok, "%T: nothing sing would half-close", c)
-	}
+	require.ErrorIs(t, half(&plainConn{}), errors.ErrUnsupported)
 }
