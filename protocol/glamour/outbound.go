@@ -126,6 +126,9 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	if N.NetworkName(network) != N.NetworkTCP {
 		return nil, fmt.Errorf("glamour outbound %s: %s is unsupported", o.Tag(), network)
 	}
+	ctx, metadata := adapter.ExtendContext(ctx)
+	metadata.Outbound = o.Tag()
+	metadata.Destination = destination
 	conn, err := o.dialer.DialContext(ctx, network, destination)
 	if err != nil {
 		return nil, err

@@ -117,6 +117,55 @@ func TestGlamourBadSpec(t *testing.T) {
 	}
 }
 
+// TestGlamourDNSRule resolves the proxy's server name through a DNS rule
+// that matches the glamour outbound by tag: the outbound must say it is the
+// one dialing, or the rule is skipped and the name doesn't resolve.
+func TestGlamourDNSRule(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	defer origin.Close()
+	proxyAddr := startTLSConnectProxy(t, origin)
+	_, proxyPort, _ := net.SplitHostPort(proxyAddr)
+
+	boxCtx := box.BaseContext()
+	var clientPort uint16
+	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
+		clientPort = port("tcp")
+		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+			"log": {"level": "error"},
+			"dns": {
+				"servers": [
+					{"type": "local", "tag": "local"},
+					{"type": "hosts", "tag": "hosts", "predefined": {"proxy.glamour.test": "127.0.0.1"}}
+				],
+				"rules": [{"outbound": ["shape"], "server": "hosts"}]
+			},
+			"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
+			"outbounds": [
+				{"type": "http", "tag": "proxy", "server": "proxy.glamour.test", "server_port": %s,
+				 "tls": {"enabled": true, "server_name": %q, "insecure": true},
+				 "detour": "shape"},
+				{"type": "glamour", "tag": "shape", "spec": %q}
+			],
+			"route": {"final": "proxy"}
+		}`, clientPort, proxyPort, glamourSNI,
+			`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 2}}]}]}`))
+	})
+
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", clientPort))
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		Proxy:             http.ProxyURL(proxyURL),
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		DisableKeepAlives: true,
+	}}
+	resp, err := client.Get(origin.URL)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.Equal(t, "ok", string(body))
+}
+
 // TestGlamourSegment sends the proxy's ClientHello through a segment-only
 // spec, cut inside the server name with a gap long enough that TCP can't
 // coalesce the writes. The relay must see the first write end at the
