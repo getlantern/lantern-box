@@ -72,10 +72,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 
 // validate compiles options' spec and refuses what the outbound can't do.
 func validate(options option.GlamourOutboundOptions) (*glamour.Program, error) {
-	// TCP Fast Open sends the first write in the SYN, merging the segments
-	// a spec cuts, and its conn hides its socket until that write.
+	// A TCP Fast Open conn sends the first write in the SYN and hides its
+	// socket until then, so the outbound couldn't set TCP_NODELAY on it or
+	// tell whether it can half-close.
 	if options.TCPFastOpen {
-		return nil, errors.New("tcp_fast_open is unsupported: it merges the writes a spec cuts")
+		return nil, errors.New("tcp_fast_open is unsupported: its conn hides the socket the outbound shapes on")
 	}
 	// The outbound shapes what the network sees, so it dials the network
 	// itself; through a detour, its writes would be another outbound's

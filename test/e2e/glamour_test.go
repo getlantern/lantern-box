@@ -97,8 +97,8 @@ func TestGlamourBadSpec(t *testing.T) {
 		{`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 99}}]}]}`, ``, "compiling spec"},
 		{`{"shaping": 1, "rules": [{"on": {"unit": "quic.datagram", "dir": "out"},
 			"do": [{"duplicate": {}, "branches": [[], [{"inject": {"size": 8, "content": {"random": {}}}}]]}]}]}`, ``, "no tls.client_hello rules"},
-		// sing-box's dialer would refuse this pair; the outbound refuses
-		// tcp_fast_open before it builds one.
+		// sing-box's dialer would refuse this pair, failing the box; the
+		// outbound refuses tcp_fast_open before it builds one.
 		{tls, `, "tcp_fast_open": true, "network_strategy": "default"`, "tcp_fast_open"},
 		{tls, `, "detour": "out"}, {"type": "direct", "tag": "out"`, "dials the network itself"},
 		{tls, `, "detour": "missing"`, "dials the network itself"},

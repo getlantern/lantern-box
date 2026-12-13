@@ -48,7 +48,7 @@ func TestHalfCloseable(t *testing.T) {
 	}
 }
 
-// validate refuses tcp_fast_open, which merges the writes a spec cuts, and
+// validate refuses tcp_fast_open, whose conn hides its socket, and
 // a detour, through which a TCP Fast Open conn could arrive.
 func TestValidateRefusesTCPFastOpen(t *testing.T) {
 	spec := `{"shaping":1,"rules":[{"on":{"unit":"tls.client_hello","dir":"out"},"do":[{"segment":{"pieces":2}}]}]}`

@@ -736,7 +736,7 @@ A TCP dialer that shapes the TLS ClientHello another outbound writes, with a [gl
 | Option | Effect |
 |---|---|
 | `spec` | A glamour spec with `tls.client_hello` rules, **as a JSON string**. sing-box drops empty objects when it reads an outbound's options, which would change a spec written as an object. |
-| dial fields | As for any outbound, except `tcp_fast_open`, which would carry the first write in the SYN and merge the writes a spec cuts, and `detour`: it shapes what the network sees, so it dials the network itself. It dials the server address the outbound using it passes along, and resolves a domain with `domain_resolver` or `route.default_domain_resolver`. |
+| dial fields | As for any outbound, except `tcp_fast_open`, whose conn carries the first write in the SYN and hides its socket until then, and `detour`: it shapes what the network sees, so it dials the network itself. It dials the server address the outbound using it passes along, and resolves a domain with `domain_resolver` or `route.default_domain_resolver`. |
 
 A spec that doesn't compile, or has no `tls.client_hello` rules, doesn't stop the box. The outbound logs why at startup, and every dial through it fails with that reason. `lantern-box check`, which a SIGHUP reload also runs first, refuses such a config.
 
