@@ -215,51 +215,55 @@ func TestGlamourSegment(t *testing.T) {
 	require.True(t, bytes.HasSuffix(before, []byte(half)), "the first write ends at the middle of the name")
 }
 
-// TestGlamourHalfClose routes a plain TCP connection straight through a
-// glamour outbound to a server that answers only once it reads EOF. The
-// client's half-close must reach the server as a half-close, so the answer
-// comes back.
+// TestGlamourHalfClose routes a TCP connection straight through a glamour
+// outbound to a server that answers only once it reads EOF. The client's
+// half-close must reach the server as a half-close, after every byte sent,
+// even a partial TLS record the outbound held, so the answer comes back.
 func TestGlamourHalfClose(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { ln.Close() })
-	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
+	// Plain bytes, and the start of a TLS handshake record, which the
+	// outbound holds as a possible ClientHello until the half-close.
+	for _, sent := range []string{"hello", "\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03"} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			got, _ := io.ReadAll(c) // until the client's EOF
+			io.WriteString(c, "got "+string(got))
+		}()
+
+		boxCtx := box.BaseContext()
+		var clientPort uint16
+		startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
+			clientPort = port("tcp")
+			return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+				"log": {"level": "error"},
+				"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
+				"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q}],
+				"route": {"final": "shape"}
+			}`, clientPort,
+				`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 2}}]}]}`))
+		})
+
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", clientPort))
+		require.NoError(t, err)
 		defer c.Close()
-		got, _ := io.ReadAll(c) // until the client's EOF
-		io.WriteString(c, "got "+string(got))
-	}()
-
-	boxCtx := box.BaseContext()
-	var clientPort uint16
-	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
-		clientPort = port("tcp")
-		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
-			"log": {"level": "error"},
-			"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
-			"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q}],
-			"route": {"final": "shape"}
-		}`, clientPort,
-			`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 2}}]}]}`))
-	})
-
-	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", clientPort))
-	require.NoError(t, err)
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(10 * time.Second))
-	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", ln.Addr(), ln.Addr())
-	br := bufio.NewReader(c)
-	resp, err := http.ReadResponse(br, nil)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	io.WriteString(c, "hello")
-	require.NoError(t, c.(*net.TCPConn).CloseWrite())
-	reply, err := io.ReadAll(br)
-	require.NoError(t, err)
-	require.Equal(t, "got hello", string(reply))
+		c.SetDeadline(time.Now().Add(10 * time.Second))
+		fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", ln.Addr(), ln.Addr())
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		io.WriteString(c, sent)
+		require.NoError(t, c.(*net.TCPConn).CloseWrite())
+		reply, err := io.ReadAll(br)
+		require.NoError(t, err)
+		require.Equal(t, "got "+sent, string(reply), "%q", sent)
+	}
 }
 
 func glamourOptions(ctx context.Context, t *testing.T, raw string) option.Options {
