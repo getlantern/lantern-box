@@ -101,6 +101,7 @@ func TestGlamourBadSpec(t *testing.T) {
 		// tcp_fast_open before it builds one.
 		{tls, `, "tcp_fast_open": true, "network_strategy": "default"`, "tcp_fast_open"},
 		{tls, `, "detour": "out"}, {"type": "direct", "tag": "out"`, "dials the network itself"},
+		{tls, `, "detour": "missing"`, "dials the network itself"},
 	} {
 		boxCtx := box.BaseContext()
 		b := startBoxOnFreePorts(t, boxCtx, func(func(string) uint16) option.Options {

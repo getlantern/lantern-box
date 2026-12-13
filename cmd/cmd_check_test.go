@@ -24,5 +24,7 @@ func TestCheckRefusesBadGlamourSpec(t *testing.T) {
 	}
 	require.ErrorContains(t, check(write(`"{\"shaping\":1,\"rules\":[{\"on\":{\"unit\":\"quic.datagram\",\"dir\":\"out\"},\"do\":[{\"duplicate\":{}}]}]}"`)), "no tls.client_hello rules")
 	require.ErrorContains(t, check(write(`""`)), "missing spec")
+	// A dial field sing-box's dialer refuses fails the check too.
+	require.ErrorContains(t, check(write(`"{\"shaping\":1,\"rules\":[{\"on\":{\"unit\":\"tls.client_hello\",\"dir\":\"out\"},\"do\":[{\"segment\":{\"pieces\":2}}]}]}","domain_resolver":"nowhere"`)), "domain resolver not found")
 	require.NoError(t, check(write(`"{\"shaping\":1,\"rules\":[{\"on\":{\"unit\":\"tls.client_hello\",\"dir\":\"out\"},\"do\":[{\"segment\":{\"pieces\":2}}]}]}"`)))
 }

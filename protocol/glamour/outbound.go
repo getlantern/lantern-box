@@ -47,20 +47,26 @@ type Outbound struct {
 
 // NewOutbound creates a glamour outbound. Options validate refuses, such
 // as a spec that doesn't compile, build an outbound whose every dial fails
-// with the reason, which is logged once here.
+// with the reason, which is logged once here. Dial fields sing-box itself
+// rejects fail the box, as they do for any outbound.
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.GlamourOutboundOptions) (adapter.Outbound, error) {
 	o := &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(constant.TypeGlamour, tag, []string{N.NetworkTCP}, options.DialerOptions),
+		// No dependencies: validate refuses a detour, the only one dial
+		// fields would add, so a bad one can't stop the box either.
+		Adapter: outbound.NewAdapter(constant.TypeGlamour, tag, []string{N.NetworkTCP}, nil),
 		logger:  logger,
 	}
-	if o.prog, o.err = validate(options); o.err == nil {
-		// The outbound dialing through this one passes its server's domain
-		// on unresolved, so this dialer resolves it.
-		o.dialer, o.err = dialer.New(ctx, options.DialerOptions, true)
-	}
-	if o.err != nil {
+	if o.prog, o.err = validate(options); o.err != nil {
 		logger.Error("glamour outbound ", tag, " is disabled: ", o.err)
+		return o, nil
 	}
+	// The outbound dialing through this one passes its server's domain on
+	// unresolved, so this dialer resolves it.
+	d, err := dialer.New(ctx, options.DialerOptions, true)
+	if err != nil {
+		return nil, err
+	}
+	o.dialer = d
 	return o, nil
 }
 
