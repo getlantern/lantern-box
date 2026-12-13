@@ -46,8 +46,8 @@ type Outbound struct {
 }
 
 // NewOutbound creates a glamour outbound. A spec that doesn't compile, or
-// has no tls.client_hello rules, builds an outbound whose every dial fails
-// with the reason, which is logged once here.
+// has no tls.client_hello rules, or tcp_fast_open set, builds an outbound
+// whose every dial fails with the reason, which is logged once here.
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.GlamourOutboundOptions) (adapter.Outbound, error) {
 	// The outbound dialing through this one passes its server's domain on
 	// unresolved, so this dialer resolves it.
@@ -60,14 +60,21 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		logger:  logger,
 		dialer:  outboundDialer,
 	}
-	o.prog, o.err = compile(options.Spec)
+	o.prog, o.err = validate(options)
 	if o.err != nil {
 		logger.Error("glamour outbound ", tag, " is disabled: ", o.err)
 	}
 	return o, nil
 }
 
-func compile(spec string) (*glamour.Program, error) {
+// validate compiles options' spec and refuses what the outbound can't do.
+func validate(options option.GlamourOutboundOptions) (*glamour.Program, error) {
+	// TCP Fast Open sends the first write in the SYN, merging the segments
+	// a spec cuts, and its conn hides its socket until that write.
+	if options.TCPFastOpen {
+		return nil, errors.New("tcp_fast_open is unsupported: it merges the writes a spec cuts")
+	}
+	spec := options.Spec
 	if spec == "" {
 		return nil, errors.New("missing spec")
 	}
@@ -81,9 +88,9 @@ func compile(spec string) (*glamour.Program, error) {
 	return prog, nil
 }
 
-// CheckOptions compiles the spec of every glamour outbound in options and
-// returns the first that fails. A box still starts with a bad spec, with
-// that outbound disabled; a config check uses this to refuse it instead.
+// CheckOptions validates every glamour outbound in options and returns the
+// first that fails. A box still starts with a bad one, with that outbound
+// disabled; a config check uses this to refuse it instead.
 func CheckOptions(options sbOption.Options) error {
 	for _, ob := range options.Outbounds {
 		if ob.Type != constant.TypeGlamour {
@@ -93,7 +100,7 @@ func CheckOptions(options sbOption.Options) error {
 		if !ok {
 			continue
 		}
-		if _, err := compile(o.Spec); err != nil {
+		if _, err := validate(*o); err != nil {
 			return fmt.Errorf("outbound %s: %w", ob.Tag, err)
 		}
 	}
@@ -121,23 +128,32 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	return shaped, nil
 }
 
-// halfCloseable gives WrapStream a conn with CloseWrite, which it then
-// offers on the shaped conn. Whether conn can half-close is decided when
-// CloseWrite is called, not here: a TCP Fast Open conn only reveals its
-// socket after its first write.
+// halfCloseable gives WrapStream a conn with CloseWrite exactly when sing's
+// relay would find one beneath conn, unwrapping a write counter first as
+// the relay does. The shaped conn offers CloseWrite on the same terms:
+// sing-box's relay closes only the destination when the method is missing,
+// but both ends when it fails. (A TCP Fast Open conn would reveal its
+// socket only after its first write; validate refuses tcp_fast_open.)
 func halfCloseable(conn net.Conn) net.Conn {
-	return &halfCloseConn{conn}
+	if _, ok := writeCloser(conn); ok {
+		return &halfCloseConn{conn}
+	}
+	return conn
+}
+
+func writeCloser(conn net.Conn) (N.WriteCloser, bool) {
+	w, _ := N.UnwrapCountWriter(conn, nil)
+	wc, ok := N.UnwrapWriter(w).(N.WriteCloser)
+	return wc, ok
 }
 
 // halfCloseConn half-closes the write side sing's relay would find beneath
-// it, or returns errors.ErrUnsupported when there is none, so the relay
-// falls back to closing. Its Upstream lets glamour find the socket for
-// TCP_NODELAY; nothing above the shaped conn can see it.
+// it. Its Upstream lets glamour find the socket for TCP_NODELAY; nothing
+// above the shaped conn can see it.
 type halfCloseConn struct{ net.Conn }
 
 func (c *halfCloseConn) CloseWrite() error {
-	w, _ := N.UnwrapCountWriter(c.Conn, nil)
-	if wc, ok := N.UnwrapWriter(w).(N.WriteCloser); ok {
+	if wc, ok := writeCloser(c.Conn); ok {
 		return wc.CloseWrite()
 	}
 	return errors.ErrUnsupported
