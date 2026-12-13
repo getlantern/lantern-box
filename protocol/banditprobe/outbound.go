@@ -40,9 +40,9 @@ const (
 	callbackTimeout     = 10 * time.Second
 	bodyPoolSize        = 1 << 20
 	// maxWriteChunk bounds each Write of the probe response; see writeAsync.
-	// It sits well under the smallest per-Write frame limit we know of
-	// (shadowsocks 2022: 64 KiB - 1, less its framing overhead), and at the
-	// size of a TLS record, so no inbound has to split it.
+	// It is the size of a TLS record, well under the 64 KiB - 1 that a 16-bit
+	// chunk length can frame, so an inbound that frames each Write as one
+	// chunk never has to split it.
 	maxWriteChunk = 16 * 1024
 )
 
