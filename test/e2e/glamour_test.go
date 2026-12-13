@@ -85,23 +85,29 @@ func TestGlamourDetour(t *testing.T) {
 }
 
 // TestGlamourBadSpec builds glamour outbounds whose spec is missing,
-// doesn't compile, or has no tls.client_hello rules. The box must still
+// doesn't compile, or has no tls.client_hello rules, or whose dial fields
+// it refuses. The box must still
 // start, and dialing through each must fail with its reason. The last
 // spec's empty objects must reach glamour intact: it compiles, so the
 // reason is the missing rules.
 func TestGlamourBadSpec(t *testing.T) {
-	for _, c := range []struct{ spec, want string }{
-		{``, "missing spec"},
-		{`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 99}}]}]}`, "compiling spec"},
+	tls := `{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 2}}]}]}`
+	for _, c := range []struct{ spec, extra, want string }{
+		{``, ``, "missing spec"},
+		{`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"}, "do": [{"segment": {"pieces": 99}}]}]}`, ``, "compiling spec"},
 		{`{"shaping": 1, "rules": [{"on": {"unit": "quic.datagram", "dir": "out"},
-			"do": [{"duplicate": {}, "branches": [[], [{"inject": {"size": 8, "content": {"random": {}}}}]]}]}]}`, "no tls.client_hello rules"},
+			"do": [{"duplicate": {}, "branches": [[], [{"inject": {"size": 8, "content": {"random": {}}}}]]}]}]}`, ``, "no tls.client_hello rules"},
+		// sing-box's dialer would refuse this pair; the outbound refuses
+		// tcp_fast_open before it builds one.
+		{tls, `, "tcp_fast_open": true, "network_strategy": "default"`, "tcp_fast_open"},
+		{tls, `, "detour": "out"}, {"type": "direct", "tag": "out"`, "dials the network itself"},
 	} {
 		boxCtx := box.BaseContext()
 		b := startBoxOnFreePorts(t, boxCtx, func(func(string) uint16) option.Options {
 			return glamourOptions(boxCtx, t, fmt.Sprintf(`{
 				"log": {"level": "panic"},
-				"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q}]
-			}`, c.spec))
+				"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q%s}]
+			}`, c.spec, c.extra))
 		})
 		out, ok := b.Outbound().Outbound("shape")
 		require.True(t, ok)

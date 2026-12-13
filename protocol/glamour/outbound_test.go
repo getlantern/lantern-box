@@ -48,11 +48,14 @@ func TestHalfCloseable(t *testing.T) {
 	}
 }
 
-// validate refuses tcp_fast_open, which merges the writes a spec cuts.
+// validate refuses tcp_fast_open, which merges the writes a spec cuts, and
+// a detour, through which a TCP Fast Open conn could arrive.
 func TestValidateRefusesTCPFastOpen(t *testing.T) {
 	spec := `{"shaping":1,"rules":[{"on":{"unit":"tls.client_hello","dir":"out"},"do":[{"segment":{"pieces":2}}]}]}`
 	_, err := validate(lopt.GlamourOutboundOptions{Spec: spec})
 	require.NoError(t, err)
 	_, err = validate(lopt.GlamourOutboundOptions{DialerOptions: option.DialerOptions{AbstractDialerOptions: option.AbstractDialerOptions{TCPFastOpen: true}}, Spec: spec})
 	require.ErrorContains(t, err, "tcp_fast_open")
+	_, err = validate(lopt.GlamourOutboundOptions{DialerOptions: option.DialerOptions{Detour: "other"}, Spec: spec})
+	require.ErrorContains(t, err, "detour")
 }

@@ -45,22 +45,19 @@ type Outbound struct {
 	err error
 }
 
-// NewOutbound creates a glamour outbound. A spec that doesn't compile, or
-// has no tls.client_hello rules, or tcp_fast_open set, builds an outbound
-// whose every dial fails with the reason, which is logged once here.
+// NewOutbound creates a glamour outbound. Options validate refuses, such
+// as a spec that doesn't compile, build an outbound whose every dial fails
+// with the reason, which is logged once here.
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.GlamourOutboundOptions) (adapter.Outbound, error) {
-	// The outbound dialing through this one passes its server's domain on
-	// unresolved, so this dialer resolves it.
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, true)
-	if err != nil {
-		return nil, err
-	}
 	o := &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(constant.TypeGlamour, tag, []string{N.NetworkTCP}, options.DialerOptions),
 		logger:  logger,
-		dialer:  outboundDialer,
 	}
-	o.prog, o.err = validate(options)
+	if o.prog, o.err = validate(options); o.err == nil {
+		// The outbound dialing through this one passes its server's domain
+		// on unresolved, so this dialer resolves it.
+		o.dialer, o.err = dialer.New(ctx, options.DialerOptions, true)
+	}
 	if o.err != nil {
 		logger.Error("glamour outbound ", tag, " is disabled: ", o.err)
 	}
@@ -73,6 +70,12 @@ func validate(options option.GlamourOutboundOptions) (*glamour.Program, error) {
 	// a spec cuts, and its conn hides its socket until that write.
 	if options.TCPFastOpen {
 		return nil, errors.New("tcp_fast_open is unsupported: it merges the writes a spec cuts")
+	}
+	// The outbound shapes what the network sees, so it dials the network
+	// itself; through a detour, its writes would be another outbound's
+	// payload, perhaps on a TCP Fast Open conn.
+	if options.Detour != "" {
+		return nil, errors.New("detour is unsupported: the glamour outbound dials the network itself")
 	}
 	spec := options.Spec
 	if spec == "" {
@@ -133,7 +136,8 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 // the relay does. The shaped conn offers CloseWrite on the same terms:
 // sing-box's relay closes only the destination when the method is missing,
 // but both ends when it fails. (A TCP Fast Open conn would reveal its
-// socket only after its first write; validate refuses tcp_fast_open.)
+// socket only after its first write; validate refuses tcp_fast_open, and a
+// detour, through which one could arrive.)
 func halfCloseable(conn net.Conn) net.Conn {
 	if _, ok := writeCloser(conn); ok {
 		return &halfCloseConn{conn}
