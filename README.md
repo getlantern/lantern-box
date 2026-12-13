@@ -162,7 +162,7 @@ Pick the protocol that fits your threat model.
 | **AmneziaWG** | WireGuard protocol fingerprinting | WireGuard keys | Yes |
 | **ALGeneva** | HTTP-level DPI (header inspection) | No | Yes |
 | **Hysteria2X** | QUIC Initial / SNI inspection (China's GFW) | Same as hysteria2 | Yes (stock hysteria2) |
-| **Glamour** | TLS ClientHello / SNI inspection, under any TLS outbound | No | No (any TLS server) |
+| **Glamour** | TLS ClientHello / SNI inspection, under a TLS outbound | No | No (any TLS server) |
 
 ---
 
@@ -742,9 +742,9 @@ A spec that doesn't compile, or has no `tls.client_hello` rules, doesn't stop th
 
 **Samizdat:** use `segment` only. The samizdat server reads the ClientHello from the first TLS record alone to authenticate it. Its v2 authentication needs the whole ClientHello there, so a `split` into records fails it, and the server forwards the connection to its cover site, or closes it if it has none. TCP writes are fine, since the server reassembles them.
 
-**TLS engines:** it works under sing-box's Go TLS and uTLS. sing-box's Apple TLS engine (`tls.engine: apple`) needs the raw TCP socket, so it can't dial through any wrapper, this one included. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
+**TLS engines:** it works under sing-box's Go TLS and uTLS. sing-box's Apple TLS engine (`tls.engine: apple`) needs the TCP socket itself, and the glamour outbound keeps its socket out of reach on purpose, so that nothing writes past the shaping. Don't use the two together. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
 
-Don't combine it with sing-box's own `tls.fragment` or `tls.record_fragment`, or samizdat's own fragmenting. The glamour outbound holds the first flight until the whole ClientHello has arrived, so it rejoins their pieces and then cuts the hello its own way.
+Don't combine it with sing-box's own `tls.fragment` or `tls.record_fragment`, or samizdat's own fragmenting. The glamour outbound holds the first flight until the whole ClientHello has arrived, so it rejoins their TCP writes and cuts its own. It keeps their record boundaries unless the spec has a `split`.
 
 #### Client config
 

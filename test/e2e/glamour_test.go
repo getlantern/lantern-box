@@ -112,8 +112,9 @@ func TestGlamourBadSpec(t *testing.T) {
 
 // TestGlamourSegment sends the proxy's ClientHello through a segment-only
 // spec, cut inside the server name with a gap long enough that TCP can't
-// coalesce the writes. The relay must see the name's first half arrive
-// alone, the ClientHello must stay one record, and the page must load.
+// coalesce the writes. The relay must see the first write end at the
+// middle of the name, the ClientHello must stay one record, and the page
+// must load.
 func TestGlamourSegment(t *testing.T) {
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "ok")
@@ -137,7 +138,7 @@ func TestGlamourSegment(t *testing.T) {
 			"route": {"final": "proxy"}
 		}`, clientPort, relay.port, glamourSNI,
 			`{"shaping": 1, "rules": [{"on": {"unit": "tls.client_hello", "dir": "out"},
-			  "do": [{"segment": {"pieces": 2, "at": ["tls.sni.middle"], "delay_ms": 150}}]}]}`))
+			  "do": [{"segment": {"pieces": 2, "at": ["tls.sni.middle"], "delay_ms": 200}}]}]}`))
 	})
 
 	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", clientPort))
@@ -155,8 +156,7 @@ func TestGlamourSegment(t *testing.T) {
 	require.Len(t, helloRecords(t, relay.received()), 1, "segmenting keeps the stack's one record")
 	before := relay.beforeGap(100 * time.Millisecond)
 	half := glamourSNI[:len(glamourSNI)/2]
-	require.Contains(t, string(before), half, "the first write carries the name's first half")
-	require.NotContains(t, string(before), glamourSNI, "the first write holds the whole name")
+	require.True(t, bytes.HasSuffix(before, []byte(half)), "the first write ends at the middle of the name")
 }
 
 // TestGlamourHalfClose routes a plain TCP connection straight through a
