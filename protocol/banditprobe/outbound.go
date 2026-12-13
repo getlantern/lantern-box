@@ -40,9 +40,8 @@ const (
 	callbackTimeout     = 10 * time.Second
 	bodyPoolSize        = 1 << 20
 	// maxWriteChunk bounds each Write of the probe response; see writeAsync.
-	// It is the size of a TLS record, well under the 64 KiB - 1 that a 16-bit
-	// chunk length can frame, so an inbound that frames each Write as one
-	// chunk never has to split it.
+	// It is the size of a TLS record, so each Write stays small even through
+	// an inbound that frames a Write as one chunk without splitting it.
 	maxWriteChunk = 16 * 1024
 )
 
