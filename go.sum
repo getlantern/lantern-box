@@ -311,8 +311,8 @@ github.com/getlantern/sing-box-minimal v1.14.2-lantern.7 h1:VLl1ACvw8hQO4x19aRY2
 github.com/getlantern/sing-box-minimal v1.14.2-lantern.7/go.mod h1:z66z4j0KXIpvwnfCLg7FfOE9bWhYvzvTOiEiSZEA+q4=
 github.com/getlantern/sing-quic v0.7.1-lantern h1:3ZLHdyDw7BCQJ9aMwI188zCGBSFsRwCqfpbMh4zlUH0=
 github.com/getlantern/sing-quic v0.7.1-lantern/go.mod h1:rJFeVxbEej2iuyeCJ3drKW+p5rOgtLIW3XhZ6ty7Fig=
-github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3 h1:1tD2K5v6rowxNa5nZWzjsG9f8XCWHdPM+rIWouOGMS8=
-github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3/go.mod h1:lo7TWEMDcN5/h5B8S0ew+r78ZODn6SwVaFhvB6H+PTI=
+github.com/getlantern/sing-shadowsocks v0.2.8-lantern.4 h1:JImuvpr0X8M3FA7mnnwgNm6qHe00cnJqw0r+K3n6noc=
+github.com/getlantern/sing-shadowsocks v0.2.8-lantern.4/go.mod h1:lo7TWEMDcN5/h5B8S0ew+r78ZODn6SwVaFhvB6H+PTI=
 github.com/getlantern/telemetry v0.0.0-20250606052628-8960164ec1f5 h1:6ITBYqNkLbVZ1tQNXwmH8N80rZtvyW6IZa8L6EAhBQo=
 github.com/getlantern/telemetry v0.0.0-20250606052628-8960164ec1f5/go.mod h1:gx3dPUhZtQszPX5C+TshhxPXQHlY5t4gMnOOMA+viPA=
 github.com/getlantern/twiddle v0.0.0-20261211123905-415b85469c41 h1:yuYhOPhluS4EfxUZOuHt/9u2UsujSfPrMgMs+ULUwgQ=
