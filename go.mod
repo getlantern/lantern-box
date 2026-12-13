@@ -10,9 +10,10 @@ replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v
 // sets for ech.outer_server_name.
 replace github.com/metacubex/utls => github.com/getlantern/utls-metacubex v1.8.7-lantern.1
 
-// v0.2.8 plus pooled shadowaead chunk buffers: upstream holds two ~64 KB
-// buffers per ss2022 connection for its whole life, even while idle.
-replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3
+// v0.2.8 plus pooled shadowaead chunk buffers (upstream holds two ~64 KB
+// buffers per ss2022 connection for its whole life, even while idle), merged
+// with upstream's input-validation fixes and full-header checks on UDP.
+replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.4
 
 // v0.7.1 plus a server-side hysteria2 session idle timeout: clients' QUIC
 // keep-alives otherwise hold every connection open until the client exits.
