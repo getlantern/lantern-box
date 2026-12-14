@@ -2315,7 +2315,11 @@ func TestProbeTimeoutOverrides(t *testing.T) {
 }
 
 func (s *MutableAutoSelect) selectOutbound(network, excludeTag string) (sbAdapter.Outbound, uint64, error) {
-	origin, err := s.selectOrigin(network, excludeTag, primaryRoute)
+	var exclude []string
+	if excludeTag != "" {
+		exclude = append(exclude, excludeTag)
+	}
+	origin, err := s.selectOrigin(network, primaryRoute, exclude...)
 	return origin.out, origin.generation, err
 }
 

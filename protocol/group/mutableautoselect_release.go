@@ -107,35 +107,45 @@ func (s *MutableAutoSelect) reselectUDPLocked() {
 // hardDemotionReleaseLocked decides the release of sticky, the selection,
 // hard-demoted by a probe that failed: it holds until a member of pool
 // passes a probe started since that one, requesting the probes, and
-// returns that member to release to. A device that lost its own network
-// fails every probe, so releasing sticky then only walks the selection off
-// a member that may still work, and a pass from before says nothing of now;
-// failures it gathers meanwhile are forgiven once the outage is suspected.
-// A member that can't be probed counts as passing.
-func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool []rankedCandidate) (passed rankedCandidate, hold bool) {
+// returns that member to release to. Once each of pool's members, the clean
+// tier, has failed such a probe, a member of forNetwork's soft tier that
+// passes one may take the selection, as for a streak release. A device that
+// lost its own network fails every probe, so releasing sticky then only
+// walks the selection off a member that may still work, and a pass from
+// before says nothing of now; failures it gathers meanwhile are forgiven
+// once the outage is suspected. A member that can't be probed counts as
+// passing.
+func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool, forNetwork []rankedCandidate) (passed rankedCandidate, hold bool) {
 	if !s.latestProbeFailedLocked(sticky) {
 		return rankedCandidate{}, false
 	}
 	since := s.members[sticky].outcome.started
 	var requested []string
-	found := false
-	for _, c := range pool {
-		if s.passedStartedSinceLocked(c.tag, since) || probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
-			passed, found = c, true
+	for i, tier := range [2][]rankedCandidate{pool, forNetwork} {
+		if i == 1 && (len(pool) == 0 || pool[0].demote != demoteClean || len(requested) > 0) {
 			break
 		}
-		// One ranked above the member passing is probed too, so its delay
-		// from before isn't taken at face value on the next dial.
-		state := s.members[c.tag]
-		if state == nil || state.outcome == nil || state.outcome.started.Before(since) {
-			requested = append(requested, c.tag)
+		for _, c := range tier {
+			if i == 1 && (c.tag == sticky || c.demote != demoteSoft || s.pastRetention(c)) {
+				continue
+			}
+			if s.passedStartedSinceLocked(c.tag, since) || probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
+				// One ranked above the member passing is probed too, so its
+				// delay from before isn't taken at face value on the next dial.
+				s.forceProbesLocked(requested...)
+				return c, false
+			}
+			state := s.members[c.tag]
+			if state == nil || state.outcome == nil || state.outcome.started.Before(since) {
+				requested = append(requested, c.tag)
+			}
 		}
 	}
-	if !found && len(requested) > maxReplacementProbes {
+	if len(requested) > maxReplacementProbes {
 		requested = requested[:maxReplacementProbes]
 	}
 	s.forceProbesLocked(requested...)
-	return passed, !found
+	return rankedCandidate{}, true
 }
 
 // streakReleaseDueLocked returns why c, network's selection, may be released
@@ -437,10 +447,10 @@ func (s *MutableAutoSelect) awaitStreakReplacement(ctx context.Context, network 
 // startStreakReplacementLocked does what streakReplacementLocked does for
 // network's selection when applyStickiness would release it for consecutive
 // failures: it requests the probes that decide the replacement, or clears the
-// selection's streak if every fresh probe failed and no failure since the
-// streak began showed the far end answered. Within streakSwitchCooldown, it
-// also probes the selection, as probeHeldStreakLocked does. It reports
-// whether the release is still waiting on probes.
+// selection's streak if every fresh probe failed. Within
+// streakSwitchCooldown, it also probes the selection, as
+// probeHeldStreakLocked does. It reports whether the release is still
+// waiting on probes.
 func (s *MutableAutoSelect) startStreakReplacementLocked(network string) bool {
 	sticky := s.selected(network)
 	if sticky == "" {
@@ -529,6 +539,15 @@ func (s *MutableAutoSelect) tryConfirmedFailureSwitchLocked(now time.Time, faile
 	return true
 }
 
+// pendConfirmedSwitchLocked leaves the switch off tag, the TCP selection,
+// whose failures from since were confirmed at at, for
+// tryPendingConfirmedSwitchLocked to make.
+func (s *MutableAutoSelect) pendConfirmedSwitchLocked(tag string, since, at time.Time) {
+	p := &s.pendingConfirmedFailure
+	p.tag, p.since, p.at = tag, since, at
+	p.replacementFailed = s.replacementFailedSinceLocked(tag, since)
+}
+
 // tryPendingConfirmedSwitchLocked retries the switch off a TCP selection
 // whose confirmations failed twice, as replacement probes complete, probing
 // further members while those probed fail. It gives up once the selection
@@ -571,7 +590,7 @@ func (s *MutableAutoSelect) tryPendingConfirmedSwitchLocked() {
 		p.tag = ""
 		// A member that passed, the selection itself or one that may not take
 		// the selection yet, as in its recovery gate, shows the network is up.
-		if !s.passedSinceLocked(tag, since) && !s.otherMemberPassedSinceLocked(tag, since) {
+		if !s.passedHereSinceLocked(tag, since) && !s.otherMemberPassedSinceLocked(tag, since) {
 			s.suspectOutageLocked(since)
 		}
 	}
@@ -623,11 +642,11 @@ func (s *MutableAutoSelect) replacementFailedSinceLocked(tag string, since time.
 }
 
 // otherMemberPassedSinceLocked reports whether a member other than tag has a
-// latest probe that passed no earlier than since, whether or not the
-// selection could move to it.
+// latest probe on the current network that passed no earlier than since,
+// whether or not the selection could move to it.
 func (s *MutableAutoSelect) otherMemberPassedSinceLocked(tag string, since time.Time) bool {
 	for _, other := range s.tags {
-		if s.members[other] != nil && other != tag && s.passedSinceLocked(other, since) {
+		if s.members[other] != nil && other != tag && s.passedHereSinceLocked(other, since) {
 			return true
 		}
 	}

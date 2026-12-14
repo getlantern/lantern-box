@@ -212,6 +212,8 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		}
 		trial, ok = s.takeTrial(network)
 	}
+	// trialFailed is the member whose trial failed in this setup, if one did.
+	var trialFailed string
 	if ok {
 		limit := trialSetupTimeout
 		if beh := behaviorFor(trial.out.Type()); beh.lastResort {
@@ -230,6 +232,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 			conn.Close()
 			release()
 		default:
+			trialFailed = trial.out.Tag()
 			s.logger.ErrorContext(ctx, err)
 			// A caller giving up says nothing about the member on trial.
 			if ctx.Err() == nil && !destinationFailed(err) {
@@ -245,14 +248,22 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 			return none, err
 		}
 	}
-	origin, err := s.selectOrigin(network, "", primaryRoute)
+	origin, err := s.selectOrigin(network, primaryRoute)
 	if err != nil {
 		return none, err
 	}
 	outerTag, ladderGeneration := origin.out.Tag(), origin.generation
 	dialed := time.Now()
 	conn, release, err := k.dialSelection(ctx, origin, dialed)
-	if !s.noteSelectionSetup(origin, network, err == nil || destinationFailed(err)) {
+	var current bool
+	if err != nil && ctx.Err() != nil {
+		// The caller's context ending says nothing of whether the device
+		// can set up conns.
+		current = s.originCurrent(origin)
+	} else {
+		current = s.noteSelectionSetup(origin, network, err == nil || destinationFailed(err))
+	}
+	if !current {
 		// The member was removed during the setup: its result is no one's.
 		if err == nil {
 			conn.Close()
@@ -297,7 +308,9 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	// primary dial, so the alternate carries its own generation. An
 	// alternate dialed after the caller's context ended fails at once
 	// without saying anything about the alternate, so none is tried.
-	altOrigin, altErr := s.selectOrigin(network, outerTag, fallbackRoute)
+	// A member whose trial failed in this setup isn't tried again, now
+	// without the trial's time limit.
+	altOrigin, altErr := s.selectOrigin(network, fallbackRoute, outerTag, trialFailed)
 	if altErr == nil && ctx.Err() == nil {
 		dialed = time.Now()
 		conn, err = k.dial(ctx, altOrigin.out)
@@ -323,33 +336,33 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 }
 
 // selectOrigin picks the member to set up a conn on network through, other
-// than excludeTag, and returns the conn's origin by route, captured as it
-// picks it.
-func (s *MutableAutoSelect) selectOrigin(network, excludeTag string, route routeKind) (connOrigin, error) {
+// than those in exclude, and returns the conn's origin by route, captured as
+// it picks it. With none excluded, it picks the selection.
+func (s *MutableAutoSelect) selectOrigin(network string, route routeKind, exclude ...string) (connOrigin, error) {
 	if network != N.NetworkTCP && network != N.NetworkUDP {
 		return connOrigin{}, fmt.Errorf("network %s not supported", network)
 	}
 	s.access.Lock()
-	if excludeTag == "" {
+	if len(exclude) == 0 {
 		s.keepAliveLocked()
 	}
 	now := time.Now()
 	ranked := s.rankLocked(now)
 	generation := s.networkGeneration.Load()
-	if excludeTag != "" {
-		// A regular member still clean or soft-demoted, the excluded one
+	if len(exclude) > 0 {
+		// A regular member still clean or soft-demoted, the excluded ones
 		// included, means the network isn't down to its last resort: one
 		// failed dial shouldn't send a request through it, in any tier.
 		regularHealthy := slices.ContainsFunc(ranked, func(c rankedCandidate) bool {
 			return c.demote < demoteLastResort && slices.Contains(c.outbound.Network(), network)
 		})
 		ranked = slices.DeleteFunc(ranked, func(c rankedCandidate) bool {
-			return c.tag == excludeTag || (regularHealthy && c.lastResort)
+			return slices.Contains(exclude, c.tag) || (regularHealthy && c.lastResort)
 		})
 	}
 	pool, forNetwork := s.splitHealthyForLocked(ranked, network, now)
 	if len(pool) == 0 {
-		if excludeTag == "" {
+		if len(exclude) == 0 {
 			// No-pool on the primary path: probe so the next attempt has data.
 			s.requestProbesLocked(nil, probeIfStale, false)
 			s.dispatchProbesLocked()
@@ -358,7 +371,7 @@ func (s *MutableAutoSelect) selectOrigin(network, excludeTag string, route route
 		return connOrigin{generation: generation}, errors.New("no outbound available, recovery in progress")
 	}
 	winner := pool[0]
-	if excludeTag == "" {
+	if len(exclude) == 0 {
 		winner = s.stickLocked(network, pool, forNetwork)
 	}
 	origin := s.originOfLocked(winner.outbound, route, generation)
@@ -406,20 +419,30 @@ func (s *MutableAutoSelect) dialPrimary(ctx context.Context, origin connOrigin, 
 		}()
 		return nil, nil, err
 	}
+	finish := func(r result) (net.Conn, func(), error) {
+		if r.err != nil {
+			cancel()
+			return nil, nil, r.err
+		}
+		return r.conn, cancel, nil
+	}
 	for {
 		s.access.Lock()
 		changed, failed := s.probeChanged, s.failedSinceLocked(tag, N.NetworkTCP, dialed)
 		s.access.Unlock()
 		if failed {
+			// A setup already done isn't abandoned: the caller drops a
+			// conn on a failed member without charging it.
+			select {
+			case r := <-done:
+				return finish(r)
+			default:
+			}
 			return abandon(errAbandonedDial)
 		}
 		select {
 		case r := <-done:
-			if r.err != nil {
-				cancel()
-				return nil, nil, r.err
-			}
-			return r.conn, cancel, nil
+			return finish(r)
 		case <-ctx.Done():
 			return abandon(ctx.Err())
 		case <-slow.C:

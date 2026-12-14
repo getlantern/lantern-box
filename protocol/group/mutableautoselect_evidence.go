@@ -190,13 +190,13 @@ func (s *MutableAutoSelect) failedSince(tag, network string, since time.Time) bo
 }
 
 // failedSinceLocked reports whether tag is no longer network's selection and
-// is failing: its latest probe, completed after since, failed or, for UDP,
-// its failure streak is at the limit.
+// is failing: its latest probe, completed after since, failed or its failure
+// streak is at the limit.
 func (s *MutableAutoSelect) failedSinceLocked(tag, network string, since time.Time) bool {
 	if s.selected(network) == tag {
 		return false
 	}
-	if network == N.NetworkUDP && !s.streakSinceLocked(tag, network).IsZero() {
+	if !s.streakSinceLocked(tag, network).IsZero() {
 		return true
 	}
 	o := s.currentOutcomeLocked(tag)

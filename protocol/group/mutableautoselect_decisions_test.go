@@ -58,7 +58,7 @@ func randomGroupSchedule(r *rand.Rand, n int) []groupReport {
 		evs[i] = e
 	}
 	r.Shuffle(len(evs), func(i, j int) { evs[i], evs[j] = evs[j], evs[i] })
-	slices.SortStableFunc(evs, func(a, b groupReport) int { return int(a.deliver - b.deliver) })
+	slices.SortStableFunc(evs, func(a, b groupReport) int { return cmp.Compare(a.deliver, b.deliver) })
 	return evs
 }
 

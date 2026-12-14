@@ -328,18 +328,20 @@ func (s *MutableAutoSelect) closesForTrialLocked(tag, dest string, now time.Time
 
 // trialPoolLocked returns the members a trial for sticky, network's
 // selection, may go to: its replacement pool, without, for a held trial
-// (heldForTrialLocked), the members the group is leaving: failing on UDP
-// since their last answer, or within the hold-off of a release
-// (heldOffLocked). A held trial stands in for a release, and shouldn't bounce
-// the selection straight back to a member it just left; a release past its
-// hold-off keeps no member from being tried.
+// (heldForTrialLocked), last-resort members and the members the group is
+// leaving: failing on UDP since their last answer, or within the hold-off of
+// a release (heldOffLocked). A held trial stands in for a release of a
+// selection that still passes its probes, so it isn't one of every regular
+// member failing, and it shouldn't bounce the selection straight back to a
+// member it just left; a release past its hold-off keeps no member from
+// being tried.
 func (s *MutableAutoSelect) trialPoolLocked(now time.Time, network, sticky string, held bool) []rankedCandidate {
 	pool := s.replacementPoolLocked(now, network, sticky)
 	if !held {
 		return pool
 	}
 	return slices.DeleteFunc(pool, func(c rankedCandidate) bool {
-		return s.udpFailedSinceAnswerLocked(c.tag) || s.heldOffLocked(c.tag, network, now)
+		return c.lastResort || s.udpFailedSinceAnswerLocked(c.tag) || s.heldOffLocked(c.tag, network, now)
 	})
 }
 

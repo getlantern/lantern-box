@@ -134,9 +134,9 @@ func probeDestination(probeURL string) (M.Socksaddr, error) {
 }
 
 // withoutURL returns err, or the error a *url.Error in its chain wraps, with
-// any URL query or userinfo cut from its text: a *url.Error's text holds the
-// whole probe URL, and the error it wraps can quote a response's Location,
-// either of which can carry credentials.
+// each quoted string cut from its text: a *url.Error's text holds the whole
+// probe URL, and the error it wraps can quote a response's Location or a
+// piece of either, malformed past telling its credentials apart.
 func withoutURL(err error) error {
 	if ue, ok := errors.AsType[*url.Error](err); ok {
 		err = ue.Err
@@ -144,21 +144,14 @@ func withoutURL(err error) error {
 	return redactedError{err}
 }
 
-// urlSecrets matches a URL's query, up to the unescaped double quote that
-// ends a Go-quoted string, and its userinfo through the last @ before the
-// path: a malformed URL's password may hold an unescaped @, ? or #.
-var urlSecrets = regexp.MustCompile(`\?(?:\\.|[^"\\])*|//(?:\\.|[^/"\\])*@`)
+// quotedText matches a Go-quoted string.
+var quotedText = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 
-// redactedError is an error whose text has any URL query or userinfo cut.
+// redactedError is an error whose text has each quoted string cut.
 type redactedError struct{ err error }
 
 func (e redactedError) Error() string {
-	return urlSecrets.ReplaceAllStringFunc(e.err.Error(), func(m string) string {
-		if m[0] == '?' {
-			return "?REDACTED"
-		}
-		return "//REDACTED@"
-	})
+	return quotedText.ReplaceAllLiteralString(e.err.Error(), `"REDACTED"`)
 }
 
 func (e redactedError) Unwrap() error { return e.err }

@@ -653,16 +653,20 @@ func TestDialContext_QuietWriteExcused(t *testing.T) {
 		}
 		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		require.NoError(t, err)
-		defer conn.Close()
 		_, err = conn.Read(make([]byte, 64))
 		require.NoError(t, err)
 		// The far end closed the conn while it was idle.
 		time.Sleep(defaultDataPlaneResetQuiet)
 		_, err = conn.Write([]byte("next request"))
 		require.Same(t, writeErr, err)
+		conn.Close()
 		synctest.Wait()
 		uf, _ := userFailures(s, "a")
 		assert.Empty(t, uf)
+		s.access.Lock()
+		streak := s.streakLocked("a", "tcp")
+		s.access.Unlock()
+		assert.Zero(t, streak.Count, "closing the conn the far end ended is no miss")
 	})
 }
 

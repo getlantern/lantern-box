@@ -189,6 +189,14 @@ func (s *MutableAutoSelect) passedSinceLocked(tag string, since time.Time) bool 
 	return o != nil && o.success && !o.completed.Before(since)
 }
 
+// passedHereSinceLocked is passedSinceLocked for a probe on the current
+// network only: a last-resort probe from an earlier one still ranks its
+// member, but says nothing of whether the network now is up.
+func (s *MutableAutoSelect) passedHereSinceLocked(tag string, since time.Time) bool {
+	o := s.currentOutcomeLocked(tag)
+	return o != nil && o.success && !o.completed.Before(since) && s.matchesGenerationLocked(o.generation)
+}
+
 // passedStartedSinceLocked reports whether tag's latest probe passed and
 // started no earlier than since, so it tested the network as it was from
 // since on.
@@ -346,7 +354,8 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 		url:        attempt.url,
 		lastResort: attempt.lastResort,
 	})
-	if success && s.outageSuspectedLocked() {
+	// A last-resort pass begun on an earlier network says nothing of this one.
+	if success && s.outageSuspectedLocked() && s.matchesGenerationLocked(attempt.generation) {
 		s.endOutageLocked()
 		s.probeSelectionAfterOutageLocked(attempt.tag, outcome.completed)
 	}
@@ -389,9 +398,7 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 			named := replacement != "" && s.eligibleReplacementLocked(time.Now(), replacement) &&
 				s.answeredSinceOnLocked(replacement, N.NetworkTCP, first) && !replacementFailed
 			if !named || !s.trySwitchAfterConfirmedFailureLocked(attempt.tag, replacement, first) {
-				p := &s.pendingConfirmedFailure
-				p.tag, p.since, p.at = attempt.tag, first, outcome.completed
-				p.replacementFailed = replacementFailed
+				s.pendConfirmedSwitchLocked(attempt.tag, first, outcome.completed)
 			}
 		}
 	}
@@ -784,9 +791,10 @@ func (s *MutableAutoSelect) forceProbesLocked(tags ...string) {
 
 // confirmDestinationFailure confirms origin's member, the TCP selection,
 // after it failed to reach a destination, unless it passed a probe within
-// probeFreshnessWindow, so a run of such failures costs at most one probe in
-// that time: a server that can reach nothing fails every destination alike,
-// and only its probe tells it from a destination that is down.
+// probeFreshnessWindow, so a run of such failures on a member that passes
+// costs at most one probe in that time: a server that can reach nothing
+// fails every destination alike, and only its probe tells it from a
+// destination that is down.
 func (s *MutableAutoSelect) confirmDestinationFailure(origin connOrigin) {
 	s.access.Lock()
 	defer s.access.Unlock()
@@ -894,6 +902,12 @@ func (s *MutableAutoSelect) onProbePause(event int) {
 			s.armPeriodicLocked()
 			if s.outageSuspectedLocked() {
 				s.armOutageRecheckLocked()
+			}
+			// Only a pass since the wake can move the selection probed after
+			// an outage, so the member whose pass ended it is probed again.
+			if a := &s.afterOutage; a.tag != "" {
+				a.replaceAfter = time.Now()
+				s.requestProbesLocked([]string{a.passed}, probeForced, false)
 			}
 			s.dispatchProbesLocked()
 			s.logger.Debug("wake: new era; periodic probing rearmed")

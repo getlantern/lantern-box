@@ -3123,6 +3123,119 @@ func TestListenPacket_SessionMissingTheReleaseIsReplaced(t *testing.T) {
 	}
 }
 
+func TestDial_ConnMissingTheStreakReleaseIsReplaced(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// before is how many of a's requests went unanswered before the
+		// dial began, the rest during it.
+		before int
+	}{
+		{"streak reaches the limit during setup", 0},
+		{"streak already at the limit", consecutiveUserFailureLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newConfirmationTestMUR(t, "a", "b")
+				s.selections[ledger.TCP].tag.Store("a")
+				unanswered := func() {
+					s.access.Lock()
+					s.missLocked("tcp", 1)
+					s.access.Unlock()
+					time.Sleep(time.Second)
+				}
+				for range tc.before {
+					unanswered()
+				}
+				primary := newScriptedConn()
+				obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+					if dest.Fqdn == "probe.test" {
+						return probeResponderConn(), nil
+					}
+					// Other conns' unanswered requests release a while this
+					// one is set up.
+					for range consecutiveUserFailureLimit - tc.before {
+						unanswered()
+					}
+					s.access.Lock()
+					s.selections[ledger.TCP].tag.Store("b")
+					s.access.Unlock()
+					return primary, nil
+				}
+				// b's probe hangs, so a release waiting on it keeps a until
+				// the dial moves the selection.
+				var bDials atomic.Int32
+				obs["b"].dialTo = func(ctx context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+					if dest.Fqdn == "probe.test" {
+						return hangUntilDone(ctx)
+					}
+					bDials.Add(1)
+					return newScriptedConn(), nil
+				}
+				conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr("x.test:443"))
+				require.NoError(t, err)
+				defer conn.Close()
+				assert.EqualValues(t, 1, bDials.Load(), "the caller gets a conn through the new selection")
+				select {
+				case <-primary.closed:
+				default:
+					t.Error("the conn on the released member is closed")
+				}
+			})
+		})
+	}
+}
+
+func TestDial_PendingSetupFailsOverOnAStreakRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		s.selections[ledger.TCP].tag.Store("a")
+		obs["a"].dialTo = func(ctx context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn == "probe.test" {
+				return probeResponderConn(), nil
+			}
+			return hangUntilDone(ctx)
+		}
+		var bDials atomic.Int32
+		obs["b"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn != "probe.test" {
+				bDials.Add(1)
+			}
+			return probeResponderConn(), nil
+		}
+		done := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			conn, err := s.DialContext(ctx, "tcp", metadata.ParseSocksaddr("x.test:443"))
+			if err == nil {
+				conn.Close()
+			}
+			done <- err
+		}()
+		// a's early confirmation passes, and every probe is done.
+		time.Sleep(earlyConfirmAfter + time.Second)
+		synctest.Wait()
+		// Other conns' unanswered requests release a.
+		for range consecutiveUserFailureLimit {
+			s.access.Lock()
+			s.missLocked("tcp", 1)
+			s.access.Unlock()
+			time.Sleep(time.Second)
+		}
+		s.access.Lock()
+		s.switchSelectionLocked("tcp", "a", "b", switchReason{text: "consecutive failures", released: true})
+		s.access.Unlock()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, bDials.Load(), "the pending setup fails over to b")
+		default:
+			t.Fatal("the setup through a, released, is still pending")
+		}
+	})
+}
+
 func TestListenPacket_SessionSetUpAcrossASwitchOnDelayIsKept(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b")
@@ -4358,6 +4471,32 @@ func TestTrial_PendingMoveKeepsTheFirstAnswer(t *testing.T) {
 	})
 }
 
+func TestTrial_CallerGivingUpLeavesTheSetupOK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		var hang atomic.Bool
+		dial := func(ctx context.Context) (net.Conn, error) {
+			if hang.Load() {
+				return hangUntilDone(ctx)
+			}
+			return probeResponderConn(), nil
+		}
+		obs["a"].dial, obs["b"].dial = dial, dial
+		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		require.NoError(t, err)
+		conn.Close()
+		hang.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, err = s.DialContext(ctx, "tcp", metadata.Socksaddr{})
+		require.Error(t, err)
+		s.access.Lock()
+		setupOK := s.trialsLocked("tcp").setupOK
+		s.access.Unlock()
+		assert.True(t, setupOK, "a caller giving up says nothing of the setup")
+	})
+}
+
 func TestTrial_OldNetworksLocalFailureLeavesTheNewSetup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, _ := newConfirmationTestMUR(t, "a", "b")
@@ -4797,6 +4936,47 @@ func TestHardDemotion_ReleaseNotUndoneByAProbeFromBefore(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "c", loadString(&s.selections[ledger.TCP].tag), "b's delay comes from a probe started before a failed")
 	})
+}
+
+func TestHardDemotion_ReleasedToASoftMemberOnceEveryCleanOneFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// bRunning keeps b's probe, the clean member's, running.
+		bRunning bool
+		want     string
+	}{
+		{"b failed", false, "c"},
+		{"b still probing", true, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newConfirmationTestMUR(t, "a", "b", "c")
+				obs["a"].dial = denyDial
+				obs["b"].dial = denyDial
+				if tc.bRunning {
+					obs["b"].dial = hangUntilDone
+				}
+				obs["c"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+				generation := s.networkGeneration.Load()
+				for range s.hist.softFailLimit {
+					require.True(t, s.recordUserFailure(s.originAt("c", generation), adapter.UserFailureDial, time.Now(), "tcp", nil))
+					time.Sleep(s.hist.userFailureDedupeWindow + time.Second)
+				}
+				for range s.hist.consecutiveFailLimit {
+					seedProbe(s, "a", false, 0)
+				}
+				// c, soft-demoted, passes after a's failure.
+				seedProbe(s, "c", true, 30)
+				for range 3 {
+					_, _, err := s.selectOutbound("tcp", "")
+					require.NoError(t, err)
+					time.Sleep(100 * time.Millisecond)
+					synctest.Wait()
+				}
+				assert.Equal(t, tc.want, loadString(&s.selections[ledger.TCP].tag))
+			})
+		})
+	}
 }
 
 func TestRemove_DropsAPendingMoveToTheMember(t *testing.T) {
@@ -5287,6 +5467,22 @@ func TestTrial_ObsoleteUnansweredReportDoesNotCount(t *testing.T) {
 	assert.Equal(t, 1, ev.Failures(), "the obsolete report adds no backoff")
 }
 
+func TestRank_DelayOfAMemberBeingProbedAgainDoesNotWin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newTestMUR(t, "a", "b")
+		recordSuccess(s, "a", 500)
+		recordSuccess(s, "b", 50)
+		s.selections[ledger.TCP].tag.Store("a")
+		obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(time.Second), nil }
+		s.access.Lock()
+		s.requestProbesLocked([]string{"b"}, probeForced, false)
+		s.access.Unlock()
+		out, _, err := s.selectOutbound("tcp", "")
+		require.NoError(t, err)
+		assert.Equal(t, "a", out.Tag(), "b's 50ms is from before the probe under way")
+	})
+}
+
 func TestDial_SetupDroppedForAFailingMemberIsNotCharged(t *testing.T) {
 	s, obs := newTestMUR(t, "a", "b")
 	recordSuccess(s, "a", 50)
@@ -5296,6 +5492,34 @@ func TestDial_SetupDroppedForAFailingMemberIsNotCharged(t *testing.T) {
 	obs["a"].dial = func(context.Context) (net.Conn, error) {
 		s.selections[ledger.TCP].tag.Store("b")
 		seedProbe(s, "a", false, 0)
+		return echoConn{}, nil
+	}
+	conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr("x.test:443"))
+	require.NoError(t, err, "the dial fails over to b")
+	conn.Close()
+	uf, _ := userFailures(s, "a")
+	assert.Empty(t, uf, "a's setup succeeded; only its probe failed")
+}
+
+// The setup completes while the dial's wait is held off s.access, so the
+// member's release and the conn are both in when the wait next looks.
+// Real time: synctest can't advance its clock past a goroutine blocked on a
+// mutex.
+func TestDial_SetupDoneAsItsMemberFailsIsNotCharged(t *testing.T) {
+	s, obs := newTestMUR(t, "a", "b")
+	recordSuccess(s, "a", 50)
+	recordSuccess(s, "b", 100)
+	s.selections[ledger.TCP].tag.Store("a")
+	obs["b"].dial = func(context.Context) (net.Conn, error) { return echoConn{}, nil }
+	obs["a"].dial = func(context.Context) (net.Conn, error) {
+		s.access.Lock()
+		s.selections[ledger.TCP].tag.Store("b")
+		s.recordProbeOutcomeLocked("a", &probeOutcome{
+			started: time.Now(), generation: s.networkGeneration.Load(), url: s.probeURLForLocked("a"),
+		})
+		s.notifyProbesLocked()
+		// Held until the conn returned below is in the dial's result.
+		time.AfterFunc(100*time.Millisecond, s.access.Unlock)
 		return echoConn{}, nil
 	}
 	conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr("x.test:443"))
@@ -6028,6 +6252,48 @@ func TestTrial_DeadTrialMemberLeavesTimeForTheSelection(t *testing.T) {
 	})
 }
 
+func TestTrial_FailedTrialMemberIsNotTheFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
+		probeDown := errors.New("probe endpoint down")
+		var aDials atomic.Int32
+		obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn == "probe.test" {
+				return nil, probeDown
+			}
+			if aDials.Add(1) > 1 {
+				return nil, errors.New("blocked")
+			}
+			return probeResponderConn(), nil
+		}
+		// bDials counts user dials through b; its probes, which may run
+		// meanwhile, are left out.
+		var bDials atomic.Int32
+		obs["b"].dialTo = func(ctx context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn != "probe.test" {
+				bDials.Add(1)
+			}
+			return hangUntilDone(ctx)
+		}
+		obs["c"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+		generation := s.networkGeneration.Load()
+		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		require.NoError(t, err)
+		conn.Close()
+		seedProbe(s, "a", false, 0)
+		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
+		time.Sleep(3 * time.Second)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		conn, err = s.DialContext(ctx, "tcp", metadata.Socksaddr{})
+		require.NoError(t, err, "c serves once b's trial and a's dial fail")
+		conn.Close()
+		assert.EqualValues(t, 1, bDials.Load(), "b, whose trial just failed, isn't dialed again")
+		synctest.Wait()
+	})
+}
+
 func TestTrial_SlowProbeProtocolGetsTheDefaultSetupTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b")
@@ -6086,6 +6352,131 @@ func TestOutage_RechecksBackOff(t *testing.T) {
 		s.access.Lock()
 		s.probing = false
 		s.access.Unlock()
+	})
+}
+
+func TestOutage_LastResortPassFromAnEarlierNetworkLeavesItSuspected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newLastResortMUR(t)
+		s.defaultURL = "http://probe.test/"
+		obs["a"].dial = denyDial
+		release := make(chan struct{})
+		obs["ub"].dial = func(context.Context) (net.Conn, error) {
+			<-release
+			return probeResponderConn(), nil
+		}
+		s.CheckOutbounds()
+		synctest.Wait()
+		s.InterfaceUpdated(context.Background())
+		synctest.Wait()
+		suspectTestOutage(s)
+		close(release)
+		synctest.Wait()
+
+		s.access.Lock()
+		defer s.access.Unlock()
+		require.True(t, s.members["ub"].outcome.success, "ub's pass still ranks it")
+		assert.True(t, s.outageSuspectedLocked(), "a pass begun on the network before says nothing of this one")
+		assert.False(t, s.otherMemberPassedSinceLocked("a", s.outageSince.Add(-time.Minute)), "nor does it show this network up")
+	})
+}
+
+func TestAfterOutage_PauseNeedsAPassSinceTheWake(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// pause pauses the network while a's probe after the outage runs.
+		pause bool
+		// bAfterWake is how b's probe since the wake ends: it passes, fails,
+		// is still running when a's fails, or passes after a's fails.
+		bAfterWake string
+		want       string
+	}{
+		{"no pause: b's pass moves the selection", false, "", "b"},
+		{"b passes again after the wake", true, "passes", "b"},
+		{"b fails after the wake", true, "fails", "a"},
+		{"b's pass from before the pause moves nothing", true, "pending", "a"},
+		{"b passes after a fails", true, "late", "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newConfirmationTestMUR(t, "a", "b")
+				pm := withPauseManager(s)
+				hang := func(ctx context.Context) (net.Conn, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				var aDials atomic.Int32
+				obs["a"].dial = func(ctx context.Context) (net.Conn, error) {
+					// With b's probe since the wake still running, a's fails at
+					// once.
+					if aDials.Add(1) > 1 && (tc.bAfterWake == "pending" || tc.bAfterWake == "late") {
+						return nil, errors.New("blocked")
+					}
+					return hang(ctx)
+				}
+				switch tc.bAfterWake {
+				case "passes":
+					obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+				case "fails":
+					obs["b"].dial = denyDial
+				case "late":
+					obs["b"].dial = func(context.Context) (net.Conn, error) { return slowProbeResponderConn(time.Second), nil }
+				default:
+					obs["b"].dial = hang
+				}
+				suspectTestOutage(s)
+				time.Sleep(time.Second)
+				s.access.Lock()
+				pass := s.recordProbeOutcomeLocked("b", &probeOutcome{
+					success: true, delayMs: 20, started: time.Now(),
+					generation: s.networkGeneration.Load(), url: s.probeURLForLocked("b"),
+				})
+				s.endOutageLocked()
+				s.probeSelectionAfterOutageLocked("b", pass.completed)
+				s.access.Unlock()
+				synctest.Wait()
+				if tc.pause {
+					pm.NetworkPause()
+					synctest.Wait()
+					time.Sleep(time.Second)
+					pm.NetworkWake()
+				}
+				// a's probe, run again after the wake, fails.
+				time.Sleep(defaultProbeTimeout + time.Second)
+				synctest.Wait()
+				assert.Equal(t, tc.want, loadString(&s.selections[ledger.TCP].tag))
+			})
+		})
+	}
+}
+
+func TestConfirmation_LastResortSelectionsPassFromAnEarlierNetworkShowsNoNetwork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newLastResortMUR(t)
+		s.defaultURL = "http://probe.test/"
+		earlier := s.networkGeneration.Load()
+		s.InterfaceUpdated(context.Background())
+		synctest.Wait()
+		s.selections[ledger.TCP].tag.Store("ub")
+		time.Sleep(time.Second)
+		since := time.Now()
+		time.Sleep(time.Second)
+
+		s.access.Lock()
+		defer s.access.Unlock()
+		// ub's probe, begun on the network before, passes now; a's, on this
+		// one, fails.
+		s.recordProbeOutcomeLocked("ub", &probeOutcome{
+			success: true, delayMs: 20, started: since.Add(-time.Minute),
+			generation: earlier, url: s.probeURLForLocked("ub"), lastResort: true,
+		})
+		s.recordProbeOutcomeLocked("a", &probeOutcome{
+			started: since, generation: s.networkGeneration.Load(), url: s.probeURLForLocked("a"),
+		})
+		p := &s.pendingConfirmedFailure
+		p.tag, p.since, p.at = "ub", since, time.Now()
+		s.tryPendingConfirmedSwitchLocked()
+		assert.True(t, s.outageSuspectedLocked(), "ub's pass began on the network before")
 	})
 }
 

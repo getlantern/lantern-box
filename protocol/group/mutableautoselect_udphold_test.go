@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/lantern-box/adapter"
+	lConst "github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 )
 
@@ -590,6 +591,24 @@ func TestUDPStreak_HeldTrialSkipsAMemberBeingLeft(t *testing.T) {
 		defer pc.Close()
 		synctest.Wait()
 		assert.Equal(t, "c", tag, "the trial goes to c, not b")
+	})
+}
+
+func TestUDPStreak_HeldTrialSkipsALastResortMember(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := passingProbesGroup(t, "a", "ub")
+		obs["ub"].typeName = lConst.TypeUnbounded
+		s.selections[ledger.UDP].tag.Store("a")
+		handles := map[string][]*scriptedPacketConn{}
+		listenScripted(obs, handles, "a", "ub")
+		peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 53), Port: 53}
+		holdOnDest(t, s, handles, metadata.SocksaddrFromNet(peer), peer, true)
+		s.access.Lock()
+		_, held := s.heldForTrialLocked("a", "udp")
+		pool := s.trialPoolLocked(time.Now(), "udp", "a", true)
+		s.access.Unlock()
+		require.True(t, held)
+		assert.Empty(t, pool, "a still passes its probes, so not every regular member is failing")
 	})
 }
 

@@ -127,7 +127,7 @@ func (h *localHistory) startRecoveryGate(now time.Time) {
 
 // chargeUserFailure adds failure to the window and prunes entries older than
 // window in place. A data-plane stall and a dial error each count as one
-// failure; hard demotion requires three in the window.
+// failure toward demotion (demoted).
 //
 // dedupe collapses bursts to a single failure: the window counts a failure
 // only if it came at least dedupe after the last one it counts. A single

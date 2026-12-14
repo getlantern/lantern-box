@@ -128,14 +128,16 @@ type MutableAutoSelect struct {
 	pastOutages                 []timeSpan
 	// Guarded by access: outageRecheck probes for the end of a suspected
 	// outage; afterOutage is the TCP selection probed again once another
-	// member's pass, completed at at, ended one.
+	// member's pass, completed at at, ended one. replaceAfter, set at a wake
+	// that interrupted it, is when a pass the selection may move to must
+	// come after.
 	outageRecheck *time.Timer
 	// recheckNext is where in the replacement pool the next recheck starts,
 	// so successive rechecks cover every member.
 	recheckNext int
 	afterOutage struct {
-		tag, passed string
-		at          time.Time
+		tag, passed      string
+		at, replaceAfter time.Time
 	}
 	// Guarded by access: when a failure's cause last showed the far end
 	// answered, which shows the device's own network was up.
@@ -403,9 +405,9 @@ func (s *MutableAutoSelect) paused() bool {
 	return pm != nil && (pm.IsDevicePaused() || pm.IsNetworkPaused())
 }
 
-// Now reports the most recent dial-time selection, TCP preferred, UDP
-// fallback. Single representative tag for telemetry; not a per-network
-// route — TCP and UDP select independently at dial time.
+// Now reports the current selection, TCP preferred, UDP fallback. Single
+// representative tag for telemetry; not a per-network route — TCP and UDP
+// select independently, and either may change between dials.
 func (s *MutableAutoSelect) Now() string {
 	if t := s.selected(N.NetworkTCP); t != "" {
 		return t

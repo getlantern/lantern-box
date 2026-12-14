@@ -66,7 +66,7 @@ func (s *MutableAutoSelect) applyStickiness(
 	}
 	streakOnly := streakOnlyFor(best)
 	if c.demote == demoteHard && best.demote < demoteHard {
-		passed, hold := s.hardDemotionReleaseLocked(sticky, pool)
+		passed, hold := s.hardDemotionReleaseLocked(sticky, pool, forNetwork)
 		if hold {
 			s.logHoldLocked(network, sticky, holdHardDemotion, s.members[sticky].outcome.started, "")
 			return c, switchReason{}
@@ -212,6 +212,9 @@ func (s *MutableAutoSelect) switchSelectionLocked(network, prev, next string, wh
 	}
 	s.logger.Info(network + " switch: " + prev + " -> " + next + " (" + why.text + ")")
 	s.evidenceLocked().Switch(streakNetFor(network), s.ownerLocked(prev), s.ownerLocked(next), sel.since, why.released)
+	// A setup pending through prev rechecks whether prev, no longer the
+	// selection, now counts as failing (failedSinceLocked).
+	s.notifyProbesLocked()
 	// A member released for failing has its stuck UDP sessions or doomed
 	// TCP conns closed.
 	switch {
@@ -255,9 +258,9 @@ func (l demoteLevel) String() string {
 
 const (
 	demoteClean      demoteLevel = iota
-	demoteSoft                   // window_count(userFailures) >= 1, hard threshold not reached
+	demoteSoft                   // windowed user failures at the soft limit, or a failure streak at its limit
 	demoteLastResort             // a lastResort member that isn't hard-demoted
-	demoteHard                   // consecutive_failures or windowed user-failures at limit
+	demoteHard                   // probe or windowed user failures at the hard limit (demoted), or a stuck probe
 )
 
 type rankedCandidate struct {

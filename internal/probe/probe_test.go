@@ -123,6 +123,8 @@ func TestRun_UnusableURLErrorHoldsNoCredentials(t *testing.T) {
 	for _, probeURL := range []string{
 		"https://probe.test/%zz?token=secret",
 		"https:///x?token=secret",
+		"https://user:secret#x@probe.test/",
+		"https://user:secret/x@probe.test/",
 	} {
 		_, err := Run(context.Background(), &stubOutbound{}, probeURL, time.Second)
 		require.ErrorIs(t, err, ErrUnusableInput)
@@ -138,7 +140,10 @@ func TestRun_MalformedRedirectErrorHoldsNoCredentials(t *testing.T) {
 		"/next/%zz?a=b c&token=secret",
 		"http://user:pa'secret@probe.test/%zz",
 		"http://user:pa@secret@probe.test/%zz",
-		"http://user:pa#secret@probe.test/",
+		"http://user:secret#x@probe.test/",
+		"http://user:secret/x@probe.test/",
+		"http://probe.test:bad?email=x@y&token=secret",
+		"/next/%zz?token=secret&return=https://example.com",
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", location)

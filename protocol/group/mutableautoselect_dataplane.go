@@ -373,7 +373,7 @@ type dataPlaneWatchdog struct {
 	readBytes  atomic.Uint64
 	responded  atomic.Bool
 	answered   atomic.Bool // set by the first read of data
-	peerClosed atomic.Bool // set once the far end closed the conn in order
+	peerClosed atomic.Bool // set once the far end closed the conn in order, or reset it quiet (endsQuiet)
 	closed     atomic.Bool
 	proven     atomic.Bool
 	stalled    atomic.Bool
@@ -522,7 +522,11 @@ func (w *dataPlaneWatchdog) noteIOFrom(n int, err error, isRead bool, source M.S
 	if isDataPlaneFailure(err) {
 		state := w.snapshotIO()
 		excused := (isRead || w.excuseQuietWrites) && endsQuiet(n, state)
-		if !excused {
+		if excused {
+			// The far end ended the conn, as one idle too long: a close
+			// after it waited for nothing.
+			w.peerClosed.Store(true)
+		} else {
 			w.fireResetFailure(err)
 		}
 		w.hooks.ioError(err, state, excused)
