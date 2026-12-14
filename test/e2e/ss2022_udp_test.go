@@ -224,9 +224,14 @@ func TestShadowsocks2022UDPRelay(t *testing.T) {
 		return opts
 	}, func(b *sbox.Box) {
 		b.Router().AppendTracker(clientcontext.NewManager(clientcontext.MatchBounds{Inbound: []string{""}, Outbound: []string{""}}, logger))
-		b.Router().AppendTracker(metrics.NewTracker(ctx))
+		// Each attempt's trackers run background loops; their cleanups run
+		// after the box's, which is registered once it starts.
+		mt := metrics.NewTracker(ctx)
+		t.Cleanup(func() { _ = mt.Close() })
+		b.Router().AppendTracker(mt)
 		dc, err := datacap.NewDatacapTracker(datacap.Options{URL: sidecarServer.URL, ReportInterval: "1s"}, logger)
 		require.NoError(t, err)
+		t.Cleanup(dc.Close)
 		b.Router().AppendTracker(dc)
 		b.Router().AppendTracker(probe)
 	})
