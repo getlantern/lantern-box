@@ -192,7 +192,8 @@ func (w *unidentifiedBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer
 		total += b.Len()
 	}
 	err := N.WritePacketBatchProgress(w.writer, buffers, destinations, progress)
-	// A writer that skips a packet too big still sends the rest of a batch.
+	// A writer that skips a packet too big still sends the rest of a batch,
+	// so the batch is counted, the skipped packet's bytes with it.
 	if err == nil || N.IsPacketTooBig(err) && len(buffers) > 1 {
 		w.conn.io.countTx(int64(total))
 	}
