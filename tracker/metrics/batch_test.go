@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"syscall"
 	"testing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -110,6 +111,50 @@ func TestUnidentifiedPacketConnPassesBatchesThrough(t *testing.T) {
 		require.NoError(t, reader.Collect(context.Background(), &rm))
 		return sumByDirection(rm, "proxy.unidentified.io")["transmit"] == 250
 	}, 2e9, 1e7, "the batch wasn't counted as transmitted")
+}
+
+// tooBigConn sends a batch but one packet in it, which is too big, as the
+// sendmmsg writers do.
+type tooBigConn struct {
+	batchConn
+	err error
+}
+
+func (c *tooBigConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	_ = c.batchConn.WritePacketBatch(buffers, destinations)
+	return c.err
+}
+
+// An unidentified conn counts a batch whose writer skipped a packet too big
+// but sent the rest, and not one whose only packet was too big or that
+// failed outright.
+func TestUnidentifiedPacketConnCountsPartlySentBatch(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	sdkotel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	SetupMetricsManager(geo.NoLookup{}, "")
+	tracker := NewTracker(context.Background())
+	defer tracker.Close()
+
+	write := func(err error, sizes ...int) {
+		t.Helper()
+		under := &tooBigConn{err: err}
+		conn := tracker.RoutedPacketConnection(context.Background(), under, adapter.InboundContext{}, nil, nil)
+		w, ok := bufio.CreatePacketBatchWriter(conn)
+		require.True(t, ok, "batch writer not passed through")
+		require.ErrorIs(t, w.WritePacketBatch(packets(t, sizes...), make([]M.Socksaddr, len(sizes))), err)
+	}
+	write(syscall.EMSGSIZE, 100, 200)
+	write(syscall.EMSGSIZE, 1000)
+	write(syscall.ECONNREFUSED, 4000, 5000)
+
+	require.Eventually(t, func() bool {
+		var rm metricdata.ResourceMetrics
+		require.NoError(t, reader.Collect(context.Background(), &rm))
+		return sumByDirection(rm, "proxy.unidentified.io")["transmit"] == 300
+	}, 2e9, 1e7, "the partly sent batch wasn't counted, or a failed one was")
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	assert.Equal(t, int64(300), sumByDirection(rm, "proxy.unidentified.io")["transmit"])
 }
 
 // progressConn takes batches reporting each packet, as datacap's paced

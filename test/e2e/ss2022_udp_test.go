@@ -189,7 +189,8 @@ func proxyIO(t *testing.T, reader *sdkmetric.ManualReader) map[string]int64 {
 // shadowsocks 2022 sessions, over IPv4 and IPv6, through an inbound with
 // production's trackers, and checks each session gets back exactly what it
 // sent, from where it sent it, in order per destination; that the trackers
-// count every byte once; and that the relay is batched end to end.
+// count every byte once; and that every session can be read and written in
+// batches through the trackers.
 func TestShadowsocks2022UDPRelay(t *testing.T) {
 	// Each session sends to two destinations of one family: a session's
 	// outbound socket takes the family of its first destination.
