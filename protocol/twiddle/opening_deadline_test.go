@@ -133,3 +133,77 @@ func TestSilentOpeningGoesToCoverSite(t *testing.T) {
 		t.Fatal("a silent connection never reached the cover site")
 	}
 }
+
+// scriptConn serves reads from chunks and records the read deadlines set.
+type scriptConn struct {
+	net.Conn
+	chunks    [][]byte
+	deadlines []time.Time
+}
+
+func (c *scriptConn) Read(b []byte) (int, error) {
+	if len(c.chunks) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, c.chunks[0])
+	c.chunks = c.chunks[1:]
+	return n, nil
+}
+
+func (c *scriptConn) SetReadDeadline(t time.Time) error {
+	c.deadlines = append(c.deadlines, t)
+	return nil
+}
+
+// peekConn shortens the opening's deadline only while a split ClientHello
+// is incomplete, and puts the opening's back once the hello is whole, so the
+// rest of the opening (the client's ChangeCipherSpec and Finished) keeps it.
+// A hello in one record never shortens it.
+func TestPeekConnShortensOnlyAnIncompleteHello(t *testing.T) {
+	hello := append([]byte{22, 3, 1, 0, 104, 1, 0, 0, 100}, make([]byte, 100)...)
+	split := append([]byte{22, 3, 1, 0, 30}, hello[5:35]...)
+	split = append(split, 22, 3, 1, 0, 74)
+	split = append(split, hello[35:]...)
+	opening := time.Now().Add(time.Hour)
+	read := func(chunks ...[]byte) *scriptConn {
+		sc := &scriptConn{chunks: chunks}
+		pc := &peekConn{Conn: sc, deadline: opening}
+		b := make([]byte, 4096)
+		for {
+			if _, err := pc.Read(b); err != nil {
+				return sc
+			}
+		}
+	}
+
+	if sc := read(hello); len(sc.deadlines) != 0 {
+		t.Errorf("a one-record hello set deadlines %v", sc.deadlines)
+	}
+	sc := read(split[:35], split[35:])
+	if len(sc.deadlines) != 2 || !sc.deadlines[0].Before(opening) || !sc.deadlines[1].Equal(opening) {
+		t.Fatalf("a split hello: deadlines %v, want one shortened, then the opening's", sc.deadlines)
+	}
+	if d := time.Until(sc.deadlines[0]); d > helloRestTimeout || d < helloRestTimeout/2 {
+		t.Errorf("shortened to %v from now, want about %v", d, helloRestTimeout)
+	}
+}
+
+func TestHelloProgress(t *testing.T) {
+	hello := append([]byte{22, 3, 1, 0, 8, 1, 0, 0, 4}, 0, 0, 0, 0)
+	for _, tc := range []struct {
+		name         string
+		b            []byte
+		first, whole bool
+	}{
+		{"nothing", nil, false, false},
+		{"part of a record", hello[:7], false, false},
+		{"a whole hello", hello, true, true},
+		{"first of two records", []byte{22, 3, 1, 0, 3, 1, 0, 0}, true, false},
+		{"both records", []byte{22, 3, 1, 0, 3, 1, 0, 0, 22, 3, 1, 0, 5, 4, 0, 0, 0, 0}, true, true},
+		{"not handshake", []byte{23, 3, 3, 0, 1, 0}, true, false},
+	} {
+		if first, whole := helloProgress(tc.b); first != tc.first || whole != tc.whole {
+			t.Errorf("%s: %v %v, want %v %v", tc.name, first, whole, tc.first, tc.whole)
+		}
+	}
+}

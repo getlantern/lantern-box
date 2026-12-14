@@ -386,10 +386,14 @@ type peekConn struct {
 	// reads, which outlive the handshake by hours, take no lock.
 	stopped atomic.Bool
 	seen    []byte
-	// deadline is the opening's read deadline. Once seen holds a whole first
-	// record, Read moves it up to helloRestTimeout from then, once.
+	// deadline is the opening's read deadline. While seen holds a whole
+	// first record but not the whole ClientHello, Read moves it up to
+	// helloRestTimeout from that record; once the hello is whole, it puts the
+	// opening's back, for the rest of the opening (twiddle reads the client's
+	// ChangeCipherSpec and Finished after its own flight).
 	deadline  time.Time
 	shortened bool
+	restored  bool
 	net.Conn
 }
 
@@ -409,16 +413,46 @@ func (c *peekConn) Read(b []byte) (int, error) {
 			}
 			c.seen = append(c.seen, b[:room]...)
 		}
-		if !c.shortened && !c.deadline.IsZero() && len(c.seen) >= 5 &&
-			len(c.seen) >= 5+int(binary.BigEndian.Uint16(c.seen[3:5])) {
-			c.shortened = true
-			if rest := time.Now().Add(helloRestTimeout); rest.Before(c.deadline) {
-				c.Conn.SetReadDeadline(rest)
+		if !c.restored && !c.deadline.IsZero() {
+			switch first, whole := helloProgress(c.seen); {
+			case whole:
+				c.restored = true
+				if c.shortened {
+					c.Conn.SetReadDeadline(c.deadline)
+				}
+			case first && !c.shortened:
+				c.shortened = true
+				if rest := time.Now().Add(helloRestTimeout); rest.Before(c.deadline) {
+					c.Conn.SetReadDeadline(rest)
+				}
 			}
 		}
 		c.mu.Unlock()
 	}
 	return n, err
+}
+
+// helloProgress reports whether b, a connection's first bytes, holds a whole
+// first TLS record, and whether its handshake records hold a whole message,
+// the ClientHello. It looks no further than the hello's records.
+func helloProgress(b []byte) (firstRecord, wholeHello bool) {
+	var msg []byte
+	for len(b) >= 5 {
+		n := int(binary.BigEndian.Uint16(b[3:5]))
+		if len(b) < 5+n {
+			break
+		}
+		firstRecord = true
+		if b[0] != 22 {
+			return firstRecord, false
+		}
+		msg = append(msg, b[5:5+n]...)
+		b = b[5+n:]
+		if len(msg) >= 4 && len(msg) >= 4+(int(msg[1])<<16|int(msg[2])<<8|int(msg[3])) {
+			return true, true
+		}
+	}
+	return firstRecord, false
 }
 
 // stop ends recording and keeps what was seen, for replay to the cover site.
