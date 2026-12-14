@@ -434,10 +434,13 @@ func (c *peekConn) Read(b []byte) (int, error) {
 
 // helloProgress reports whether b, a connection's first bytes, holds a whole
 // first TLS record, and whether its handshake records hold a whole message,
-// the ClientHello. It looks no further than the hello's records.
+// the ClientHello. It runs on every read of an incomplete hello, so it copies
+// nothing: it keeps only the message's 4-byte header and a running length,
+// and stops at the 64 records twiddle's Server reads at most.
 func helloProgress(b []byte) (firstRecord, wholeHello bool) {
-	var msg []byte
-	for len(b) >= 5 {
+	var hdr [4]byte
+	have := 0 // message bytes in the records so far
+	for records := 0; len(b) >= 5 && records < 64; records++ {
 		n := int(binary.BigEndian.Uint16(b[3:5]))
 		if len(b) < 5+n {
 			break
@@ -446,9 +449,12 @@ func helloProgress(b []byte) (firstRecord, wholeHello bool) {
 		if b[0] != 22 {
 			return firstRecord, false
 		}
-		msg = append(msg, b[5:5+n]...)
+		if have < 4 {
+			copy(hdr[have:], b[5:5+n])
+		}
+		have += n
 		b = b[5+n:]
-		if len(msg) >= 4 && len(msg) >= 4+(int(msg[1])<<16|int(msg[2])<<8|int(msg[3])) {
+		if have >= 4 && have >= 4+(int(hdr[1])<<16|int(hdr[2])<<8|int(hdr[3])) {
 			return true, true
 		}
 	}

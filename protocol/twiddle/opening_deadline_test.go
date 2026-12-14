@@ -207,3 +207,14 @@ func TestHelloProgress(t *testing.T) {
 		}
 	}
 }
+
+// helloProgress copies nothing, however many records it scans.
+func TestHelloProgressAllocatesNothing(t *testing.T) {
+	var b []byte
+	for range 40 {
+		b = append(b, 22, 3, 1, 0, 1, 1)
+	}
+	if n := testing.AllocsPerRun(100, func() { helloProgress(b) }); n != 0 {
+		t.Errorf("%v allocations per call", n)
+	}
+}
