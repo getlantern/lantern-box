@@ -144,13 +144,21 @@ func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 // unauthenticated connection therefore MUST reach a real server -- an active
 // prober that gets anything else has confirmed the transport.
 func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	peeked := &peekConn{Conn: conn}
+	// tw.Server leaves bounding the opening to its caller: a ClientHello may
+	// span TLS records, and a peer that sends part of one and stalls would
+	// otherwise hold the connection. Once a whole first record is in, the
+	// rest of the hello gets only helloRestTimeout (peekConn.Read).
+	opening := time.Now().Add(openingTimeout)
+	peeked := &peekConn{Conn: conn, deadline: opening}
+	conn.SetReadDeadline(opening)
 	tconn, err := tw.Server(peeked, i.cfg)
 	// Stop recording either way. On success the session continues reading through
 	// peekConn, and without this every byte of an authenticated connection would
 	// be buffered for the lifetime of the session.
 	if err != nil {
 		peeked.stop()
+		// The cover relay reads on from conn.
+		conn.SetReadDeadline(time.Time{})
 		i.logger.DebugContext(ctx, "twiddle: unauthenticated connection from ", metadata.Source,
 			"; masquerading to ", i.masqueradeUpstream)
 		ferr := masquerade.Forward(ctx, conn, i.masqueradeUpstream, peeked.replay())
@@ -164,8 +172,24 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		return
 	}
 	peeked.release()
+	// Through tconn rather than conn: under start shaping it holds a deadline
+	// back until the schedule, which sets its own on the socket, has ended.
+	tconn.SetReadDeadline(time.Time{})
 	go i.serveSession(ctx, tconn, metadata, onClose)
 }
+
+// openingTimeout bounds how long a connection has to send its ClientHello,
+// as samizdat's server bounds it. One that doesn't goes to the cover site
+// with what it sent, which then answers or times it out by its own rules.
+var openingTimeout = 10 * time.Second
+
+// helloRestTimeout bounds the rest of a ClientHello once its first record is
+// in. A split hello's records arrive within a round trip and the gaps a
+// shaper adds (glamour's are at most 200 ms), and a peer that sends one
+// record of an incomplete hello and stalls is handed to the cover site this
+// soon after it, rather than openingTimeout, so the cover site's own
+// timeout starts about when it would on a direct connection.
+var helloRestTimeout = time.Second
 
 // serveSession runs the session's multiplexer: tmux when the client's first
 // bytes are tmux's preface, yamux otherwise. Every client from before tmux
@@ -362,6 +386,14 @@ type peekConn struct {
 	// reads, which outlive the handshake by hours, take no lock.
 	stopped atomic.Bool
 	seen    []byte
+	// deadline is the opening's read deadline. While seen holds a whole
+	// first record but not the whole ClientHello, Read moves it up to
+	// helloRestTimeout from that record; once the hello is whole, it puts the
+	// opening's back, for the rest of the opening (twiddle reads the client's
+	// ChangeCipherSpec and Finished after its own flight).
+	deadline  time.Time
+	shortened bool
+	restored  bool
 	net.Conn
 }
 
@@ -381,9 +413,52 @@ func (c *peekConn) Read(b []byte) (int, error) {
 			}
 			c.seen = append(c.seen, b[:room]...)
 		}
+		if !c.restored && !c.deadline.IsZero() {
+			switch first, whole := helloProgress(c.seen); {
+			case whole:
+				c.restored = true
+				if c.shortened {
+					c.Conn.SetReadDeadline(c.deadline)
+				}
+			case first && !c.shortened:
+				c.shortened = true
+				if rest := time.Now().Add(helloRestTimeout); rest.Before(c.deadline) {
+					c.Conn.SetReadDeadline(rest)
+				}
+			}
+		}
 		c.mu.Unlock()
 	}
 	return n, err
+}
+
+// helloProgress reports whether b, a connection's first bytes, holds a whole
+// first TLS record, and whether its handshake records hold a whole message,
+// the ClientHello. It runs on every read of an incomplete hello, so it copies
+// nothing: it keeps only the message's 4-byte header and a running length,
+// and stops at the 64 records twiddle's Server reads at most.
+func helloProgress(b []byte) (firstRecord, wholeHello bool) {
+	var hdr [4]byte
+	have := 0 // message bytes in the records so far
+	for records := 0; len(b) >= 5 && records < 64; records++ {
+		n := int(binary.BigEndian.Uint16(b[3:5]))
+		if len(b) < 5+n {
+			break
+		}
+		firstRecord = true
+		if b[0] != 22 {
+			return firstRecord, false
+		}
+		if have < 4 {
+			copy(hdr[have:], b[5:5+n])
+		}
+		have += n
+		b = b[5+n:]
+		if have >= 4 && have >= 4+(int(hdr[1])<<16|int(hdr[2])<<8|int(hdr[3])) {
+			return true, true
+		}
+	}
+	return firstRecord, false
 }
 
 // stop ends recording and keeps what was seen, for replay to the cover site.
