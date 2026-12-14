@@ -740,7 +740,7 @@ A TCP dialer that shapes the TLS ClientHello another outbound writes, with a [gl
 
 A spec that doesn't compile, or has no `tls.client_hello` rules, doesn't stop the box. The outbound logs why at startup, and every dial through it fails with that reason. `lantern-box check`, which a SIGHUP reload also runs first, refuses such a config.
 
-**Samizdat:** use `segment` only. The samizdat server reads the ClientHello from the first TLS record alone to authenticate it. Its v2 authentication needs the whole ClientHello there, so a `split` into records fails it, and the server forwards the connection to its cover site, or closes it if it has none. TCP writes are fine, since the server reassembles them.
+**Samizdat and twiddle:** their servers read the ClientHello from its first TLS record alone to authenticate it, so a `split` into records fails authentication and the connection goes to the cover site, or is closed if there is none. TCP writes are fine, since both servers reassemble them, so use `segment` with them. samizdat's server reassembles a hello split across records from getlantern/samizdat#52 on: once a track's servers run it, `split` works there too. twiddle's server doesn't yet.
 
 **TLS engines:** it works under sing-box's Go TLS and uTLS. sing-box's Apple TLS engine (`tls.engine: apple`) needs the TCP socket itself, and the glamour outbound keeps its socket out of reach on purpose, so that nothing writes past the shaping. Don't use the two together. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
 
