@@ -10,8 +10,12 @@ import (
 // suspectOutageLocked holds off confirmations until an answer or a passing
 // probe: probing on through an outage only piles up failures that
 // hard-demote every member. evidence is when the failures that led here
-// began.
+// began; traffic that showed the network up since (networkUpAt) means no
+// outage.
 func (s *MutableAutoSelect) suspectOutageLocked(evidence time.Time) {
+	if !s.networkUpAt.Before(evidence) {
+		return
+	}
 	if s.outageSince.IsZero() {
 		s.outageSince, s.outageEvidence = time.Now(), evidence
 		s.armOutageRecheckLocked()
@@ -137,6 +141,20 @@ func (s *MutableAutoSelect) startedInOutageLocked(started time.Time) bool {
 	return s.outageSuspectedLocked() || slices.ContainsFunc(s.pastOutages, func(o timeSpan) bool {
 		return !started.Before(o.from) && started.Before(o.to)
 	})
+}
+
+// noteNetworkUpLocked records traffic on the current network, seen at at,
+// that showed the device's network up. It rules out an outage from failures
+// begun before at (suspectOutageLocked), and ends a suspicion whose failures
+// began no later than at: traffic seen before them, however late reported,
+// says nothing of the network since.
+func (s *MutableAutoSelect) noteNetworkUpLocked(at time.Time) {
+	if at.After(s.networkUpAt) {
+		s.networkUpAt = at
+	}
+	if !at.Before(s.outageEvidence) {
+		s.endOutageLocked()
+	}
 }
 
 // endOutageLocked clears an outage suspicion once something answered.

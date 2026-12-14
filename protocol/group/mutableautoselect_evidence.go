@@ -190,8 +190,8 @@ func (s *MutableAutoSelect) failedSince(tag, network string, since time.Time) bo
 }
 
 // failedSinceLocked reports whether tag is no longer network's selection and
-// is failing: its latest probe, completed after since, failed or its failure
-// streak is at the limit.
+// is failing: its latest probe failed, completed after since or followed by
+// the selection moving off it since, or its failure streak is at the limit.
 func (s *MutableAutoSelect) failedSinceLocked(tag, network string, since time.Time) bool {
 	if s.selected(network) == tag {
 		return false
@@ -200,7 +200,7 @@ func (s *MutableAutoSelect) failedSinceLocked(tag, network string, since time.Ti
 		return true
 	}
 	o := s.currentOutcomeLocked(tag)
-	return o != nil && !o.success && o.completed.After(since)
+	return o != nil && !o.success && (o.completed.After(since) || s.selectionFor(network).since.After(since))
 }
 
 // noNetwork reports whether err is sing-box finding no interface to dial on,
@@ -251,9 +251,9 @@ func (s *MutableAutoSelect) recordSetupFailure(origin connOrigin, dialed time.Ti
 // at on a network conn opened at opened, and waiting for its first response
 // since waiting, to the destination dest identifies (zero if unknown), raised
 // its window's count; at, not the time of the call, places a deferred charge
-// among the outcomes reported before it. A failure
-// whose cause shows the far end answered ends an outage suspicion, and is
-// charged unless its conn predates the outage; any other isn't while outage
+// among the outcomes reported before it. A failure whose cause shows the far
+// end answered ends an outage suspicion whose failures began no later than
+// at, and is charged unless its conn predates the outage; any other isn't while outage
 // evidence holds, as one from another network generation or an earlier era
 // isn't. Neither counts toward a streak if its conn opened before an outage
 // ended.
@@ -273,13 +273,12 @@ func (s *MutableAutoSelect) recordUserFailureAt(at time.Time, origin connOrigin,
 	sn := streakNetFor(network)
 	stale := s.outageEvidenceLocked(opened)
 	if peerAnswered(cause) {
-		s.peerAnsweredAt = time.Now()
 		// A conn the outage outlasted may have been dropped by the far end
 		// meanwhile, so its reset says nothing about the member; one opened
 		// during it is the member's, though it began before the outage
 		// ended and so counts toward no streak.
 		stale = !opened.IsZero() && (opened.Before(s.outageSince) || opened.Before(s.lastOutageEndLocked()))
-		s.endOutageLocked()
+		s.noteNetworkUpLocked(at)
 	}
 	book := s.evidenceLocked()
 	// What silentDestination would have excused, had the answer come first.
@@ -354,7 +353,7 @@ func (s *MutableAutoSelect) recordAnswerLocked(origin connOrigin, network, dest 
 	}
 	// One seen before a network change says nothing of the network now.
 	if s.matchesGenerationLocked(origin.generation) {
-		s.endOutageLocked()
+		s.noteNetworkUpLocked(at)
 	}
 	return true
 }

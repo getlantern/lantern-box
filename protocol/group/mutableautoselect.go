@@ -139,9 +139,9 @@ type MutableAutoSelect struct {
 		tag, passed      string
 		at, replaceAfter time.Time
 	}
-	// Guarded by access: when a failure's cause last showed the far end
-	// answered, which shows the device's own network was up.
-	peerAnsweredAt time.Time
+	// Guarded by access: when traffic on the current network last showed the
+	// device's own network up (noteNetworkUpLocked).
+	networkUpAt time.Time
 	// udpHandles holds each member's open UDP handles, so a member released
 	// as the UDP selection for failing can have its stuck sessions closed.
 	// Guarded by access.

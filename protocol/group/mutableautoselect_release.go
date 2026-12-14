@@ -336,7 +336,7 @@ func (s *MutableAutoSelect) streakReplacementLocked(pool, forNetwork []rankedCan
 		s.logger.Info(network, " consecutive failures on ", sticky, " kept: no other member reachable")
 		// A member outside network's pool, such as one without it, passing,
 		// or the far end answering shows the device's network is up.
-		if fresh && !ownOutcome.success && !s.otherMemberPassedSinceLocked(sticky, since) && s.peerAnsweredAt.Before(since) {
+		if fresh && !ownOutcome.success && !s.otherMemberPassedSinceLocked(sticky, since) {
 			s.suspectOutageLocked(since)
 		}
 	}

@@ -304,3 +304,6 @@ func TestDial_MemberTheDeviceCannotRouteToFailsOver(t *testing.T) {
 		assert.Empty(t, uf, "the device failed a's dial")
 	})
 }
+
+// peerResetErr is a reset by the far end, as this platform reports it.
+func peerResetErr() error { return opErr("read", syscall.ECONNRESET) }

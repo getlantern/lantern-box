@@ -3202,10 +3202,10 @@ func TestDial_PendingSetupFailsOverOnAStreakRelease(t *testing.T) {
 			}
 			return probeResponderConn(), nil
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
 		done := make(chan error, 1)
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
 			conn, err := s.DialContext(ctx, "tcp", metadata.ParseSocksaddr("x.test:443"))
 			if err == nil {
 				conn.Close()
@@ -3231,9 +3231,152 @@ func TestDial_PendingSetupFailsOverOnAStreakRelease(t *testing.T) {
 			require.NoError(t, err)
 			assert.EqualValues(t, 1, bDials.Load(), "the pending setup fails over to b")
 		default:
+			// Ended, so the bubble can exit and report this.
+			cancel()
+			<-done
 			t.Fatal("the setup through a, released, is still pending")
 		}
 	})
+}
+
+func TestDial_PendingSetupFailsOverOnAConfirmedSwitch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		s.selections[ledger.TCP].tag.Store("a")
+		obs["a"].dial = hangUntilDone
+		var bDials atomic.Int32
+		obs["b"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn != "probe.test" {
+				bDials.Add(1)
+			}
+			return probeResponderConn(), nil
+		}
+		// a's confirmation fails before the dial; the switch it calls for
+		// comes while the dial is pending.
+		seedProbe(s, "a", false, 0)
+		time.Sleep(time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			conn, err := s.DialContext(ctx, "tcp", metadata.ParseSocksaddr("x.test:443"))
+			if err == nil {
+				conn.Close()
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		time.Sleep(100 * time.Millisecond)
+		s.access.Lock()
+		s.switchSelectionLocked("tcp", "a", "b", switchReason{text: "failed confirmation"})
+		s.access.Unlock()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, bDials.Load(), "the pending setup fails over to b")
+		default:
+			// Ended, so the bubble can exit and report this.
+			cancel()
+			<-done
+			t.Fatal("the setup through a, switched off for its failed probe, is still pending")
+		}
+	})
+}
+
+func TestOutage_TrafficSeenBeforeItsFailuresLeavesItSuspected(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// peer is a reset from the far end rather than an answer.
+		peer bool
+		// before is whether the traffic was seen before the failures began.
+		before bool
+		want   bool
+	}{
+		{"answer seen before", false, true, true},
+		{"answer seen since", false, false, false},
+		{"reset seen before", true, true, true},
+		{"reset seen since", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := newConfirmationTestMUR(t, "a", "b")
+				s.selections[ledger.TCP].tag.Store("a")
+				time.Sleep(time.Second)
+				evidence := time.Now()
+				time.Sleep(time.Second)
+				s.access.Lock()
+				s.suspectOutageLocked(evidence)
+				s.access.Unlock()
+				seen := evidence.Add(500 * time.Millisecond)
+				if tc.before {
+					seen = evidence.Add(-500 * time.Millisecond)
+				}
+				// Reported after the suspicion began.
+				origin := s.originAt("a", s.networkGeneration.Load())
+				if tc.peer {
+					s.recordUserFailureAt(seen, origin, adapter.UserFailureReset,
+						seen.Add(-time.Millisecond), seen.Add(-time.Millisecond), "tcp", 0, peerResetErr())
+				} else {
+					s.noteAnswer(origin, "tcp", "", 0, seen, seen)
+				}
+				s.access.Lock()
+				suspected := s.outageSuspectedLocked()
+				s.access.Unlock()
+				assert.Equal(t, tc.want, suspected)
+			})
+		})
+	}
+}
+
+func TestConfirmation_TrafficSinceTheFailureShowsTheNetworkUp(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// up is what showed the network up after the confirmation failed.
+		up         string
+		wantOutage bool
+	}{
+		{"nothing", "", true},
+		{"the far end answered a failed conn", "peer", false},
+		{"a conn was answered", "answer", false},
+		{"a reset seen before the failure, reported after", "late peer", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := newConfirmationTestMUR(t, "a", "b")
+				s.selections[ledger.TCP].tag.Store("a")
+				time.Sleep(time.Second)
+				since := time.Now()
+				time.Sleep(time.Second)
+				switch tc.up {
+				case "peer":
+					now := time.Now()
+					s.recordUserFailureAt(now, s.originAt("a", s.networkGeneration.Load()), adapter.UserFailureReset,
+						now.Add(-time.Millisecond), now.Add(-time.Millisecond), "tcp", 0, peerResetErr())
+				case "answer":
+					now := time.Now()
+					s.noteAnswer(s.originAt("a", s.networkGeneration.Load()), "tcp", "", 0, now, now)
+				case "late peer":
+					seen := since.Add(-500 * time.Millisecond)
+					s.recordUserFailureAt(seen, s.originAt("a", s.networkGeneration.Load()), adapter.UserFailureReset,
+						seen.Add(-time.Millisecond), seen.Add(-time.Millisecond), "tcp", 0, peerResetErr())
+				}
+				time.Sleep(time.Second)
+
+				s.access.Lock()
+				defer s.access.Unlock()
+				for _, tag := range []string{"a", "b"} {
+					s.recordProbeOutcomeLocked(tag, &probeOutcome{
+						started: since, generation: s.networkGeneration.Load(), url: s.probeURLForLocked(tag),
+					})
+				}
+				p := &s.pendingConfirmedFailure
+				p.tag, p.since, p.at = "a", since, time.Now()
+				s.tryPendingConfirmedSwitchLocked()
+				assert.Equal(t, tc.wantOutage, s.outageSuspectedLocked())
+			})
+		})
+	}
 }
 
 func TestListenPacket_SessionSetUpAcrossASwitchOnDelayIsKept(t *testing.T) {

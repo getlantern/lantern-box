@@ -23,3 +23,6 @@ func TestFailedLocally(t *testing.T) {
 	assert.False(t, failedLocally(opErr("wsarecv", syscall.WSAECONNRESET)))
 	assert.False(t, failedLocally(nil))
 }
+
+// peerResetErr is a reset by the far end, as this platform reports it.
+func peerResetErr() error { return opErr("wsarecv", syscall.WSAECONNRESET) }
