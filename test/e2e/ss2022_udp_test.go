@@ -395,9 +395,7 @@ func describe(p []byte) string {
 // one every interval, each carrying its index.
 func pacedServer(t *testing.T, interval time.Duration) M.Socksaddr {
 	t.Helper()
-	conn := echoServer(t, "udp4", "127.0.0.1:0")
-	conn.Close()
-	paced, err := net.ListenUDP("udp4", conn.LocalAddr().(*net.UDPAddr))
+	paced, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	t.Cleanup(func() { paced.Close() })
 	go func() {
