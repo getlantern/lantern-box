@@ -4,9 +4,9 @@
 // anytls or any other outbound that honours `detour` dials its server
 // through it, and its TLS stack's ClientHello goes out cut into the records
 // and TCP writes the spec says, with every later byte untouched. A server
-// that reads the ClientHello from its first record alone, as twiddle's and
-// samizdat's before getlantern/samizdat#52 do, takes `segment` but not
-// `split`.
+// that reads the ClientHello from its first record alone, as samizdat's
+// before getlantern/samizdat#52 and twiddle's before getlantern/twiddle#14
+// did, takes `segment` but not `split`.
 package glamour
 
 import (
