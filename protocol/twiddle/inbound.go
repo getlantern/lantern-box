@@ -145,12 +145,18 @@ func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 // prober that gets anything else has confirmed the transport.
 func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	peeked := &peekConn{Conn: conn}
+	// tw.Server leaves bounding the opening to its caller: a ClientHello may
+	// span TLS records, and a peer that sends part of one and stalls would
+	// otherwise hold the connection.
+	conn.SetReadDeadline(time.Now().Add(openingTimeout))
 	tconn, err := tw.Server(peeked, i.cfg)
 	// Stop recording either way. On success the session continues reading through
 	// peekConn, and without this every byte of an authenticated connection would
 	// be buffered for the lifetime of the session.
 	if err != nil {
 		peeked.stop()
+		// The cover relay reads on from conn.
+		conn.SetReadDeadline(time.Time{})
 		i.logger.DebugContext(ctx, "twiddle: unauthenticated connection from ", metadata.Source,
 			"; masquerading to ", i.masqueradeUpstream)
 		ferr := masquerade.Forward(ctx, conn, i.masqueradeUpstream, peeked.replay())
@@ -164,8 +170,16 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		return
 	}
 	peeked.release()
+	// Through tconn rather than conn: under start shaping it holds a deadline
+	// back until the schedule, which sets its own on the socket, has ended.
+	tconn.SetReadDeadline(time.Time{})
 	go i.serveSession(ctx, tconn, metadata, onClose)
 }
+
+// openingTimeout bounds how long a connection has to send its ClientHello,
+// as samizdat's server bounds it. One that doesn't goes to the cover site
+// with what it sent, which then answers or times it out by its own rules.
+var openingTimeout = 10 * time.Second
 
 // serveSession runs the session's multiplexer: tmux when the client's first
 // bytes are tmux's preface, yamux otherwise. Every client from before tmux
