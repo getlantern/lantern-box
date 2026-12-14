@@ -5462,34 +5462,45 @@ func TestDestinationFailure_ProbesTheSelection(t *testing.T) {
 		{"a server whose probe passes stays", false, true, "a", 1},
 		{"a recent pass answers for the server", true, false, "a", 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				s, obs := newConfirmationTestMUR(t, "a", "b")
-				var aProbes atomic.Int32
-				obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
-					if dest.Fqdn == "probe.test" {
-						aProbes.Add(1)
-						if tc.reachable {
-							return probeResponderConn(), nil
+		// atDial has the server report the destination's failure as the dial's
+		// error rather than on the conn.
+		for _, atDial := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/atDial=%t", tc.name, atDial), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, obs := newConfirmationTestMUR(t, "a", "b")
+					var aProbes atomic.Int32
+					obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+						if dest.Fqdn == "probe.test" {
+							aProbes.Add(1)
+							if tc.reachable {
+								return probeResponderConn(), nil
+							}
+							return nil, destinationErr()
 						}
-						return nil, destinationErr()
+						if atDial {
+							return nil, destinationErr()
+						}
+						return &failingConn{err: destinationErr()}, nil
 					}
-					return &failingConn{err: destinationErr()}, nil
-				}
-				obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
-				if tc.passedJustNow {
-					seedProbe(s, "a", true, 10)
-				}
-				conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr("x.test:443"))
-				require.NoError(t, err)
-				defer conn.Close()
-				_, err = conn.Read(make([]byte, 8))
-				require.Error(t, err)
-				synctest.Wait()
-				assert.Equal(t, tc.want, loadString(&s.selections[ledger.TCP].tag))
-				assert.Equal(t, tc.wantProbes, aProbes.Load())
+					obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+					if tc.passedJustNow {
+						seedProbe(s, "a", true, 10)
+					}
+					conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr("x.test:443"))
+					if atDial {
+						require.Error(t, err)
+					} else {
+						require.NoError(t, err)
+						defer conn.Close()
+						_, err = conn.Read(make([]byte, 8))
+						require.Error(t, err)
+					}
+					synctest.Wait()
+					assert.Equal(t, tc.want, loadString(&s.selections[ledger.TCP].tag))
+					assert.Equal(t, tc.wantProbes, aProbes.Load())
+				})
 			})
-		})
+		}
 	}
 }
 

@@ -282,6 +282,9 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	// deadline expiring does. A device that failed only this member's dial,
 	// as with no route to its address, still tries the alternate.
 	if errors.Is(ctx.Err(), context.Canceled) || destinationFailed(err) || noNetwork(err) {
+		if destinationFailed(err) && confirms(origin, network) {
+			s.confirmDestinationFailure(origin)
+		}
 		return none, err
 	}
 	if !discarded {

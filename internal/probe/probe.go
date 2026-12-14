@@ -145,8 +145,9 @@ func withoutURL(err error) error {
 }
 
 // urlSecrets matches a URL's query, up to the unescaped double quote that
-// ends a Go-quoted string, and its userinfo.
-var urlSecrets = regexp.MustCompile(`\?(?:\\.|[^"\\])*|//(?:\\.|[^/"\\@])*@`)
+// ends a Go-quoted string, and its userinfo through the last @ before the
+// path: a malformed URL's password may hold an unescaped @, ? or #.
+var urlSecrets = regexp.MustCompile(`\?(?:\\.|[^"\\])*|//(?:\\.|[^/"\\])*@`)
 
 // redactedError is an error whose text has any URL query or userinfo cut.
 type redactedError struct{ err error }

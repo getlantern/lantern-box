@@ -137,6 +137,8 @@ func TestRun_MalformedRedirectErrorHoldsNoCredentials(t *testing.T) {
 		`/next/%zz?a="b"&token=secret`,
 		"/next/%zz?a=b c&token=secret",
 		"http://user:pa'secret@probe.test/%zz",
+		"http://user:pa@secret@probe.test/%zz",
+		"http://user:pa#secret@probe.test/",
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", location)

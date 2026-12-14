@@ -168,10 +168,10 @@ func (r *connReport) unanswered(waitingSince time.Time, dest string, at time.Tim
 	// is leaving, once its own wait shows it stuck there past its grace.
 	switch {
 	case r.packet == nil:
-	// The handle's own receive state, set before any hook runs, so a reply
-	// arriving meanwhile keeps it.
+	// A reply arriving meanwhile keeps the handle: closeIfAwaiting decides
+	// under the lock that notes it.
 	case r.origin.route == trialRoute && !r.packet.answered.Load():
-		r.packet.Close()
+		r.packet.closeIfAwaiting(dest, false)
 	default:
 		r.s.closeIfLeft(r.origin, r.packet, dest)
 	}
