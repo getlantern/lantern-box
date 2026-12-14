@@ -144,11 +144,13 @@ func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 // unauthenticated connection therefore MUST reach a real server -- an active
 // prober that gets anything else has confirmed the transport.
 func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	peeked := &peekConn{Conn: conn}
 	// tw.Server leaves bounding the opening to its caller: a ClientHello may
 	// span TLS records, and a peer that sends part of one and stalls would
-	// otherwise hold the connection.
-	conn.SetReadDeadline(time.Now().Add(openingTimeout))
+	// otherwise hold the connection. Once a whole first record is in, the
+	// rest of the hello gets only helloRestTimeout (peekConn.Read).
+	opening := time.Now().Add(openingTimeout)
+	peeked := &peekConn{Conn: conn, deadline: opening}
+	conn.SetReadDeadline(opening)
 	tconn, err := tw.Server(peeked, i.cfg)
 	// Stop recording either way. On success the session continues reading through
 	// peekConn, and without this every byte of an authenticated connection would
@@ -180,6 +182,14 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 // as samizdat's server bounds it. One that doesn't goes to the cover site
 // with what it sent, which then answers or times it out by its own rules.
 var openingTimeout = 10 * time.Second
+
+// helloRestTimeout bounds the rest of a ClientHello once its first record is
+// in. A split hello's records arrive within a round trip and the gaps a
+// shaper adds (glamour's are at most 200 ms), and a peer that sends one
+// record of an incomplete hello and stalls is handed to the cover site this
+// soon after it, rather than openingTimeout, so the cover site's own
+// timeout starts about when it would on a direct connection.
+var helloRestTimeout = time.Second
 
 // serveSession runs the session's multiplexer: tmux when the client's first
 // bytes are tmux's preface, yamux otherwise. Every client from before tmux
@@ -376,6 +386,10 @@ type peekConn struct {
 	// reads, which outlive the handshake by hours, take no lock.
 	stopped atomic.Bool
 	seen    []byte
+	// deadline is the opening's read deadline. Once seen holds a whole first
+	// record, Read moves it up to helloRestTimeout from then, once.
+	deadline  time.Time
+	shortened bool
 	net.Conn
 }
 
@@ -394,6 +408,13 @@ func (c *peekConn) Read(b []byte) (int, error) {
 				room = n
 			}
 			c.seen = append(c.seen, b[:room]...)
+		}
+		if !c.shortened && !c.deadline.IsZero() && len(c.seen) >= 5 &&
+			len(c.seen) >= 5+int(binary.BigEndian.Uint16(c.seen[3:5])) {
+			c.shortened = true
+			if rest := time.Now().Add(helloRestTimeout); rest.Before(c.deadline) {
+				c.Conn.SetReadDeadline(rest)
+			}
 		}
 		c.mu.Unlock()
 	}
