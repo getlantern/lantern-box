@@ -254,6 +254,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	}
 	outerTag, ladderGeneration := origin.out.Tag(), origin.generation
 	dialed := time.Now()
+	origin.setupStarted = dialed
 	conn, release, err := k.dialSelection(ctx, origin, dialed)
 	var current bool
 	if err != nil && ctx.Err() != nil {
@@ -313,6 +314,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	altOrigin, altErr := s.selectOrigin(network, fallbackRoute, outerTag, trialFailed)
 	if altErr == nil && ctx.Err() == nil {
 		dialed = time.Now()
+		altOrigin.setupStarted = dialed
 		conn, err = k.dial(ctx, altOrigin.out)
 		if err == nil {
 			if s.noteFailover(origin, altOrigin, network) {
@@ -484,9 +486,9 @@ type connOrigin struct {
 	membership uint64
 	// trialFor identifies the selection's membership when the trial was made.
 	trialFor ledger.Owner
-	// setupStarted is, for a trial, when its setup began: its conn's
-	// outcomes count as of then, so one set up across a pause counts for
-	// neither era, as a setup that fails across one doesn't.
+	// setupStarted is when its conn's setup began, or zero: its outcomes
+	// count as of then, so one set up across a pause counts for neither era,
+	// as a setup that fails across one doesn't.
 	setupStarted time.Time
 	// handle identifies a UDP handle's conn, or is zero.
 	handle uint64

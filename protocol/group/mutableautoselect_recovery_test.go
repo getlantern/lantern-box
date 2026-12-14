@@ -4885,6 +4885,132 @@ func TestTrial_SetUpAcrossAPauseCountsForNeitherEra(t *testing.T) {
 	})
 }
 
+func TestDial_SetUpAcrossANewEraCountsForNeitherEra(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%v", fallback), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newConfirmationTestMUR(t, "a", "b")
+				s.selections[ledger.TCP].tag.Store("a")
+				member := "a"
+				if fallback {
+					member = "b"
+				}
+				release := make(chan struct{})
+				for _, tag := range []string{"a", "b"} {
+					obs[tag].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+						switch {
+						case dest.Fqdn == "probe.test":
+							return probeResponderConn(), nil
+						case tag != member:
+							return nil, errors.New("refused")
+						}
+						<-release
+						return &failingConn{Conn: newScriptedConn(), err: peerResetErr(), firstN: 1}, nil
+					}
+				}
+				dialed := make(chan net.Conn, 1)
+				go func() {
+					conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr("x.test:443"))
+					assert.NoError(t, err)
+					dialed <- conn
+				}()
+				synctest.Wait()
+				time.Sleep(time.Second)
+				s.access.Lock()
+				s.evidenceLocked().NewEra(time.Now())
+				s.access.Unlock()
+				time.Sleep(time.Second)
+				close(release)
+				conn := <-dialed
+				if !assert.NotNil(t, conn) {
+					return
+				}
+				buf := make([]byte, 16)
+				conn.Read(buf)
+				conn.Read(buf)
+				synctest.Wait()
+				s.access.Lock()
+				defer s.access.Unlock()
+				_, _, fails, _ := s.historyForLocked(member).snapshot(time.Now(), s.hist.userFailureWindow)
+				assert.Zero(t, fails, "the conn's setup began before the era")
+			})
+		})
+	}
+}
+
+func TestListenPacket_SetUpAcrossANewEraCountsForNeitherEra(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		s.selections[ledger.UDP].tag.Store("a")
+		release := make(chan struct{})
+		obs["a"].listen = func(context.Context) (net.PacketConn, error) {
+			<-release
+			return &failingPacketConn{err: peerResetErr()}, nil
+		}
+		listened := make(chan net.PacketConn, 1)
+		go func() {
+			pc, err := s.ListenPacket(context.Background(), metadata.ParseSocksaddrHostPort("dns.test", 53))
+			assert.NoError(t, err)
+			listened <- pc
+		}()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		s.access.Lock()
+		s.evidenceLocked().NewEra(time.Now())
+		s.access.Unlock()
+		time.Sleep(time.Second)
+		close(release)
+		pc := <-listened
+		if !assert.NotNil(t, pc) {
+			return
+		}
+		pc.ReadFrom(make([]byte, 16))
+		synctest.Wait()
+		s.access.Lock()
+		defer s.access.Unlock()
+		_, _, fails, _ := s.historyForLocked("a").snapshot(time.Now(), s.hist.userFailureWindow)
+		assert.Zero(t, fails, "the handle's setup began before the era")
+	})
+}
+
+func TestDial_AnswerOnAConnSetUpAcrossAFailureLeavesIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		s.selections[ledger.TCP].tag.Store("a")
+		release := make(chan struct{})
+		for _, tag := range []string{"a", "b"} {
+			obs[tag].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+				if dest.Fqdn == "probe.test" {
+					return probeResponderConn(), nil
+				}
+				<-release
+				return &failingConn{Conn: newScriptedConn(), err: io.EOF, firstN: 1}, nil
+			}
+		}
+		dialed := make(chan net.Conn, 1)
+		go func() {
+			conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr("x.test:443"))
+			assert.NoError(t, err)
+			dialed <- conn
+		}()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		chargeTCPReset(s, "a", time.Now())
+		time.Sleep(time.Second)
+		close(release)
+		conn := <-dialed
+		if !assert.NotNil(t, conn) {
+			return
+		}
+		conn.Read(make([]byte, 16))
+		synctest.Wait()
+		s.access.Lock()
+		defer s.access.Unlock()
+		_, _, fails, _ := s.historyForLocked("a").snapshot(time.Now(), s.hist.userFailureWindow)
+		assert.EqualValues(t, 1, fails, "the conn's setup began before the failure, so its answer doesn't show a served it since")
+	})
+}
+
 func TestDialContext_FallbackOutlastingItsMembershipIsNotCharged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newConfirmationTestMUR(t, "a", "b")
