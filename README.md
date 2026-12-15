@@ -162,6 +162,7 @@ Pick the protocol that fits your threat model.
 | **AmneziaWG** | WireGuard protocol fingerprinting | WireGuard keys | Yes |
 | **ALGeneva** | HTTP-level DPI (header inspection) | No | Yes |
 | **Hysteria2X** | QUIC Initial / SNI inspection (China's GFW) | Same as hysteria2 | Yes (stock hysteria2) |
+| **Glamour** | TLS ClientHello / SNI inspection, under a TLS outbound | No | No (any TLS server) |
 
 ---
 
@@ -723,6 +724,46 @@ The outbound is only registered in `with_quic` builds, the same as sing-box's hy
         "server_name": "example.com",
         "insecure": true
       }
+    }
+  ]
+}
+```
+
+### Glamour
+
+A TCP dialer that shapes the TLS ClientHello another outbound writes, with a [glamour](https://github.com/getlantern/glamour) spec's `tls.client_hello` rules. Other outbounds use it as their `detour`: vless, trojan, anytls, or any outbound that honours `detour`. Their TLS stack's ClientHello goes out cut into the TLS records and TCP writes the spec asks for. The hello itself never changes, so the handshake still verifies, and the server needs nothing. Every byte after the ClientHello goes through untouched.
+
+| Option | Effect |
+|---|---|
+| `spec` | A glamour spec with `tls.client_hello` rules, **as a JSON string**. sing-box drops empty objects when it reads an outbound's options, which would change a spec written as an object. |
+| dial fields | As for any outbound, except `tcp_fast_open`, whose conn carries the first write in the SYN and hides its socket until then, and `detour`: it shapes what the network sees, so it dials the network itself. It dials the server address the outbound using it passes along, and resolves a domain with `domain_resolver` or `route.default_domain_resolver`. |
+
+A spec that doesn't compile, or has no `tls.client_hello` rules, doesn't stop the box. The outbound logs why at startup, and every dial through it fails with that reason. `lantern-box check`, which a SIGHUP reload also runs first, refuses such a config.
+
+**Samizdat and twiddle:** their servers used to read the ClientHello from its first TLS record alone to authenticate it, so a `split` into records failed authentication and the connection went to the cover site, or was closed if there was none. Both now reassemble a hello split across records: samizdat from getlantern/samizdat#52, and twiddle from getlantern/twiddle#14, which lantern-box takes in #501. Use `split` with a track only once its servers run those; until then, use `segment`, which both have always reassembled.
+
+**TLS engines:** it works under sing-box's Go TLS and uTLS. sing-box's Apple TLS engine (`tls.engine: apple`) needs the TCP socket itself, and the glamour outbound keeps its socket out of reach on purpose, so that nothing writes past the shaping. Don't use the two together. The spec format, its actions (`split` into records, `segment` into TCP writes) and its named cut positions (`tls.sni.middle`, `tls.sni.start`, `tls.extensions.start`) are in glamour's README.
+
+Don't combine it with sing-box's own `tls.fragment` or `tls.record_fragment`, or samizdat's own fragmenting. The glamour outbound holds the first flight until the whole ClientHello has arrived, so it rejoins their TCP writes and cuts its own. It keeps their record boundaries unless the spec has a `split`.
+
+#### Client config
+
+```json
+{
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "YOUR_SERVER",
+      "server_port": 443,
+      "uuid": "YOUR_UUID",
+      "tls": { "enabled": true, "server_name": "example.com" },
+      "detour": "shape"
+    },
+    {
+      "type": "glamour",
+      "tag": "shape",
+      "spec": "{\"shaping\":1,\"rules\":[{\"on\":{\"unit\":\"tls.client_hello\",\"dir\":\"out\"},\"do\":[{\"split\":{\"field\":\"records\",\"pieces\":2,\"at\":[\"tls.sni.middle\"]}}]}]}"
     }
   ]
 }

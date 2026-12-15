@@ -438,9 +438,9 @@ func (r *responder) writeAsync(ctx context.Context, conn net.Conn, payload respo
 		first := firstChunks.Get().(*[maxWriteChunk]byte)
 		n := copy(first[:], payload.header)
 		n += copy(first[n:], payload.body)
-		// Some inbounds frame each Write as a single protocol chunk and panic
-		// instead of splitting one larger than their maximum (shadowsocks 2022
-		// caps a chunk at 64 KiB - 1, less than the header plus the body).
+		// An inbound that frames each Write as a single protocol chunk can
+		// panic on a Write larger than its maximum chunk instead of splitting
+		// it, so the probe never writes more than maxWriteChunk at once.
 		err := writeChunked(conn, first[:n])
 		if err == nil {
 			err = writeChunked(conn, payload.body[n-len(payload.header):])

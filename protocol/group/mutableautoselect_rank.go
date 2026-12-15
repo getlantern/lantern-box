@@ -347,7 +347,7 @@ func (s *MutableAutoSelect) rankLocked(now time.Time) []rankedCandidate {
 		if state == nil {
 			continue
 		}
-		beh := s.behavior(state.outbound.Type())
+		beh := s.behaviorOf(state.outbound)
 		if beh.excludeFromPool {
 			continue
 		}

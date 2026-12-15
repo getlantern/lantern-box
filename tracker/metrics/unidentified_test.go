@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	sdkotel "go.opentelemetry.io/otel"
 
@@ -116,6 +117,7 @@ func TestIdentifiedConnectionIsNotCountedAsUnidentified(t *testing.T) {
 		defer server.Close()
 		routed := tracker.RoutedConnection(context.Background(), infoConn{Conn: server, info: testInfo}, adapter.InboundContext{}, nil, nil)
 		exchange(t, client, routed, []byte("request"), []byte("response"))
+		time.Sleep(2 * flushInterval) // let the flush loop add the counts
 		synctest.Wait()
 
 		var rm metricdata.ResourceMetrics

@@ -33,6 +33,10 @@ builds:
       - with_acme
       - with_clash_api
     binary: lantern-box
+    hooks:
+      post:
+        - cmd: .github/scripts/check-x86-isa-baseline.sh "{{ .Path }}"
+          output: true
 
   - id: arm64
     main: ./cmd

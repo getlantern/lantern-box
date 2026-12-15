@@ -132,7 +132,7 @@ func (s *MutableAutoSelect) requestProbesLocked(tags []string, need probeNeed, o
 		if state == nil {
 			continue
 		}
-		beh := s.behavior(state.outbound.Type())
+		beh := s.behaviorOf(state.outbound)
 		if beh.excludeFromPool || (ordinaryOnly && beh.lastResort) {
 			continue
 		}
@@ -233,7 +233,7 @@ func (s *MutableAutoSelect) dispatchProbesLocked() {
 		if state == nil || state.need == probeNotNeeded {
 			continue
 		}
-		beh := s.behavior(state.outbound.Type())
+		beh := s.behaviorOf(state.outbound)
 		if beh.excludeFromPool {
 			state.need = probeNotNeeded
 			continue
@@ -493,7 +493,7 @@ func (s *MutableAutoSelect) newProbeWaiterLocked(filtered bool) *probeWaiter {
 		if state == nil {
 			continue
 		}
-		beh := s.behavior(state.outbound.Type())
+		beh := s.behaviorOf(state.outbound)
 		if beh.excludeFromPool || beh.lastResort {
 			continue
 		}
@@ -578,7 +578,7 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 	// member counts, so one added or re-added meanwhile isn't overlooked.
 	for _, tag := range s.tags {
 		state := s.members[tag]
-		if state == nil || state.outcome == nil || s.behavior(state.outbound.Type()).lastResort || s.stuckProbeLocked(state.outbound) {
+		if state == nil || state.outcome == nil || s.behaviorOf(state.outbound).lastResort || s.stuckProbeLocked(state.outbound) {
 			continue
 		}
 		outcome := state.outcome
@@ -821,7 +821,7 @@ func (s *MutableAutoSelect) requestFailureConfirmationLocked(tag, replacement st
 		return
 	}
 	state := s.members[tag]
-	if state == nil || s.behavior(state.outbound.Type()).excludeFromPool || probe.ValidateURL(s.probeURLForLocked(tag)) != nil {
+	if state == nil || s.behaviorOf(state.outbound).excludeFromPool || probe.ValidateURL(s.probeURLForLocked(tag)) != nil {
 		return
 	}
 	s.requestProbesLocked([]string{tag}, probeForced, false)

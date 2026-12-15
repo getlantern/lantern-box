@@ -27,6 +27,22 @@ type OutboundOutlineOptions struct {
 	// StrategyCachePath is a file that keeps the strategies found to work, so
 	// a restart reuses them instead of searching again. Unset disables it.
 	StrategyCachePath string `json:"strategy_cache_path,omitempty"`
+	// PerSite gives each site a user reaches over port 443 its own strategy
+	// search, which tests that site rather than Domains. Until a site's
+	// search succeeds, after one fails, and whenever the site's strategy
+	// fails a dial, its dials use the Domains search's strategy. Site
+	// searches use only the https and tls resolvers, and are off when there
+	// are none. Unset means true.
+	PerSite *bool `json:"per_site,omitempty"`
+	// PerSiteDomains limits per-site searches to the sites these name, by
+	// registrable domain: www.youtube.com, .youtube.com and youtube.com all
+	// mean youtube.com. A service's other domains are other sites, so
+	// YouTube's video needs googlevideo.com listed too. Under a shared
+	// suffix such as github.io, an entry names one site in full, as
+	// user.github.io. Every other site uses the Domains search's strategy.
+	// Empty means every site. A list naming no site turns per-site searches
+	// off.
+	PerSiteDomains []string `json:"per_site_domains,omitempty"`
 }
 
 // DNSEntryConfig specifies a list of resolvers to test and they can be one of

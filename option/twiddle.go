@@ -14,6 +14,9 @@ type TwiddleInboundOptions struct {
 
 	// TicketKey is the server's long-term ticket-encryption key, 32 bytes
 	// hex-encoded. Clients never hold it; they hold only tickets it issued.
+	// Each inbound needs its own: inbounds do not share replay protection,
+	// so a ticket seen by one would be accepted again by another with the
+	// same key.
 	TicketKey string `json:"ticket_key"`
 
 	// MasqueradeUpstream is the real cover site unauthenticated connections are
@@ -31,6 +34,21 @@ type TwiddleInboundOptions struct {
 	// MasqueradeUpstream. When MasqueradeUpstream uses a DNS name, the two must
 	// match; an explicit cover is reserved for upstream IP addresses.
 	CoverHost string `json:"cover_host,omitempty"`
+
+	// StartShaping is twiddle2's start-shaping mode, which both ends must
+	// share: "schedule" (the default) draws the sizes and directions of a
+	// connection's first packets after the opening from a model of real TLS,
+	// and both ends take turns on it, which adds a few round trips to a new
+	// tunnel; "sizes" draws only the sizes of the packets each end sends, at
+	// the cost of padding alone, and matches real TLS much less closely.
+	// twiddle rejects it.
+	StartShaping string `json:"start_shaping,omitempty"`
+
+	// TmuxMaxStreams bounds the streams and UDP flows one tmux client may
+	// hold open on a tunnel at once; opens past it are refused with a reset.
+	// 0 uses the default, 1024; -1 removes the bound. yamux tunnels are not
+	// affected.
+	TmuxMaxStreams int `json:"tmux_max_streams,omitempty"`
 }
 
 // TwiddleOutboundOptions configures the twiddle client.
@@ -101,4 +119,23 @@ type TwiddleOutboundOptions struct {
 	DisableFullHandshake bool `json:"disable_full_handshake,omitempty"`
 
 	ConnectTimeout string `json:"connect_timeout,omitempty"`
+
+	// StartShaping is twiddle2's start-shaping mode, which both ends must
+	// share: "schedule" (the default) draws the sizes and directions of a
+	// connection's first packets after the opening from a model of real TLS,
+	// and both ends take turns on it, which adds a few round trips to a new
+	// tunnel; "sizes" draws only the sizes of the packets each end sends, at
+	// the cost of padding alone, and matches real TLS much less closely.
+	// twiddle rejects it.
+	StartShaping string `json:"start_shaping,omitempty"`
+
+	// Mux is the multiplexer the tunnel carries: "yamux", the default, which
+	// every egress speaks, or "tmux", twiddle's own, which costs an egress
+	// less CPU per byte and carries UDP as datagrams rather than over a
+	// stream. An egress tells the two apart from a tunnel's first byte, so
+	// one serves both. With "tmux", the outbound's first tunnel waits for
+	// the egress to answer in kind; an egress from before tmux rejects it,
+	// and the outbound then uses yamux for the rest of its life. Both twiddle
+	// and twiddle2 take it.
+	Mux string `json:"mux,omitempty"`
 }

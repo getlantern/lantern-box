@@ -79,7 +79,8 @@ type MutableAutoSelectOutboundOptions struct {
 	// ProbeTimeoutsMs overrides the probe timeout, in milliseconds, for
 	// members of the given outbound types, e.g. {"hysteria2x": 5000}. A type
 	// not listed, or a value outside 250 to 60000, keeps its built-in
-	// timeout. SetProbeTimeouts replaces the set at runtime.
+	// timeout: the member's own, where it sets one (twiddle2 in schedule
+	// mode), else its type's. SetProbeTimeouts replaces the set at runtime.
 	ProbeTimeoutsMs ProbeTimeoutsMs `json:"probe_timeouts_ms,omitempty"`
 
 	// SwitchToleranceMs is the minimum delay improvement (in ms) a

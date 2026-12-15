@@ -17,6 +17,7 @@ import (
 type recordingRouter struct {
 	routed []adapter.InboundContext
 	packet []bool
+	conns  []N.PacketConn
 }
 
 func (r *recordingRouter) RouteConnection(_ context.Context, _ net.Conn, metadata adapter.InboundContext) error {
@@ -24,8 +25,9 @@ func (r *recordingRouter) RouteConnection(_ context.Context, _ net.Conn, metadat
 	return nil
 }
 
-func (r *recordingRouter) RoutePacketConnection(_ context.Context, _ N.PacketConn, metadata adapter.InboundContext) error {
+func (r *recordingRouter) RoutePacketConnection(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
 	r.routed, r.packet = append(r.routed, metadata), append(r.packet, true)
+	r.conns = append(r.conns, conn)
 	return nil
 }
 
@@ -110,4 +112,25 @@ func TestNonUoTPassesThroughUnchanged(t *testing.T) {
 	for _, md := range inner.routed {
 		require.Equal(t, in, md)
 	}
+}
+
+// A UoT v2 stream is routed as the batching serverConn, by both routing
+// entry points; legacy UoT stays with sing-box's router.
+func TestV2StreamRoutedAsBatchConn(t *testing.T) {
+	inner := &recordingRouter{}
+	r := New(inner, log.NewNOPFactory().Logger())
+	md := adapter.InboundContext{Destination: M.Socksaddr{Fqdn: uot.MagicAddress}}
+	dst := M.ParseSocksaddr("192.0.2.1:53")
+	require.NoError(t, r.RouteConnection(context.Background(), uotConn(t, dst), md))
+	r.RouteConnectionEx(context.Background(), uotConn(t, dst), md, nil)
+	require.Len(t, inner.conns, 2)
+	for _, conn := range inner.conns {
+		require.IsType(t, &serverConn{}, conn)
+	}
+
+	_, s := pipe(t)
+	r.RouteConnectionEx(context.Background(), s, adapter.InboundContext{Destination: M.Socksaddr{Fqdn: uot.LegacyMagicAddress}}, nil)
+	require.Len(t, inner.conns, 3)
+	_, isBatch := inner.conns[2].(*serverConn)
+	require.False(t, isBatch)
 }

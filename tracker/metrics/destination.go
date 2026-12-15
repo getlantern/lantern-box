@@ -80,13 +80,17 @@ func requestDestinationCountry(attrs *attributes, metadata adapter.InboundContex
 // notePacketDestination records the address of a packet in a packet
 // connection. A UDP association can send to many destinations, while its
 // country was looked up for the first, so once a packet goes elsewhere the
-// association's bytes count as n/a from then on. The IO loop picks a report's
-// set when it handles the report, so bytes still queued at that moment count
-// as n/a too: the error only ever moves bytes to n/a, never to a wrong country.
+// association's bytes count as n/a from then on. The bytes counted before are
+// flushed under the destination's country first. A read or write racing the
+// change can still land on either side: the error only ever moves bytes to
+// n/a, never to a wrong country.
 func (a *attributes) notePacketDestination(dest M.Socksaddr) {
 	if a.destinationMixed.Load() || a.isDestination(dest) {
 		return
 	}
+	// The bytes counted before this packet went to the connection's own
+	// destination: add them under its country before the rest count as n/a.
+	a.flush()
 	a.destinationMixed.Store(true)
 }
 

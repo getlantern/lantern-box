@@ -1,6 +1,7 @@
 package twiddle
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -29,6 +31,7 @@ import (
 
 func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.TwiddleInboundOptions](registry, constant.TypeTwiddle, NewInbound)
+	inbound.Register[option.TwiddleInboundOptions](registry, constant.TypeTwiddle2, NewInbound2)
 }
 
 type Inbound struct {
@@ -39,9 +42,34 @@ type Inbound struct {
 	listener           *listener.Listener
 	cfg                tw.ServerConfig
 	masqueradeUpstream string
+	typ                string
+
+	// tmMu guards the tmux sessions being served, which Close tells to go
+	// away.
+	tmMu       sync.Mutex
+	tmSessions map[*tmSession]struct{}
+	tmClosed   bool
+	// tmMaxStreams is the tmux_max_streams option: see tmSession.maxActive.
+	tmMaxStreams int
+	// yamuxOnly serves every session with yamux without looking at its
+	// first byte, as an egress from before tmux did. For tests.
+	yamuxOnly bool
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
+	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle)
+}
+
+// NewInbound2 is twiddle2: twiddle with start shaping. See startModel.
+func NewInbound2(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions) (adapter.Inbound, error) {
+	return newInbound(ctx, router, lg, tag, options, constant.TypeTwiddle2)
+}
+
+func newInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger, tag string, options option.TwiddleInboundOptions, typ string) (adapter.Inbound, error) {
+	model, mode, err := startModel(typ, options.StartShaping)
+	if err != nil {
+		return nil, err
+	}
 	raw, err := hex.DecodeString(options.TicketKey)
 	if err != nil {
 		return nil, fmt.Errorf("twiddle: bad ticket_key: %w", err)
@@ -77,7 +105,7 @@ func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 	}
 
 	ib := &Inbound{
-		Adapter: inbound.NewAdapter(constant.TypeTwiddle, tag),
+		Adapter: inbound.NewAdapter(typ, tag),
 		ctx:     ctx,
 		logger:  lg,
 		router:  uotrouter.New(router, lg),
@@ -87,8 +115,19 @@ func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 			MaxAge:    maxAge,
 			Replay:    tw.NewReplayCache(0, maxAge),
 			Shaper:    tw.BrowsingShaper(true),
+
+			StartShaping: model,
+			StartMode:    mode,
 		},
 		masqueradeUpstream: options.MasqueradeUpstream,
+		typ:                typ,
+		tmMaxStreams:       tmDefaultMaxStreams,
+	}
+	switch {
+	case options.TmuxMaxStreams < 0:
+		ib.tmMaxStreams = 0
+	case options.TmuxMaxStreams > 0:
+		ib.tmMaxStreams = options.TmuxMaxStreams
 	}
 	ib.listener = listener.New(listener.Options{
 		Context: ctx, Logger: lg, Network: []string{N.NetworkTCP},
@@ -105,13 +144,21 @@ func NewInbound(ctx context.Context, router adapter.Router, lg log.ContextLogger
 // unauthenticated connection therefore MUST reach a real server -- an active
 // prober that gets anything else has confirmed the transport.
 func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	peeked := &peekConn{Conn: conn}
+	// tw.Server leaves bounding the opening to its caller: a ClientHello may
+	// span TLS records, and a peer that sends part of one and stalls would
+	// otherwise hold the connection. Once a whole first record is in, the
+	// rest of the hello gets only helloRestTimeout (peekConn.Read).
+	opening := time.Now().Add(openingTimeout)
+	peeked := &peekConn{Conn: conn, deadline: opening}
+	conn.SetReadDeadline(opening)
 	tconn, err := tw.Server(peeked, i.cfg)
 	// Stop recording either way. On success the session continues reading through
 	// peekConn, and without this every byte of an authenticated connection would
 	// be buffered for the lifetime of the session.
-	peeked.stop()
 	if err != nil {
+		peeked.stop()
+		// The cover relay reads on from conn.
+		conn.SetReadDeadline(time.Time{})
 		i.logger.DebugContext(ctx, "twiddle: unauthenticated connection from ", metadata.Source,
 			"; masquerading to ", i.masqueradeUpstream)
 		ferr := masquerade.Forward(ctx, conn, i.masqueradeUpstream, peeked.replay())
@@ -124,13 +171,125 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		}
 		return
 	}
+	peeked.release()
+	// Through tconn rather than conn: under start shaping it holds a deadline
+	// back until the schedule, which sets its own on the socket, has ended.
+	tconn.SetReadDeadline(time.Time{})
+	go i.serveSession(ctx, tconn, metadata, onClose)
+}
 
-	sess, err := yamux.Server(tconn, muxConfig())
+// openingTimeout bounds how long a connection has to send its ClientHello,
+// as samizdat's server bounds it. One that doesn't goes to the cover site
+// with what it sent, which then answers or times it out by its own rules.
+var openingTimeout = 10 * time.Second
+
+// helloRestTimeout bounds the rest of a ClientHello once its first record is
+// in. A split hello's records arrive within a round trip and the gaps a
+// shaper adds (glamour's are at most 200 ms), and a peer that sends one
+// record of an incomplete hello and stalls is handed to the cover site this
+// soon after it, rather than openingTimeout, so the cover site's own
+// timeout starts about when it would on a direct connection.
+var helloRestTimeout = time.Second
+
+// serveSession runs the session's multiplexer: tmux when the client's first
+// bytes are tmux's preface, yamux otherwise. Every client from before tmux
+// speaks yamux, whose first byte is its version, 0. The byte read to tell
+// them apart is handed back to yamux's first read, so a yamux session costs
+// only that one-byte read, of a record that is a stream's opening.
+func (i *Inbound) serveSession(ctx context.Context, tconn buffersConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	mc := newServerMuxConn(tconn, serverIdleTimeout)
+	if !i.yamuxOnly {
+		var first [1]byte
+		if _, err := io.ReadFull(mc, first[:]); err != nil {
+			_ = mc.Close()
+			if onClose != nil {
+				onClose(masquerade.FirstRealError(err))
+			}
+			return
+		}
+		if first[0] == tmuxPreface[0] {
+			i.serveTmux(ctx, mc, tconn, metadata, onClose)
+			return
+		}
+		mc.prefix, mc.hasPrefix = first[0], true
+	}
+	sess, err := yamux.Server(mc, serverMuxConfig())
 	if err != nil {
-		N.CloseOnHandshakeFailure(tconn, onClose, err)
+		_ = N.CloseOnHandshakeFailure(mc, onClose, err)
 		return
 	}
-	go i.acceptStreams(ctx, sess, metadata, onClose)
+	i.acceptStreams(ctx, sess, metadata, onClose)
+}
+
+// serveTmux serves a tmux session whose preface's first byte mc has read.
+func (i *Inbound) serveTmux(ctx context.Context, mc *muxConn, tconn buffersConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	var rest [3]byte
+	if _, err := io.ReadFull(mc, rest[:]); err != nil || !bytes.Equal(rest[:], tmuxPreface[1:]) {
+		if err == nil {
+			err = errors.New("twiddle: bad tmux preface")
+		}
+		_ = N.CloseOnHandshakeFailure(mc, onClose, err)
+		return
+	}
+	s := newTmServerSession(mc, tconn, mc, &tmServer{i: i, metadata: metadata})
+	s.maxActive = i.tmMaxStreams
+	s.setContext(ctx)
+	i.tmMu.Lock()
+	closing := i.tmClosed
+	if !closing {
+		if i.tmSessions == nil {
+			i.tmSessions = map[*tmSession]struct{}{}
+		}
+		i.tmSessions[s] = struct{}{}
+	}
+	i.tmMu.Unlock()
+	s.sendPreface()
+	if closing {
+		s.GoAway()
+	}
+	s.readLoop()
+	i.tmMu.Lock()
+	delete(i.tmSessions, s)
+	i.tmMu.Unlock()
+	if onClose != nil {
+		onClose(tmEndError(s.err))
+	}
+}
+
+// tmEndError is acceptEndError for tmux: a session that ended because
+// either end closed it reports nil.
+func tmEndError(err error) error {
+	if err == nil || errors.Is(err, errTmuxClosed) {
+		return nil
+	}
+	return masquerade.FirstRealError(err)
+}
+
+// tmServer routes a tmux session's streams and datagram flows, each under
+// the context the session gives it, which ends on a reset.
+type tmServer struct {
+	i        *Inbound
+	metadata adapter.InboundContext
+}
+
+func (h *tmServer) tmStream(ctx context.Context, st *tmStream, dest string) {
+	destination := M.ParseSocksaddr(dest)
+	h.i.logger.TraceContext(ctx, "twiddle tmux stream from ", h.metadata.Source, " to ", destination)
+	md := h.metadata
+	md.Inbound = h.i.Tag()
+	md.InboundType = h.i.typ
+	md.Destination = destination
+	h.i.router.RouteConnectionEx(ctx, st, md, nil)
+}
+
+func (h *tmServer) tmDgram(ctx context.Context, d *tmDgram) {
+	h.i.logger.TraceContext(ctx, "twiddle tmux datagram flow from ", h.metadata.Source, " to ", d.dest)
+	md := h.metadata
+	md.Inbound = h.i.Tag()
+	md.InboundType = h.i.typ
+	md.Network = N.NetworkUDP
+	md.Destination = d.dest
+	h.i.router.RoutePacketConnectionEx(ctx, d, md, nil)
 }
 
 func (i *Inbound) acceptStreams(ctx context.Context, sess *yamux.Session, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -192,7 +351,7 @@ func (i *Inbound) routeStream(ctx context.Context, stream net.Conn, metadata ada
 
 	md := metadata
 	md.Inbound = i.Tag()
-	md.InboundType = constant.TypeTwiddle
+	md.InboundType = i.typ
 	md.Destination = destination
 	i.router.RouteConnectionEx(ctx, stream, md, nil)
 }
@@ -217,14 +376,24 @@ func readDestination(r io.Reader) (string, error) {
 // replayed to the cover site byte for byte. A prober must see its own bytes
 // arrive at a real server, not a truncated stream.
 //
-// Recording is bounded twice over. stop() ends it as soon as authentication
-// resolves -- otherwise an authenticated session would buffer its entire
-// lifetime's traffic -- and maxPeek caps what an unauthenticated peer can make
+// Recording is bounded twice over. stop() or release() ends it as soon as
+// authentication resolves -- otherwise an authenticated session would buffer
+// its entire lifetime's traffic -- and maxPeek caps what an unauthenticated peer can make
 // us hold before it resolves, since a prober controls how much it sends.
 type peekConn struct {
-	mu      sync.Mutex
-	stopped bool
+	mu sync.Mutex
+	// stopped is read without mu on every Read, so an authenticated session's
+	// reads, which outlive the handshake by hours, take no lock.
+	stopped atomic.Bool
 	seen    []byte
+	// deadline is the opening's read deadline. While seen holds a whole
+	// first record but not the whole ClientHello, Read moves it up to
+	// helloRestTimeout from that record; once the hello is whole, it puts the
+	// opening's back, for the rest of the opening (twiddle reads the client's
+	// ChangeCipherSpec and Finished after its own flight).
+	deadline  time.Time
+	shortened bool
+	restored  bool
 	net.Conn
 }
 
@@ -235,23 +404,77 @@ const maxPeek = 64 << 10
 
 func (c *peekConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	if n > 0 {
+	if n > 0 && !c.stopped.Load() {
 		c.mu.Lock()
-		if !c.stopped && len(c.seen) < maxPeek {
+		if !c.stopped.Load() && len(c.seen) < maxPeek {
 			room := maxPeek - len(c.seen)
 			if room > n {
 				room = n
 			}
 			c.seen = append(c.seen, b[:room]...)
 		}
+		if !c.restored && !c.deadline.IsZero() {
+			switch first, whole := helloProgress(c.seen); {
+			case whole:
+				c.restored = true
+				if c.shortened {
+					c.Conn.SetReadDeadline(c.deadline)
+				}
+			case first && !c.shortened:
+				c.shortened = true
+				if rest := time.Now().Add(helloRestTimeout); rest.Before(c.deadline) {
+					c.Conn.SetReadDeadline(rest)
+				}
+			}
+		}
 		c.mu.Unlock()
 	}
 	return n, err
 }
 
+// helloProgress reports whether b, a connection's first bytes, holds a whole
+// first TLS record, and whether its handshake records hold a whole message,
+// the ClientHello. It runs on every read of an incomplete hello, so it copies
+// nothing: it keeps only the message's 4-byte header and a running length,
+// and stops at the 64 records twiddle's Server reads at most.
+func helloProgress(b []byte) (firstRecord, wholeHello bool) {
+	var hdr [4]byte
+	have := 0 // message bytes in the records so far
+	for records := 0; len(b) >= 5 && records < 64; records++ {
+		n := int(binary.BigEndian.Uint16(b[3:5]))
+		if len(b) < 5+n {
+			break
+		}
+		firstRecord = true
+		if b[0] != 22 {
+			return firstRecord, false
+		}
+		if have < 4 {
+			copy(hdr[have:], b[5:5+n])
+		}
+		have += n
+		b = b[5+n:]
+		if have >= 4 && have >= 4+(int(hdr[1])<<16|int(hdr[2])<<8|int(hdr[3])) {
+			return true, true
+		}
+	}
+	return firstRecord, false
+}
+
+// stop ends recording and keeps what was seen, for replay to the cover site.
 func (c *peekConn) stop() {
 	c.mu.Lock()
-	c.stopped = true
+	c.stopped.Store(true)
+	c.mu.Unlock()
+}
+
+// release ends recording and drops what was seen. An authenticated session
+// never replays its opening, so keeping it would hold the ClientHello and its
+// flight for the session's lifetime.
+func (c *peekConn) release() {
+	c.mu.Lock()
+	c.stopped.Store(true)
+	c.seen = nil
 	c.mu.Unlock()
 }
 
@@ -268,7 +491,20 @@ func (i *Inbound) Start(stage adapter.StartStage) error {
 	return i.listener.Start()
 }
 
+// Close stops accepting connections and tells every tmux session to go away:
+// its streams and flows run on, and its client opens new ones on a new
+// tunnel. yamux sessions run on as they always have.
 func (i *Inbound) Close() error {
+	i.tmMu.Lock()
+	i.tmClosed = true
+	sessions := make([]*tmSession, 0, len(i.tmSessions))
+	for s := range i.tmSessions {
+		sessions = append(sessions, s)
+	}
+	i.tmMu.Unlock()
+	for _, s := range sessions {
+		s.GoAway()
+	}
 	if i.listener != nil {
 		return i.listener.Close()
 	}

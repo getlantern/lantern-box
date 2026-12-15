@@ -8,6 +8,7 @@ import (
 	semconv "github.com/getlantern/semconv"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"go.opentelemetry.io/otel/attribute"
@@ -159,6 +160,76 @@ func (c *unidentifiedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.Count
 
 func (c *unidentifiedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
 	return c.PacketConn, []N.CountFunc{c.io.countTx}
+}
+
+// CreatePacketBatchWriter passes batch writes through to the conn beneath,
+// when it takes them. Copy loops strip this conn when it's outermost, by
+// UnwrapPacketWriter, but not beneath another wrapper, such as the timeout
+// sing-box puts around QUIC flows. A batch is counted once written, as
+// WritePacket counts each packet.
+func (c *unidentifiedPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+	w, ok := bufio.CreatePacketBatchWriter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &unidentifiedBatchWriter{conn: c, writer: w}, true
+}
+
+type unidentifiedBatchWriter struct {
+	conn   *unidentifiedPacketConn
+	writer N.PacketBatchWriter
+}
+
+func (w *unidentifiedBatchWriter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	return w.WritePacketBatchProgress(buffers, destinations, nil)
+}
+
+// WritePacketBatchProgress passes a pacing writer's per-packet progress up
+// from beneath, for the timeout wrapper above.
+func (w *unidentifiedBatchWriter) WritePacketBatchProgress(buffers []*buf.Buffer, destinations []M.Socksaddr, progress func()) error {
+	total := 0
+	for _, b := range buffers {
+		total += b.Len()
+	}
+	if err := N.WritePacketBatchProgress(w.writer, buffers, destinations, progress); err != nil {
+		return err
+	}
+	w.conn.io.countTx(int64(total))
+	return nil
+}
+
+// CreatePacketBatchReadWaiter passes batch reads through to the conn
+// beneath, when it can give them, for the same reason as
+// CreatePacketBatchWriter. A batch is counted as ReadPacket counts each
+// packet.
+func (c *unidentifiedPacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	r, ok := bufio.CreatePacketBatchReadWaiter(c.PacketConn)
+	if !ok {
+		return nil, false
+	}
+	return &unidentifiedBatchReader{conn: c, reader: r}, true
+}
+
+type unidentifiedBatchReader struct {
+	conn   *unidentifiedPacketConn
+	reader N.PacketBatchReadWaiter
+}
+
+func (r *unidentifiedBatchReader) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	return r.reader.InitializeReadWaiter(options)
+}
+
+func (r *unidentifiedBatchReader) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	buffers, destinations, err := r.reader.WaitReadPackets()
+	if err != nil {
+		return nil, nil, err
+	}
+	total := 0
+	for _, b := range buffers {
+		total += b.Len()
+	}
+	r.conn.io.countRx(int64(total))
+	return buffers, destinations, nil
 }
 
 func (c *unidentifiedPacketConn) Upstream() any {
