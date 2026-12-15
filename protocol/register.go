@@ -21,6 +21,7 @@ import (
 	"github.com/getlantern/lantern-box/protocol/algeneva"
 	"github.com/getlantern/lantern-box/protocol/amnezia"
 	"github.com/getlantern/lantern-box/protocol/banditprobe"
+	"github.com/getlantern/lantern-box/protocol/glamour"
 	"github.com/getlantern/lantern-box/protocol/group"
 	"github.com/getlantern/lantern-box/protocol/hysteria2x"
 	"github.com/getlantern/lantern-box/protocol/meek"
@@ -121,6 +122,7 @@ func registerInbounds(registry *inbound.Registry) {
 func registerOutbounds(registry *outbound.Registry) {
 	// custom protocol outbounds
 	algeneva.RegisterOutbound(registry)
+	glamour.RegisterOutbound(registry)
 	hysteria2x.RegisterOutbound(registry)
 	meek.RegisterOutbound(registry)
 	outline.RegisterOutbound(registry)

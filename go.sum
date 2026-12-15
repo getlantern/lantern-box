@@ -271,6 +271,8 @@ github.com/getlantern/algeneva v0.0.0-20260731172949-952f13725b7b h1:3wQsYZSl/Uv
 github.com/getlantern/algeneva v0.0.0-20260731172949-952f13725b7b/go.mod h1:PrNR8tMXO26YNs8K9653XCUH7u2Kv4OdfFC3Ke1GsX0=
 github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037 h1:8CDn3kCdkvV3UQfLijaOnehkZXO7iI/cMRDPBhH+hmU=
 github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037/go.mod h1:zWl6uq4JmhRaBTL4DqTmk8H/2qFp9hgMpB/jV9VPuHk=
+github.com/getlantern/common v1.2.1-0.20260918012933-d4772c51b208 h1:Uv40r0eWj9pDlIsmlSnFqwU1HFqSdL0xt8EEfjKdlkw=
+github.com/getlantern/common v1.2.1-0.20260918012933-d4772c51b208/go.mod h1:9iL78jR5kZqr0E7oPxi38o6gPMhVa5dJBC5ngUgHzdg=
 github.com/getlantern/context v0.0.0-20190109183933-c447772a6520/go.mod h1:L+mq6/vvYHKjCX2oez0CgEAJmbq1fbb/oNJIWQkBybY=
 github.com/getlantern/context v0.0.0-20220418194847-3d5e7a086201 h1:oEZYEpZo28Wdx+5FZo4aU7JFXu0WG/4wJWese5reQSA=
 github.com/getlantern/context v0.0.0-20220418194847-3d5e7a086201/go.mod h1:Y9WZUHEb+mpra02CbQ/QczLUe6f0Dezxaw5DCJlJQGo=
@@ -279,6 +281,8 @@ github.com/getlantern/errors v1.0.4 h1:i2iR1M9GKj4WuingpNqJ+XQEw6i6dnAgKAmLj6ZB3
 github.com/getlantern/errors v1.0.4/go.mod h1:/Foq8jtSDGP8GOXzAjeslsC4Ar/3kB+UiQH+WyV4pzY=
 github.com/getlantern/geo v0.0.0-20241129152027-2fc88c10f91e h1:vpikNz6IzvEoqVYmiK5Uq+lE4TCzvMDqbZdxFbtGK1g=
 github.com/getlantern/geo v0.0.0-20241129152027-2fc88c10f91e/go.mod h1:RjQ0krF8NTCc5xo2Q1995/vZBnYg33h8svn15do7dLg=
+github.com/getlantern/glamour v0.0.0-20261213134655-df3a592d13ad h1:8KCMtGwuRhwG1QByjMhX3y8pCODm6jCeO6dPXs/CkPI=
+github.com/getlantern/glamour v0.0.0-20261213134655-df3a592d13ad/go.mod h1:2p7xtAu4KbQV9y6LZx8V8d8YfAV5SyMPMqvxb4SbPQg=
 github.com/getlantern/golog v0.0.0-20230503153817-8e72de7e0a65 h1:NlQedYmPI3pRAXJb+hLVVDGqfvvXGRPV8vp7XOjKAZ0=
 github.com/getlantern/golog v0.0.0-20230503153817-8e72de7e0a65/go.mod h1:+ZU1h+iOVqWReBpky6d5Y2WL0sF2Llxu+QcxJFs2+OU=
 github.com/getlantern/hex v0.0.0-20190417191902-c6586a6fe0b7/go.mod h1:dD3CgOrwlzca8ed61CsZouQS5h5jIzkK9ZWrTcf0s+o=
@@ -315,8 +319,8 @@ github.com/getlantern/sing-shadowsocks v0.2.8-lantern.6 h1:0+rIyc/1ExLKC5bto207Q
 github.com/getlantern/sing-shadowsocks v0.2.8-lantern.6/go.mod h1:jIdnKv37CDZOc4XQRLr6gPdKXWgJIyn6t5Ys6f/Bpck=
 github.com/getlantern/telemetry v0.0.0-20250606052628-8960164ec1f5 h1:6ITBYqNkLbVZ1tQNXwmH8N80rZtvyW6IZa8L6EAhBQo=
 github.com/getlantern/telemetry v0.0.0-20250606052628-8960164ec1f5/go.mod h1:gx3dPUhZtQszPX5C+TshhxPXQHlY5t4gMnOOMA+viPA=
-github.com/getlantern/twiddle v0.0.0-20261211123905-415b85469c41 h1:yuYhOPhluS4EfxUZOuHt/9u2UsujSfPrMgMs+ULUwgQ=
-github.com/getlantern/twiddle v0.0.0-20261211123905-415b85469c41/go.mod h1:aU9c2/kcZhCxXCOZMN/Vulc+baDNHecqlvgLXOIeyOY=
+github.com/getlantern/twiddle v0.0.0-20261214202101-8089efdd8d49 h1:RhrCxTzNe/9fHQ2NMmIqYQfwm/CgcJadL5MdAu/zwKc=
+github.com/getlantern/twiddle v0.0.0-20261214202101-8089efdd8d49/go.mod h1:aU9c2/kcZhCxXCOZMN/Vulc+baDNHecqlvgLXOIeyOY=
 github.com/getlantern/utls-metacubex v1.8.7-lantern.1 h1:Y4RJBYbBLvR1rgH9GBrCHH4XSAJFSLi9QQm8oDZHuHw=
 github.com/getlantern/utls-metacubex v1.8.7-lantern.1/go.mod h1:kncGGVhFaoGn5M3pFe3SXhZCzsbCJayNOH4UEqTKTko=
 github.com/getlantern/water v0.7.1-alpha.0.20260309190745-bd547c14b4aa h1:goZee1cURbWPiqX1xyjfwLB/zByQ50hEwonnnyLmcJQ=
