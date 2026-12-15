@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"regexp"
 	"sync"
 	"time"
 
@@ -82,7 +83,9 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 
 	conn, err := out.DialContext(probeCtx, "tcp", destination)
 	if err != nil {
-		return 0, fmt.Errorf("dial: %w", err)
+		// An outbound that dials over HTTP, as Meek does, can return a
+		// *url.Error holding its own URL.
+		return 0, fmt.Errorf("dial: %w", redactedError{err})
 	}
 	defer conn.Close()
 
@@ -92,14 +95,14 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 	})
 	req, err := newProbeRequest(traceCtx, probeURL)
 	if err != nil {
-		return 0, fmt.Errorf("new request: %w", err)
+		return 0, fmt.Errorf("new request: %w", withoutURL(err))
 	}
 
 	client := newProbeClient(probeCtx, func() net.Conn { return timed }, false)
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("do request: %w", err)
+		return 0, fmt.Errorf("do request: %w", withoutURL(err))
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
@@ -262,7 +265,7 @@ func probeDestination(probeURL string) (M.Socksaddr, error) {
 	}
 	linkURL, err := url.Parse(probeURL)
 	if err != nil {
-		return M.Socksaddr{}, fmt.Errorf("%w: %w", ErrUnusableInput, err)
+		return M.Socksaddr{}, fmt.Errorf("%w: %w", ErrUnusableInput, withoutURL(err))
 	}
 	hostname := linkURL.Hostname()
 	port := linkURL.Port()
@@ -275,10 +278,33 @@ func probeDestination(probeURL string) (M.Socksaddr, error) {
 		}
 	}
 	if hostname == "" || port == "" {
-		return M.Socksaddr{}, fmt.Errorf("%w: no host or port in probe URL %q", ErrUnusableInput, probeURL)
+		return M.Socksaddr{}, fmt.Errorf("%w: no host or port in probe URL", ErrUnusableInput)
 	}
 	return M.ParseSocksaddrHostPortStr(hostname, port), nil
 }
+
+// withoutURL returns err, or the error a *url.Error in its chain wraps, with
+// each quoted string cut from its text: a *url.Error's text holds the whole
+// probe URL, and the error it wraps can quote a response's Location or a
+// piece of either, malformed past telling its credentials apart.
+func withoutURL(err error) error {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		err = ue.Err
+	}
+	return redactedError{err}
+}
+
+// quotedText matches a Go-quoted string.
+var quotedText = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+
+// redactedError is an error whose text has each quoted string cut.
+type redactedError struct{ err error }
+
+func (e redactedError) Error() string {
+	return quotedText.ReplaceAllLiteralString(e.err.Error(), `"REDACTED"`)
+}
+
+func (e redactedError) Unwrap() error { return e.err }
 
 // writeTimedConn records when its most recent Write returned, counting only
 // writes that started before the first response byte. For a bodyless GET the

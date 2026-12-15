@@ -171,7 +171,11 @@ type MutableAutoSelectOutboundOptions struct {
 
 	// DemoteOnlySelectedTag restricts data-plane stall, reset, and no-response
 	// attribution to the tag currently selected for TCP or UDP. Default
-	// true; set false to count failures from every wrapped conn.
+	// true; set false to count failures from every wrapped conn. Even when
+	// true, failures on a conn sent through another tag as a failover or a
+	// trial count against that tag, and an unanswered UDP exchange through
+	// another tag counts toward its failure streak, though not its failure
+	// window, so silence on two destinations soft-demotes it on UDP.
 	DemoteOnlySelectedTag *bool `json:"demote_only_selected_tag,omitempty"`
 
 	// ProbeConcurrency caps concurrent probes of ordinary members across the

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/getlantern/lantern-box/adapter"
+	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 	A "github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
@@ -52,10 +53,10 @@ func TestSchedulerSharedOwnershipAndConfirmation(t *testing.T) {
 			return nil, errors.New("failed confirmation")
 		}
 		recordSuccess(s, "b", 100)
-		s.stickyTag.tcp.Store("a")
+		s.selections[ledger.TCP].tag.Store("a")
 		requestTestProbes(s, []string{"a"}, probeForced)
 		synctest.Wait()
-		s.requestFailureConfirmation("a", "b", s.networkGeneration.Load())
+		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "b")
 		s.CheckOutbounds()
 		synctest.Wait()
 		require.EqualValues(t, 1, dials.Load())
@@ -87,8 +88,8 @@ func TestSchedulerConfirmationBypassesConcurrencyLimit(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, "a", <-started)
 		requestTestProbes(s, []string{"b"}, probeIfStale)
-		s.stickyTag.tcp.Store("c")
-		s.requestFailureConfirmation("c", "", s.networkGeneration.Load())
+		s.selections[ledger.TCP].tag.Store("c")
+		s.requestFailureConfirmation(s.originAt("c", s.networkGeneration.Load()), "")
 		synctest.Wait()
 		require.Equal(t, "c", <-started)
 		require.Empty(t, started)
@@ -117,8 +118,8 @@ func TestSchedulerCanceledObjectRemainsBusyAcrossFlaps(t *testing.T) {
 		synctest.Wait()
 		for range 4 {
 			s.InterfaceUpdated(context.Background())
-			s.stickyTag.tcp.Store("a")
-			s.requestFailureConfirmation("a", "", s.networkGeneration.Load())
+			s.selections[ledger.TCP].tag.Store("a")
+			s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
 			s.CheckOutbounds()
 			synctest.Wait()
 			require.EqualValues(t, 1, dials.Load())
@@ -149,14 +150,14 @@ func TestSchedulerRemoveReaddSameObject(t *testing.T) {
 		}
 		s.CheckOutbounds()
 		synctest.Wait()
-		old := s.probeMembers["a"].membershipID
+		old := s.members["a"].membershipID
 		_, err := s.Remove("a")
 		require.NoError(t, err)
 		_, err = s.Add("a")
 		require.NoError(t, err)
 		synctest.Wait()
 		require.EqualValues(t, 1, dials.Load())
-		require.NotEqual(t, old, s.probeMembers["a"].membershipID)
+		require.NotEqual(t, old, s.members["a"].membershipID)
 		close(release)
 		synctest.Wait()
 		require.EqualValues(t, 2, dials.Load())
@@ -188,7 +189,7 @@ func TestSchedulerURLChangeRejectsOldOutcome(t *testing.T) {
 		require.EqualValues(t, 2, dials.Load())
 		close(second)
 		synctest.Wait()
-		require.Equal(t, "http://new.test/", s.probeMembers["a"].outcome.url)
+		require.Equal(t, "http://new.test/", s.members["a"].outcome.url)
 	})
 }
 
@@ -216,7 +217,7 @@ func TestSchedulerPauseCancelsAndWakeDispatches(t *testing.T) {
 		pm.NetworkWake()
 		synctest.Wait()
 		require.EqualValues(t, 2, dials.Load())
-		require.NotNil(t, s.probeMembers["a"].outcome)
+		require.NotNil(t, s.members["a"].outcome)
 		require.NoError(t, s.Close())
 		pm.NetworkPause()
 		pm.NetworkWake()
@@ -247,14 +248,14 @@ func TestSchedulerWatchdogReleasesSlotButKeepsObject(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "b", selected.Tag())
 		require.False(t, s.eligibleReplacementLocked(time.Now(), "a"))
-		require.NotNil(t, s.probeMembers["b"].outcome)
+		require.NotNil(t, s.members["b"].outcome)
 		s.CheckOutbounds()
 		synctest.Wait()
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need, "a fresh failure satisfies a stale-only request")
+		require.Equal(t, probeNotNeeded, s.members["a"].need, "a fresh failure satisfies a stale-only request")
 		time.Sleep(probeFreshnessWindow)
 		s.CheckOutbounds()
 		synctest.Wait()
-		require.Equal(t, probeIfStale, s.probeMembers["a"].need)
+		require.Equal(t, probeIfStale, s.members["a"].need)
 		require.EqualValues(t, 1, dials.Load())
 		close(release)
 		synctest.Wait()
@@ -310,7 +311,7 @@ func TestSchedulerURLTestPartialResultsDoNotCancelWork(t *testing.T) {
 		require.False(t, canceled.Load())
 		close(release)
 		synctest.Wait()
-		require.NotNil(t, s.probeMembers["b"].outcome)
+		require.NotNil(t, s.members["b"].outcome)
 	})
 }
 
@@ -421,7 +422,7 @@ func TestSchedulerLastResortSurvivesNetworkChange(t *testing.T) {
 		require.EqualValues(t, 1, dials.Load())
 		close(release)
 		synctest.Wait()
-		require.True(t, s.probeMembers["ub"].outcome.success)
+		require.True(t, s.members["ub"].outcome.success)
 		require.Positive(t, s.history.Load("ub").LastSuccessDelayMs)
 		s.access.Lock()
 		eligible := s.eligibleReplacementLocked(time.Now(), "ub")
@@ -518,7 +519,7 @@ func TestSchedulerChecksPauseBeforeCallback(t *testing.T) {
 		close(release)
 		synctest.Wait()
 		require.Nil(t, s.history.Load("a"))
-		require.Equal(t, probeIfStale, s.probeMembers["a"].need)
+		require.Equal(t, probeIfStale, s.members["a"].need)
 		pm.networkPaused.Store(false)
 		s.onProbePause(pause.EventNetworkWake)
 		synctest.Wait()
@@ -564,7 +565,7 @@ func TestSchedulerURLTestBeforeStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newSchedulerTest(t, "a")
 		s.outboundMgr = &mockOutboundManager{outbounds: map[string]A.Outbound{"a": obs["a"]}}
-		s.members.Delete("a")
+		delete(s.members, "a")
 		result, err := s.URLTest(t.Context())
 		require.NoError(t, err)
 		require.Contains(t, result, "a")
@@ -579,10 +580,10 @@ func TestSchedulerFilteredNeedDoesNotWeakenForcedNeed(t *testing.T) {
 		pm.NetworkPause()
 		requestTestProbes(s, nil, probeForced)
 		requestTestProbes(s, nil, probeIfStale)
-		require.Equal(t, probeForced, s.probeMembers["a"].need)
+		require.Equal(t, probeForced, s.members["a"].need)
 		pm.NetworkWake()
 		synctest.Wait()
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+		require.Equal(t, probeNotNeeded, s.members["a"].need)
 	})
 }
 
@@ -705,7 +706,7 @@ func TestSchedulerWatchdogDoesNotRetryAfterIdle(t *testing.T) {
 		require.EqualValues(t, 1, dials.Load())
 		require.EqualValues(t, 1, s.history.Load("a").ConsecutiveFailures)
 		require.Empty(t, s.inFlightProbes)
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+		require.Equal(t, probeNotNeeded, s.members["a"].need)
 	})
 }
 
@@ -727,7 +728,7 @@ func TestSchedulerWatchdogPendingRequestsCoalesce(t *testing.T) {
 		synctest.Wait()
 		time.Sleep(bound)
 		synctest.Wait()
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+		require.Equal(t, probeNotNeeded, s.members["a"].need)
 		time.Sleep(probeFreshnessWindow)
 		for range 10 {
 			s.CheckOutbounds()
@@ -762,19 +763,19 @@ func TestSchedulerWatchdogPreservesNewerConfirmation(t *testing.T) {
 			return nil, errors.New("confirmation failed")
 		}
 		recordSuccess(s, "b", 100)
-		s.stickyTag.tcp.Store("a")
+		s.selections[ledger.TCP].tag.Store("a")
 		requestTestProbes(s, []string{"a"}, probeForced)
 		synctest.Wait()
-		s.requestFailureConfirmation("a", "b", s.networkGeneration.Load())
+		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "b")
 		time.Sleep(probeBound(behaviorFor(obs["a"].Type())))
 		synctest.Wait()
 		require.Equal(t, "a", s.Now())
-		require.Equal(t, probeForced, s.probeMembers["a"].need)
+		require.Equal(t, probeForced, s.members["a"].need)
 		close(release)
 		synctest.Wait()
-		require.EqualValues(t, 2, dials.Load())
+		require.EqualValues(t, 3, dials.Load(), "the confirmation, then one more after it failed")
 		require.Equal(t, "b", s.Now())
-		require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+		require.Equal(t, probeNotNeeded, s.members["a"].need)
 	})
 }
 
@@ -801,7 +802,7 @@ func TestSchedulerWatchdogPreservesChangedScope(t *testing.T) {
 				}
 				time.Sleep(probeBound(behaviorFor(obs["a"].Type())))
 				synctest.Wait()
-				require.Equal(t, probeForced, s.probeMembers["a"].need)
+				require.Equal(t, probeForced, s.members["a"].need)
 				require.EqualValues(t, 1, dials.Load())
 				if snapshot := s.history.Load("a"); snapshot != nil {
 					require.Zero(t, snapshot.ConsecutiveFailures)
@@ -809,8 +810,8 @@ func TestSchedulerWatchdogPreservesChangedScope(t *testing.T) {
 				close(release)
 				synctest.Wait()
 				require.EqualValues(t, 2, dials.Load())
-				require.True(t, s.probeMembers["a"].outcome.success)
-				require.Equal(t, probeNotNeeded, s.probeMembers["a"].need)
+				require.True(t, s.members["a"].outcome.success)
+				require.Equal(t, probeNotNeeded, s.members["a"].need)
 			})
 		})
 	}
@@ -827,17 +828,17 @@ func TestSchedulerRepeatedConfirmationKeepsBoundary(t *testing.T) {
 			return nil, errors.New("confirmation failed")
 		}
 		recordSuccess(s, "b", 100)
-		s.stickyTag.tcp.Store("a")
+		s.selections[ledger.TCP].tag.Store("a")
 		generation := s.networkGeneration.Load()
-		s.requestFailureConfirmation("a", "b", generation)
+		s.requestFailureConfirmation(s.originAt("a", generation), "b")
 		synctest.Wait()
 		for range 5 {
-			s.requestFailureConfirmation("a", "", generation)
+			s.requestFailureConfirmation(s.originAt("a", generation), "")
 		}
 		synctest.Wait()
 		close(release)
 		synctest.Wait()
-		require.EqualValues(t, 1, dials.Load())
+		require.EqualValues(t, 2, dials.Load(), "repeated requests share the running confirmation; its failure is confirmed once more")
 		require.Equal(t, "b", s.Now(), "the running confirmation still satisfies repeated requests")
 	})
 }
@@ -854,20 +855,31 @@ func TestSchedulerRepeatedConfirmationReplacement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, obs := newSchedulerTest(t, "a", "b", "c", "d")
-				release := make(chan struct{})
+				release, second := make(chan struct{}), make(chan struct{})
+				var aDials atomic.Int32
 				obs["a"].dial = func(context.Context) (net.Conn, error) {
-					<-release
+					if aDials.Add(1) == 1 {
+						<-release
+					} else {
+						<-second
+					}
 					return nil, errors.New("confirmation failed")
 				}
 				recordSuccess(s, "b", 100)
 				recordSuccess(s, "c", 200)
 				recordSuccess(s, "d", 300)
-				s.stickyTag.tcp.Store("a")
+				s.selections[ledger.TCP].tag.Store("a")
 				generation := s.networkGeneration.Load()
-				s.requestFailureConfirmation("a", tc.first, generation)
+				s.requestFailureConfirmation(s.originAt("a", generation), tc.first)
 				synctest.Wait()
-				s.requestFailureConfirmation("a", tc.repeat, generation)
+				s.requestFailureConfirmation(s.originAt("a", generation), tc.repeat)
 				close(release)
+				synctest.Wait()
+				// The named replacement carries the fallback's traffic between
+				// the strikes.
+				time.Sleep(time.Second)
+				s.noteUserResponse(s.originAt(tc.want, generation), "tcp", "", time.Now(), time.Now())
+				close(second)
 				synctest.Wait()
 				require.Equal(t, tc.want, s.Now())
 			})
@@ -910,10 +922,10 @@ func TestSchedulerInterfaceUpdatedRejectsStaleUserFailure(t *testing.T) {
 	s.hydrateHistoryLocked("a")
 	s.access.Unlock()
 	generation := s.networkGeneration.Load()
-	require.True(t, s.recordUserFailure("a", adapter.UserFailureStall, generation))
+	require.True(t, s.recordUserFailure(s.originAt("a", generation), adapter.UserFailureStall, time.Time{}, "tcp", nil))
 	s.InterfaceUpdated(context.Background())
 	require.NotEqual(t, generation, s.networkGeneration.Load())
-	require.False(t, s.recordUserFailure("a", adapter.UserFailureReset, generation))
+	require.False(t, s.recordUserFailure(s.originAt("a", generation), adapter.UserFailureReset, time.Time{}, "tcp", nil))
 	require.Contains(t, s.histories, "a")
 	snapshot := s.history.Load("a")
 	require.EqualValues(t, 12, snapshot.LastSuccessDelayMs)
@@ -923,8 +935,8 @@ func TestSchedulerInterfaceUpdatedRejectsStaleUserFailure(t *testing.T) {
 func TestSchedulerInterfaceUpdatedPreservesSelection(t *testing.T) {
 	s, _ := newTestMUR(t, "a")
 	generation := s.networkGeneration.Load()
-	s.stickyTag.tcp.Store("a")
-	s.stickyTag.udp.Store("a")
+	s.selections[ledger.TCP].tag.Store("a")
+	s.selections[ledger.UDP].tag.Store("a")
 	at := time.Now()
 	s.lastConfirmedFailureSwitch.at = at
 	s.lastConfirmedFailureSwitch.selectedTag = "a"
@@ -932,8 +944,8 @@ func TestSchedulerInterfaceUpdatedPreservesSelection(t *testing.T) {
 	s.exhaustionCh <- struct{}{}
 	s.InterfaceUpdated(context.Background())
 	require.NotEqual(t, generation, s.networkGeneration.Load())
-	require.Equal(t, "a", loadString(&s.stickyTag.tcp))
-	require.Equal(t, "a", loadString(&s.stickyTag.udp))
+	require.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag))
+	require.Equal(t, "a", loadString(&s.selections[ledger.UDP].tag))
 	require.Equal(t, at, s.lastConfirmedFailureSwitch.at)
 	require.Equal(t, "a", s.lastConfirmedFailureSwitch.selectedTag)
 	require.Zero(t, s.lastLadderAt.Load())
@@ -965,7 +977,7 @@ func TestSchedulerLastResortReachabilityNeedsFreshSuccess(t *testing.T) {
 				}
 				s.CheckOutbounds()
 				synctest.Wait()
-				require.True(t, s.probeMembers["ub"].outcome.success)
+				require.True(t, s.members["ub"].outcome.success)
 				time.Sleep(tt.age)
 				s.runProbeCycle()
 				synctest.Wait()
@@ -1006,7 +1018,7 @@ func TestSchedulerLastResortURLChangeRejectsOldOutcome(t *testing.T) {
 		require.EqualValues(t, 2, dials.Load())
 		close(second)
 		synctest.Wait()
-		require.Equal(t, "http://new.test/", s.probeMembers["ub"].outcome.url)
+		require.Equal(t, "http://new.test/", s.members["ub"].outcome.url)
 		require.Positive(t, s.history.Load("ub").LastSuccessDelayMs)
 	})
 }
@@ -1069,7 +1081,7 @@ func TestSchedulerCycleCountsFreshFailureWithoutReprobing(t *testing.T) {
 		}
 		s.CheckOutbounds()
 		synctest.Wait()
-		require.False(t, s.probeMembers["a"].outcome.success)
+		require.False(t, s.members["a"].outcome.success)
 		s.runProbeCycle()
 		synctest.Wait()
 		require.EqualValues(t, 1, dials.Load())
@@ -1085,7 +1097,7 @@ func TestSchedulerHardDemotedLastResortDoesNotSuppressExhaustion(t *testing.T) {
 		obs["ub"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
 		s.CheckOutbounds()
 		synctest.Wait()
-		require.True(t, s.probeMembers["ub"].outcome.success)
+		require.True(t, s.members["ub"].outcome.success)
 
 		s.runProbeCycle()
 		require.False(t, exhausted(s), "a fresh last-resort success keeps the group reachable")

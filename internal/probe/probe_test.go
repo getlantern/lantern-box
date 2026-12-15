@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -119,6 +122,47 @@ func TestRun_UnusableInputNeverDials(t *testing.T) {
 	}
 }
 
+func TestRun_UnusableURLErrorHoldsNoCredentials(t *testing.T) {
+	for _, probeURL := range []string{
+		"https://probe.test/%zz?token=secret",
+		"https:///x?token=secret",
+		"https://user:secret#x@probe.test/",
+		"https://user:secret/x@probe.test/",
+	} {
+		_, err := Run(context.Background(), &stubOutbound{}, probeURL, time.Second)
+		require.ErrorIs(t, err, ErrUnusableInput)
+		assert.NotContains(t, err.Error(), "secret", probeURL)
+	}
+}
+
+func TestRun_MalformedRedirectErrorHoldsNoCredentials(t *testing.T) {
+	for _, location := range []string{
+		"/next/%zz?token=secret",
+		"/next/%zz?a='b'&token=secret",
+		`/next/%zz?a="b"&token=secret`,
+		"/next/%zz?a=b c&token=secret",
+		"http://user:pa'secret@probe.test/%zz",
+		"http://user:pa@secret@probe.test/%zz",
+		"http://user:secret#x@probe.test/",
+		"http://user:secret/x@probe.test/",
+		"http://probe.test:bad?email=x@y&token=secret",
+		"/next/%zz?token=secret&return=https://example.com",
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusFound)
+		}))
+		var conns []*trackedConn
+		out := &stubOutbound{dial: dialerFor(strings.TrimPrefix(srv.URL, "http://"), &conns)}
+
+		_, err := Run(context.Background(), out, srv.URL+"/?token=secret", time.Second)
+
+		require.Error(t, err, location)
+		assert.NotContains(t, err.Error(), "secret", location)
+		srv.Close()
+	}
+}
+
 func TestRun_DialFailureWrapsTheOutboundsError(t *testing.T) {
 	denied := errors.New("dial denied")
 	out := &stubOutbound{dial: func(context.Context) (net.Conn, error) {
@@ -130,6 +174,18 @@ func TestRun_DialFailureWrapsTheOutboundsError(t *testing.T) {
 	assert.ErrorIs(t, err, denied)
 	assert.NotErrorIs(t, err, ErrUnusableInput, "the dial happened; it failed")
 	assert.Zero(t, delay)
+}
+
+func TestRun_DialFailureHoldsNoOutboundURLCredentials(t *testing.T) {
+	out := &stubOutbound{dial: func(context.Context) (net.Conn, error) {
+		return nil, fmt.Errorf("socks handshake: %w", &url.Error{Op: "Post", URL: "https://front.test/?token=secret", Err: io.EOF})
+	}}
+
+	_, err := Run(context.Background(), out, "http://probe.test/", time.Second)
+
+	require.ErrorIs(t, err, io.EOF)
+	assert.NotContains(t, err.Error(), "secret")
+	assert.Contains(t, err.Error(), "socks handshake", "the outbound's own context stays")
 }
 
 func TestRun_TimeoutBoundsTheAttempt(t *testing.T) {

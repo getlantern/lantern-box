@@ -84,7 +84,7 @@ func TestSchedulerUsesTheProbeTimeoutHint(t *testing.T) {
 					}
 				}
 				hinted := hintedOutbound{obs["hinted"], 5 * time.Second}
-				s.members.Store("hinted", hinted)
+				s.members["hinted"].outbound = hinted
 				start := time.Now()
 				requestTestProbes(s, []string{"hinted", "plain"}, probeForced)
 				synctest.Wait()
