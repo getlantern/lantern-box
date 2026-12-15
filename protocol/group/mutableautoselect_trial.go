@@ -209,14 +209,15 @@ func (s *MutableAutoSelect) noteSelectionSetup(origin connOrigin, network string
 // noteFailover reports whether alt's membership still holds, so a conn on
 // network set up through it, failing over from the selection's origin,
 // serves. For TCP it also confirms origin's member, with alt's as the
-// replacement, if origin's membership still holds too.
+// replacement, if origin's membership still holds too and its setup began in
+// the current era.
 func (s *MutableAutoSelect) noteFailover(origin, alt connOrigin, network string) bool {
 	s.access.Lock()
 	defer s.access.Unlock()
 	if !s.originCurrentLocked(alt) {
 		return false
 	}
-	if network == N.NetworkTCP && s.originCurrentLocked(origin) {
+	if network == N.NetworkTCP && s.confirmableLocked(origin) {
 		s.requestFailureConfirmationLocked(origin.out.Tag(), alt.out.Tag(), origin.generation)
 	}
 	return true

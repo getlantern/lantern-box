@@ -3,6 +3,7 @@ package group
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service/pause"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -553,4 +555,62 @@ func TestConfirmation_NoSwitchToASoftMemberPastRetention(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, "a", loadString(&s.selections[ledger.TCP].tag), "applyStickiness would release c past retention at once")
 	})
+}
+
+// TestConfirmation_SetupBegunBeforeAPauseConfirmsNothing covers each
+// confirmation a setup itself requests: one begun before a pause says nothing
+// of the selection after the wake, while the same setup with no pause
+// confirms it.
+func TestConfirmation_SetupBegunBeforeAPauseConfirmsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// answer ends a's setup after setupFor.
+		setupFor time.Duration
+		answer   func() (net.Conn, error)
+	}{
+		{"failover", 1200 * time.Millisecond, func() (net.Conn, error) { return nil, errors.New("dial timeout") }},
+		{"destination failure", 1200 * time.Millisecond, func() (net.Conn, error) {
+			return nil, errors.New("remote error: open connection to example.com:443: refused")
+		}},
+		{"slow setup", 2 * time.Second, func() (net.Conn, error) { return probeResponderConn(), nil }},
+	} {
+		for _, paused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/paused=%v", tc.name, paused), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, obs := newConfirmationTestMUR(t, "a", "b")
+					// Past probeFreshnessWindow, so a's earlier pass doesn't
+					// excuse a destination failure.
+					time.Sleep(probeFreshnessWindow + time.Second)
+					var aProbes atomic.Int32
+					obs["a"].dialTo = func(ctx context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+						if dest.Fqdn == "probe.test" {
+							aProbes.Add(1)
+							return probeResponderConn(), nil
+						}
+						select {
+						case <-time.After(tc.setupFor):
+							return tc.answer()
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					}
+					obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+					if paused {
+						time.AfterFunc(400*time.Millisecond, func() { s.onProbePause(pause.EventDevicePaused) })
+						time.AfterFunc(800*time.Millisecond, func() { s.onProbePause(pause.EventDeviceWake) })
+					}
+					conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{Fqdn: "example.com", Port: 443})
+					if err == nil {
+						conn.Close()
+					}
+					synctest.Wait()
+					if paused {
+						assert.Zero(t, aProbes.Load(), "a setup begun before the pause requests no confirmation")
+					} else {
+						assert.NotZero(t, aProbes.Load(), "the same setup with no pause confirms a")
+					}
+				})
+			})
+		}
+	}
 }

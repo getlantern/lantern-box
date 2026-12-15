@@ -213,9 +213,10 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		trial, ok = s.takeTrial(network)
 	}
 	// trialFailed is the member whose trial failed in this setup, if one did,
-	// with trialErr.
+	// with trialErr, its setup begun at trialStarted.
 	var trialFailed string
 	var trialErr error
+	var trialStarted time.Time
 	if ok {
 		// Deliberately fixed and not the member's probe timeout or override:
 		// the caller's dial waits on the trial, and against a dead member the
@@ -246,7 +247,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 			conn.Close()
 			release()
 		default:
-			trialFailed, trialErr = trial.out.Tag(), err
+			trialFailed, trialErr, trialStarted = trial.out.Tag(), err, trialDialed
 			s.logger.ErrorContext(ctx, err)
 			// A caller giving up says nothing about the member on trial.
 			if ctx.Err() == nil && !destinationFailed(err) {
@@ -281,6 +282,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		if destinationFailed(trialErr) || noNetwork(trialErr) {
 			return none, trialErr
 		}
+		origin.setupStarted = trialStarted
 		err = trialErr
 	} else {
 		origin.setupStarted = dialed

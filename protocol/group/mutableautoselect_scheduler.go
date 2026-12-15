@@ -724,7 +724,7 @@ func (s *MutableAutoSelect) URLTest(ctx context.Context) (map[string]uint16, err
 func (s *MutableAutoSelect) requestEarlyConfirmation(origin connOrigin) {
 	s.access.Lock()
 	defer s.access.Unlock()
-	if !s.originCurrentLocked(origin) {
+	if !s.confirmableLocked(origin) {
 		return
 	}
 	tag := origin.out.Tag()
@@ -799,9 +799,16 @@ func (s *MutableAutoSelect) confirmDestinationFailure(origin connOrigin) {
 	s.access.Lock()
 	defer s.access.Unlock()
 	tag := origin.out.Tag()
-	if s.originCurrentLocked(origin) && !s.passedSinceLocked(tag, time.Now().Add(-probeFreshnessWindow)) {
+	if s.confirmableLocked(origin) && !s.passedSinceLocked(tag, time.Now().Add(-probeFreshnessWindow)) {
 		s.requestFailureConfirmationLocked(tag, "", origin.generation)
 	}
+}
+
+// confirmableLocked reports whether origin's member is current and its setup
+// began in the current era: like a failure begun before the latest pause, wake
+// or network change, a setup begun then says nothing of the member since.
+func (s *MutableAutoSelect) confirmableLocked(origin connOrigin) bool {
+	return s.originCurrentLocked(origin) && s.inEraLocked(origin.setupStarted)
 }
 
 // requestFailureConfirmation confirms origin's member, the TCP selection, with

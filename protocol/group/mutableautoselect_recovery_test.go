@@ -5169,13 +5169,21 @@ func TestTrial_TimedOutMemberIsNotDialedAgainAsThePrimary(t *testing.T) {
 		// streak soft-demotes the selection with resets instead of a probe
 		// passing, leaving b the only clean member.
 		streak bool
+		// pausedFirst starts a new era before any of it, so b's skipped
+		// setup is judged against it.
+		pausedFirst bool
 	}{
-		{"same tier", false},
-		{"only clean member", true},
+		{"same tier", false, false},
+		{"only clean member", true, false},
+		{"same tier after a pause", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, obs := newConfirmationTestMUR(t, "a", "b")
+				if tc.pausedFirst {
+					s.onProbePause(pause.EventDevicePaused)
+					s.onProbePause(pause.EventDeviceWake)
+				}
 				var aDials, bDials atomic.Int32
 				obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
 					if dest.Fqdn == "probe.test" {
@@ -5217,6 +5225,10 @@ func TestTrial_TimedOutMemberIsNotDialedAgainAsThePrimary(t *testing.T) {
 				assert.Equal(t, trialSetupTimeout, time.Since(start), "the request falls through to a once b's trial times out")
 				assert.EqualValues(t, 1, bDials.Load(), "b's setup timed out as a trial, so it isn't dialed again")
 				synctest.Wait()
+				s.access.Lock()
+				confirmed := s.members["b"].confirmSequence
+				s.access.Unlock()
+				assert.NotZero(t, confirmed, "b, picked and failed over from, is confirmed")
 			})
 		})
 	}
