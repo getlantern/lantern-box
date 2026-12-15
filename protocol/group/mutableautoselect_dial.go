@@ -234,6 +234,11 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		trial.setupStarted = trialDialed
 		conn, release, err := dialTrial(ctx, limit, func(ctx context.Context) (C, error) { return k.dial(ctx, trial.out) })
 		switch {
+		case err == nil && s.isClosed():
+			// Close removes no members, so the trial is still current.
+			conn.Close()
+			release()
+			return none, net.ErrClosed
 		case err == nil && s.originCurrent(trial):
 			return k.wrap(conn, trial, release), nil
 		case err == nil:
@@ -353,6 +358,10 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		altOrigin.setupStarted = dialed
 		conn, err = k.dial(ctx, altOrigin.out)
 		if err == nil {
+			if s.isClosed() {
+				conn.Close()
+				return none, net.ErrClosed
+			}
 			if s.noteFailover(origin, altOrigin, network) {
 				return k.wrap(conn, altOrigin, nil), nil
 			}

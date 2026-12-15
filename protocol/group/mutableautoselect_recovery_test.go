@@ -5095,6 +5095,74 @@ func TestTrial_TimingOutAfterCloseDialsNoSelection(t *testing.T) {
 	})
 }
 
+func TestTrial_SucceedingAfterCloseReturnsNoConn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn == "probe.test" {
+				return nil, errors.New("probe endpoint down")
+			}
+			return probeResponderConn(), nil
+		}
+		closed := make(chan struct{})
+		late := &closeCountConn{Conn: probeResponderConn()}
+		obs["b"].dial = func(ctx context.Context) (net.Conn, error) {
+			select {
+			case <-closed:
+				return late, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		generation := s.networkGeneration.Load()
+		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		require.NoError(t, err)
+		conn.Close()
+		seedProbe(s, "a", false, 0)
+		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
+		time.Sleep(3 * time.Second)
+		time.AfterFunc(time.Second, func() {
+			s.Close()
+			close(closed)
+		})
+		conn, err = s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		assert.ErrorIs(t, err, net.ErrClosed)
+		assert.Nil(t, conn)
+		assert.EqualValues(t, 1, late.closes.Load(), "the trial's conn, set up after Close, is closed")
+		// closeCountConn only counts; its responder waits on the real close.
+		late.Conn.Close()
+	})
+}
+
+func TestDial_FailoverSucceedingAfterCloseReturnsNoConn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		obs["a"].dial = func(context.Context) (net.Conn, error) {
+			return nil, errors.New("dial timeout")
+		}
+		closed := make(chan struct{})
+		late := &closeCountConn{Conn: probeResponderConn()}
+		obs["b"].dial = func(ctx context.Context) (net.Conn, error) {
+			select {
+			case <-closed:
+				return late, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		time.AfterFunc(time.Second, func() {
+			s.Close()
+			close(closed)
+		})
+		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		assert.ErrorIs(t, err, net.ErrClosed)
+		assert.Nil(t, conn)
+		assert.EqualValues(t, 1, late.closes.Load(), "the alternate's conn, set up after Close, is closed")
+		// closeCountConn only counts; its responder waits on the real close.
+		late.Conn.Close()
+	})
+}
+
 func TestTrial_TimedOutMemberIsNotDialedAgainAsThePrimary(t *testing.T) {
 	for _, tc := range []struct {
 		name string
