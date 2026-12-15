@@ -217,10 +217,17 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	var trialFailed string
 	var trialErr error
 	if ok {
+		// Deliberately fixed and not the member's probe timeout or override:
+		// the caller's dial waits on the trial, and against a dead member the
+		// selection must still fit in an app's 5s connect timeout.
+		// Do Not Change to use the member's probe timeout or override.
 		limit := trialSetupTimeout
 		if beh := behaviorFor(trial.out.Type()); beh.lastResort {
 			// Trialed only once no regular member is healthy, so its slow
-			// setup holds up no one a regular member could serve.
+			// setup holds up no one a regular member could serve. Its
+			// built-in timeout, not an override: an override tunes a type
+			// whose outbounds can differ in configuration, and there is
+			// only ever one last resort.
 			limit = beh.probeTimeout
 		}
 		trialDialed := time.Now()

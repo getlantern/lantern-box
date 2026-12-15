@@ -91,8 +91,10 @@ const defaultProbeTimeout = 3000 * time.Millisecond
 // its protocol's probe timeout or an override: the setup is only the dial, a
 // fraction of the round trip a probe fits in defaultProbeTimeout. A first
 // dial that must also discover how to connect, as Outline's strategy search
-// does, can outlast it and fail that one trial.
-const trialSetupTimeout = defaultProbeTimeout
+// does, can outlast it and fail that one trial. It must stay short enough that
+// a dead trial member leaves the selection about 2s of an app's 5s connect
+// timeout.
+const trialSetupTimeout = 3000 * time.Millisecond
 
 // Probe timeout overrides outside these bounds are ignored: shorter fails a
 // healthy member before a handshake can finish, longer holds up a probe wave.
