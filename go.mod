@@ -4,7 +4,7 @@ go 1.26.10
 
 // replace github.com/sagernet/sing => github.com/getlantern/sing v0.7.18-lantern
 
-replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.7
+replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.8
 
 // v1.8.7 plus Config.ECHOuterServerName, which sing-box-minimal's uTLS client
 // sets for ech.outer_server_name.
@@ -12,8 +12,9 @@ replace github.com/metacubex/utls => github.com/getlantern/utls-metacubex v1.8.7
 
 // v0.2.8 plus pooled shadowaead chunk buffers (upstream holds two ~64 KB
 // buffers per ss2022 connection for its whole life, even while idle), merged
-// with upstream's input-validation fixes and full-header checks on UDP.
-replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.4
+// with upstream's input-validation fixes and full-header checks on UDP,
+// batched ss2022 UDP replies, and a locked per-session XChaCha20 nonce reader.
+replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.6
 
 // v0.7.1 plus a server-side hysteria2 session idle timeout: clients' QUIC
 // keep-alives otherwise hold every connection open until the client exits.
@@ -75,6 +76,7 @@ require (
 	github.com/sagernet/sing v0.9.7-0.20261125120603-879f83111cc3
 	github.com/sagernet/sing-box v1.14.2
 	github.com/sagernet/sing-quic v0.7.1-0.20260924092235-6a3a24d65b99
+	github.com/sagernet/sing-shadowsocks v0.2.8
 	github.com/sagernet/sing-tun v0.9.6-0.20260924001923-ddaa4ca25e3b
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.0.10
@@ -330,7 +332,6 @@ require (
 	github.com/sagernet/sing-mux v0.3.8 // indirect
 	github.com/sagernet/sing-openconnect v0.0.0-20260810065514-53aa8058f8df // indirect
 	github.com/sagernet/sing-openvpn v0.0.0-20260729104525-103eb5fe5eb6 // indirect
-	github.com/sagernet/sing-shadowsocks v0.2.8 // indirect
 	github.com/sagernet/sing-shadowsocks2 v0.2.1 // indirect
 	github.com/sagernet/sing-shadowtls v0.2.1 // indirect
 	github.com/sagernet/sing-snell v0.0.0-20260829071736-20f2eaec77c3 // indirect
@@ -409,11 +410,13 @@ require (
 	zombiezen.com/go/sqlite v0.13.1 // indirect
 )
 
-// sing at upstream 879f831 plus UDP batching for UoT (batch writes through
-// uot and the timeout wrappers, recvmmsg reads through ExtendedPacketConn;
-// getlantern/sing lantern/uot-batch). Later sing changes the
+// sing at upstream 879f831 plus UDP batching for UoT and shadowsocks 2022
+// (batch reads and writes through uot, the session-keyed udpnat and the
+// timeout wrappers, recvmmsg/sendmmsg through ExtendedPacketConn), and a
+// udpnat that drops rather than blocks on a full session queue;
+// getlantern/sing lantern/uot-batch. Later sing changes the
 // HTTP handler API sing-box-minimal 1.14.2 uses.
-replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.7
+replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.9
 
 // v0.1.2 plus getlantern/yamux#1: a stream's unread data sits in pooled
 // chunks freed as they drain, rather than a buffer that grew to twice the
