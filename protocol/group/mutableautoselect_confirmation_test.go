@@ -58,6 +58,10 @@ func TestDialContext_FailedConfirmationSwitchesToFallback(t *testing.T) {
 
 		assert.Equal(t, "b", loadString(&s.selections[ledger.TCP].tag), "a failed confirmation twice, so b serves subsequent dials")
 		assert.EqualValues(t, 3, aDials.Load(), "the failed dial plus two confirmation probes")
+		s.access.Lock()
+		departed := s.evidenceLocked().Departed(s.memberEvidenceLocked("a"), ledger.TCP)
+		s.access.Unlock()
+		assert.True(t, departed, "a failed confirmation is a release for failing")
 
 		conn, err = s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
 		require.NoError(t, err)

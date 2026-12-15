@@ -195,6 +195,10 @@ type switchReason struct {
 	// released means the previous member was released for failing, so its
 	// stuck conns are closed.
 	released bool
+	// probesFailed means the release was confirmed by failed probes, so
+	// every TCP conn the member hasn't answered is doomed, however briefly
+	// it has waited.
+	probesFailed bool
 }
 
 // switchSelectionLocked makes next network's selection in place of prev and
@@ -221,6 +225,8 @@ func (s *MutableAutoSelect) switchSelectionLocked(network, prev, next string, wh
 	case !why.released:
 	case network == N.NetworkUDP:
 		s.closeStuckUDPLocked(prev, "", 0, true)
+	case why.probesFailed:
+		s.closeDoomedTCPLocked(prev, 0)
 	default:
 		s.closeDoomedTCPLocked(prev, earlyConfirmAfter)
 	}

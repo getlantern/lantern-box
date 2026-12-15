@@ -531,11 +531,9 @@ func (s *MutableAutoSelect) tryConfirmedFailureSwitchLocked(now time.Time, faile
 		}
 		return false
 	}
-	s.switchSelectionLocked(N.NetworkTCP, failedTag, replacementTag, switchReason{text: "failed confirmation"})
+	s.switchSelectionLocked(N.NetworkTCP, failedTag, replacementTag, switchReason{text: "failed confirmation", released: true, probesFailed: true})
 	h.startRecoveryGate(now)
 	s.lastConfirmedFailureSwitch.at, s.lastConfirmedFailureSwitch.selectedTag = now, replacementTag
-	// Its probes failed, so every conn it hasn't answered yet is doomed.
-	s.closeDoomedTCPLocked(failedTag, 0)
 	return true
 }
 
