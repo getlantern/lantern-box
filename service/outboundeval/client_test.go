@@ -21,7 +21,7 @@ import (
 )
 
 func TestAcquireReportsThatThereIsNothingToMeasure(t *testing.T) {
-	s := wiredService(t, func(w http.ResponseWriter, _ *http.Request) {
+	s := wiredRunner(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 
@@ -35,7 +35,7 @@ func TestAcquireCarriesTheBearerTokenAndRequest(t *testing.T) {
 		authorization string
 		request       AssignmentRequest
 	)
-	s := wiredService(t, func(w http.ResponseWriter, r *http.Request) {
+	s := wiredRunner(t, func(w http.ResponseWriter, r *http.Request) {
 		authorization = r.Header.Get("Authorization")
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		writeAssignment(t, w, serverAssignment())
@@ -54,7 +54,7 @@ func TestAcquireCarriesTheBearerTokenAndRequest(t *testing.T) {
 func TestAcquireDecodesAssignmentResponse(t *testing.T) {
 	body, err := os.ReadFile("testdata/assignment.json")
 	require.NoError(t, err)
-	s := wiredService(t, func(w http.ResponseWriter, _ *http.Request) {
+	s := wiredRunner(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, err := w.Write(body)
 		assert.NoError(t, err)
 	})
@@ -81,7 +81,7 @@ func TestAcquireDecodesAssignmentResponse(t *testing.T) {
 }
 
 func TestAcquireDecodesTheTargets(t *testing.T) {
-	s := wiredService(t, func(w http.ResponseWriter, _ *http.Request) {
+	s := wiredRunner(t, func(w http.ResponseWriter, _ *http.Request) {
 		_, err := w.Write([]byte(`{
 			"candidate_target":{"type":"outbound","options":{"type":"dual","tag":"candidate","server":"a"}},
 			"control_target":{"type":"endpoint","options":{"type":"dual","tag":"control","peer":"b"}}
@@ -109,7 +109,7 @@ func TestAcquireRefusesATargetItCannotDecode(t *testing.T) {
 		"array":        `{"candidate_target":[]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := wiredService(t, func(w http.ResponseWriter, _ *http.Request) {
+			s := wiredRunner(t, func(w http.ResponseWriter, _ *http.Request) {
 				_, err := w.Write([]byte(body))
 				assert.NoError(t, err)
 			})
@@ -124,7 +124,7 @@ func TestAcquireRefusesATargetItCannotDecode(t *testing.T) {
 
 func TestAttestOpensAFreshConnection(t *testing.T) {
 	var opened atomic.Int32
-	s := wiredService(t, func(w http.ResponseWriter, r *http.Request) {
+	s := wiredRunner(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/attestations" {
 			_ = json.NewEncoder(w).Encode(Attestation{Token: "attested"})
 			return
@@ -146,7 +146,7 @@ func TestAttestOpensAFreshConnection(t *testing.T) {
 
 func TestAttestCarriesNoBearerCredential(t *testing.T) {
 	var authorization string
-	s := wiredService(t, func(w http.ResponseWriter, r *http.Request) {
+	s := wiredRunner(t, func(w http.ResponseWriter, r *http.Request) {
 		authorization = r.Header.Get("Authorization")
 		_, err := w.Write([]byte(`{"attestation_token":"attestation","expires_at":"2026-09-17T12:15:00Z"}`))
 		assert.NoError(t, err)
@@ -170,7 +170,7 @@ func TestSubmitCarriesTheBearerTokenAndReport(t *testing.T) {
 			ObservedAt:        fixedNow,
 		}},
 	}
-	s := wiredService(t, func(w http.ResponseWriter, r *http.Request) {
+	s := wiredRunner(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer runner-token", r.Header.Get("Authorization"))
 		var payload map[string]json.RawMessage
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
@@ -198,7 +198,7 @@ func TestSubmitCarriesTheBearerTokenAndReport(t *testing.T) {
 func TestSubmitReportsHTTPFailures(t *testing.T) {
 	for _, status := range []int{http.StatusConflict, http.StatusUnauthorized, http.StatusInternalServerError} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			s := wiredService(t, func(w http.ResponseWriter, _ *http.Request) {
+			s := wiredRunner(t, func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(status)
 			})
 
@@ -257,7 +257,7 @@ func (s staticTransport) RoundTrip(request *http.Request) (*http.Response, error
 
 func clientAnswering(t *testing.T, response func() *http.Response) *apiClient {
 	t.Helper()
-	s := newTestService(t, testOptions())
+	s := newTestRunner(t, testOptions())
 	api := newAPIClient(s.ctx, nil, time.Now, s.options)
 	api.http.Transport = staticTransport{response: response}
 	return api

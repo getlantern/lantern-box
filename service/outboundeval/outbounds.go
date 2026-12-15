@@ -15,7 +15,7 @@ type createdTarget struct {
 	remove func(tag string) error
 }
 
-func (s *Service) measureAssignment(assignment Assignment) (Report, error) {
+func (s *runner) measureAssignment(assignment Assignment) (Report, error) {
 	now := s.timeService.TimeFunc()()
 	ctx, cancel := context.WithTimeout(s.ctx, assignment.ExpiresAt.Sub(now))
 	defer cancel()
@@ -25,7 +25,7 @@ func (s *Service) measureAssignment(assignment Assignment) (Report, error) {
 	}, assignment)
 }
 
-func (s *Service) createAssignmentOutbounds(ctx context.Context, assignment Assignment) (A.Outbound, A.Outbound, error) {
+func (s *runner) createAssignmentOutbounds(ctx context.Context, assignment Assignment) (A.Outbound, A.Outbound, error) {
 	s.assignmentMu.Lock()
 	defer s.assignmentMu.Unlock()
 	var targets [2]A.Outbound
@@ -48,7 +48,7 @@ func (s *Service) createAssignmentOutbounds(ctx context.Context, assignment Assi
 // createTargetLocked must be called with assignmentMu held. A target is
 // recorded for removal as soon as it exists, so one that is created but not
 // found is still torn down.
-func (s *Service) createTargetLocked(ctx context.Context, tag string, target *EvaluationTarget) (A.Outbound, error) {
+func (s *runner) createTargetLocked(ctx context.Context, tag string, target *EvaluationTarget) (A.Outbound, error) {
 	var (
 		out   A.Outbound
 		found bool
@@ -85,7 +85,7 @@ func (s *Service) createTargetLocked(ctx context.Context, tag string, target *Ev
 	return out, nil
 }
 
-func (s *Service) closeAssignmentOutbounds() error {
+func (s *runner) closeAssignmentOutbounds() error {
 	s.assignmentMu.Lock()
 	defer s.assignmentMu.Unlock()
 	var err error

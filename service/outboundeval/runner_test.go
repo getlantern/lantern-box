@@ -104,7 +104,7 @@ func reachableMeasure(context.Context, A.Outbound, string) Attempt {
 
 func TestRunCycleMeasuresAndSubmitsACompleteGrid(t *testing.T) {
 	api := newControlAPI()
-	s := wiredService(t, api.handler(t))
+	s := wiredRunner(t, api.handler(t))
 	s.measure = reachableMeasure
 
 	assert.NoError(t, s.runCycle())
@@ -172,14 +172,14 @@ func TestRunCycleAcquisitionKeys(t *testing.T) {
 			assert.Equal(t, requests[0], requests[1])
 		})
 	}
-	first, second := newTestService(t, testOptions()), newTestService(t, testOptions())
+	first, second := newTestRunner(t, testOptions()), newTestRunner(t, testOptions())
 	assert.NotEqual(t, first.requestKey, second.requestKey,
 		"separate services are separate acquisitions")
 }
 
 func TestRunCycleRefusesAnExpiryTheBoxsClockRejects(t *testing.T) {
 	api := newControlAPI()
-	s := wiredService(t, api.handler(t))
+	s := wiredRunner(t, api.handler(t))
 	s.timeService = fixedTime{at: time.Now().Add(time.Hour)}
 	s.measure = reachableMeasure
 
@@ -196,7 +196,7 @@ func TestRunCycleAcceptsAWindowLongerThanItNeeds(t *testing.T) {
 		assignment.Sample.WindowDurationSeconds = 120
 		return assignment
 	}
-	s := wiredService(t, api.handler(t))
+	s := wiredRunner(t, api.handler(t))
 	s.measure = reachableMeasure
 
 	require.NoError(t, s.runCycle())
@@ -243,7 +243,7 @@ func TestRunCycleMeasuresOnlyUntilTheAssignmentExpires(t *testing.T) {
 func TestRunCycleResubmitsAFinishedReport(t *testing.T) {
 	api := newControlAPI()
 	api.refuseSubmits = 1
-	s := wiredService(t, api.handler(t))
+	s := wiredRunner(t, api.handler(t))
 	s.measure = reachableMeasure
 
 	assert.NoError(t, s.runCycle())
@@ -347,7 +347,7 @@ func skipUnlessDirectoryPermissionsBind(t *testing.T) {
 
 // unwritableMidRun makes s's state directory unwritable once s attests its
 // first window.
-func unwritableMidRun(t *testing.T, s *Service) {
+func unwritableMidRun(t *testing.T, s *testRunner) {
 	attest := s.attest
 	s.attest = func(ctx context.Context, request AttestationRequest) (Attestation, error) {
 		dir := filepath.Dir(s.options.StatePath)
@@ -362,7 +362,7 @@ func TestRunStopsOnceItCannotSaveItsProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		api := newControlAPI()
 		handler, acquired, _ := countingAcquires(t, api.handler(t))
-		s := startConfiguredRunner(t, handler, func(s *Service) {
+		s := startConfiguredRunner(t, handler, func(s *testRunner) {
 			s.options.StatePath = filepath.Join(t.TempDir(), "state")
 			unwritableMidRun(t, s)
 		})
@@ -503,7 +503,7 @@ func TestRunCycleKeepsItsCredentialForSubmissionRetries(t *testing.T) {
 	api.refuseSubmits = 1
 	handler := api.handler(t)
 	var authorizations []string
-	s := wiredService(t, func(w http.ResponseWriter, r *http.Request) {
+	s := wiredRunner(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/reports") {
 			authorizations = append(authorizations, r.Header.Get("Authorization"))
 		}
@@ -527,7 +527,7 @@ func TestRunCycleDoesNotSubmitUnattestedWindows(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			api := newControlAPI()
-			s := wiredService(t, api.handler(t))
+			s := wiredRunner(t, api.handler(t))
 			s.measure = reachableMeasure
 			s.attest = func(_ context.Context, request AttestationRequest) (Attestation, error) {
 				if request.Challenge == "challenge-0" {
@@ -571,7 +571,7 @@ func TestRunCycleSubmitsAttestedDeadlineFailures(t *testing.T) {
 func TestRunCycleGivesUpOnAReportAfterBoundedAttempts(t *testing.T) {
 	api := newControlAPI()
 	api.submitStatus = http.StatusServiceUnavailable
-	s := wiredService(t, api.handler(t))
+	s := wiredRunner(t, api.handler(t))
 	s.measure = reachableMeasure
 
 	assert.ErrorIs(t, s.runCycle(), apiError{status: http.StatusServiceUnavailable})
@@ -621,7 +621,7 @@ func TestRunCycleErrors(t *testing.T) {
 			if test.assignment != nil {
 				api.assignment = test.assignment
 			}
-			s := wiredService(t, api.handler(t))
+			s := wiredRunner(t, api.handler(t))
 			s.measure = reachableMeasure
 			if test.acquired {
 				s.expiresAt = time.Now().Add(time.Hour)
@@ -635,7 +635,7 @@ func TestRunCycleErrors(t *testing.T) {
 func TestRunCycleStopsWhenClosing(t *testing.T) {
 	api := newControlAPI()
 	api.acquireStatus = http.StatusInternalServerError
-	s := wiredService(t, api.handler(t))
+	s := wiredRunner(t, api.handler(t))
 
 	s.cancel()
 	assert.ErrorIs(t, s.runCycle(), context.Canceled)
@@ -730,9 +730,9 @@ func (c closingTransport) RoundTrip(request *http.Request) (*http.Response, erro
 
 // wireRunner is a service wired as Start would wire it, answering the control
 // API in the goroutine that called it, without the cycle loop running.
-func wireRunner(t *testing.T, options option.OutboundEvalServiceOptions, handler http.HandlerFunc) *Service {
+func wireRunner(t *testing.T, options option.OutboundEvalServiceOptions, handler http.HandlerFunc) *testRunner {
 	t.Helper()
-	s := newTestService(t, options)
+	s := newTestRunner(t, options)
 	s.outbounds = &assignmentTestManager{outbounds: map[string]A.Outbound{}}
 	s.api = newAPIClient(s.ctx, nil, time.Now, s.options)
 	s.api.http.Transport = handlerTransport{handler: handler}
@@ -741,18 +741,18 @@ func wireRunner(t *testing.T, options option.OutboundEvalServiceOptions, handler
 	return s
 }
 
-func startTestRunner(t *testing.T, handler http.HandlerFunc) *Service {
+func startTestRunner(t *testing.T, handler http.HandlerFunc) *testRunner {
 	t.Helper()
 	return startTestRunnerAt(t, "", handler)
 }
 
-func startTestRunnerAt(t *testing.T, statePath string, handler http.HandlerFunc) *Service {
+func startTestRunnerAt(t *testing.T, statePath string, handler http.HandlerFunc) *testRunner {
 	t.Helper()
-	return startConfiguredRunner(t, handler, func(s *Service) { s.options.StatePath = statePath })
+	return startConfiguredRunner(t, handler, func(s *testRunner) { s.options.StatePath = statePath })
 }
 
 // startConfiguredRunner starts a test runner after configure has adjusted it.
-func startConfiguredRunner(t *testing.T, handler http.HandlerFunc, configure func(*Service)) *Service {
+func startConfiguredRunner(t *testing.T, handler http.HandlerFunc, configure func(*testRunner)) *testRunner {
 	t.Helper()
 	options := testOptions()
 	options.PollInterval = badoption.Duration(10 * time.Second)
@@ -761,7 +761,7 @@ func startConfiguredRunner(t *testing.T, handler http.HandlerFunc, configure fun
 	s := wireRunner(t, options, handler)
 	s.retryBase = testRetryBase
 	configure(s)
-	s.started.Store(true)
+	s.done = make(chan struct{})
 	go s.run()
 	return s
 }
@@ -1035,7 +1035,7 @@ func TestRunRecordsAReportAcceptedWhileClosing(t *testing.T) {
 				closing()
 			}
 			handler(w, r)
-		}, func(s *Service) {
+		}, func(s *testRunner) {
 			s.options.StatePath = statePath
 			closing = s.cancel
 		})
@@ -1062,7 +1062,7 @@ func TestRunRetriesWithinAShortBackoffCap(t *testing.T) {
 				return
 			}
 			handler(w, r)
-		}, func(s *Service) { s.options.MaxRetryBackoff = badoption.Duration(maxBackoff) })
+		}, func(s *testRunner) { s.options.MaxRetryBackoff = badoption.Duration(maxBackoff) })
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
 		require.EqualValues(t, 1, acquired.Load())
@@ -1081,7 +1081,7 @@ func (c *fakeClock) Close() error { c.closed.Store(true); return nil }
 func TestRunStopsItsClockOnceDone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clock := &fakeClock{}
-		s := startConfiguredRunner(t, newControlAPI().handler(t), func(s *Service) { s.clock = clock })
+		s := startConfiguredRunner(t, newControlAPI().handler(t), func(s *testRunner) { s.clock = clock })
 		time.Sleep(11 * time.Second)
 		synctest.Wait()
 
@@ -1101,7 +1101,7 @@ func (c *blockingClock) Start() error { <-c.release; return nil }
 func TestRunStopsAClockItsCloseInterrupted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clock := &blockingClock{release: make(chan struct{})}
-		s := startConfiguredRunner(t, newControlAPI().handler(t), func(s *Service) { s.clock = clock })
+		s := startConfiguredRunner(t, newControlAPI().handler(t), func(s *testRunner) { s.clock = clock })
 		synctest.Wait()
 
 		require.NoError(t, s.Close())
@@ -1136,7 +1136,7 @@ func TestRunResubmitsAReportKeptBeforeARestart(t *testing.T) {
 		api := newControlAPI()
 		handler, acquired, _ := countingAcquires(t, api.handler(t))
 		start := time.Now()
-		s := startConfiguredRunner(t, handler, func(s *Service) {
+		s := startConfiguredRunner(t, handler, func(s *testRunner) {
 			s.options.StatePath = statePath
 			s.measure = func(context.Context, A.Outbound, string) Attempt {
 				t.Error("a kept report must not be measured again")
@@ -1186,7 +1186,7 @@ func TestRunKeepsAReportItsCloseInterrupted(t *testing.T) {
 				_, before, err := loadToken(statePath, testOptions().Token)
 				require.NoError(t, err)
 				time.Sleep(time.Hour)
-				s := startConfiguredRunner(t, newControlAPI().handler(t), func(s *Service) {
+				s := startConfiguredRunner(t, newControlAPI().handler(t), func(s *testRunner) {
 					s.options.StatePath = statePath
 					s.api.http.Transport = closingTransport{close: s.cancel}
 				})
@@ -1263,7 +1263,7 @@ func TestRunResumesAnAssignmentAcquiredBeforeARestart(t *testing.T) {
 		api := newControlAPI()
 		handler, acquired, key := countingAcquires(t, api.handler(t))
 		start := time.Now()
-		s := startConfiguredRunner(t, handler, func(s *Service) {
+		s := startConfiguredRunner(t, handler, func(s *testRunner) {
 			s.options.StatePath = statePath
 			s.measure = func(context.Context, A.Outbound, string) Attempt {
 				t.Error("an assignment past its data budget must not be measured")

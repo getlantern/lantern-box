@@ -2,20 +2,21 @@ package option
 
 import "github.com/sagernet/sing/common/json/badoption"
 
-// OutboundEvalServiceOptions configures the outboundeval service. The three
-// endpoint URLs, Token and CountryCode are required; every other zero value
-// falls back to the default documented on the field.
+// OutboundEvalServiceOptions configures outbound evaluation.
 type OutboundEvalServiceOptions struct {
+	// StartIdle ignores Token and CountryCode until Update supplies a grant.
+	StartIdle bool `json:"-"`
+
 	// AcquireURL, AttestURL and SubmitURL must be absolute HTTPS URLs with a hostname.
 	AcquireURL string `json:"acquire_url"`
 	AttestURL  string `json:"attest_url"`
 	SubmitURL  string `json:"submit_url"`
 
-	// Token is required to authenticate assignment acquisition and report submission.
+	// Token authenticates acquisition and submission unless StartIdle is set.
 	Token string `json:"token"`
 
 	// CountryCode is the market under evaluation, as an ISO-3166 alpha-2 code
-	// in either case.
+	// in either case. It is required unless StartIdle is set.
 	CountryCode string `json:"country_code,omitempty"`
 
 	// ControlOutboundTag carries every control API call. Exit attestation is
@@ -55,7 +56,7 @@ type OutboundEvalServiceOptions struct {
 	// cannot read or write stops it before it spends more of the user's data.
 	// On Windows the file takes its directory's access, so that directory must
 	// be private to the service's user. Only the most recent tokens are kept.
-	// Empty keeps no record.
+	// Empty keeps progress only for the service lifetime.
 	StatePath string `json:"state_path,omitempty"`
 
 	// NTPServer is queried for the time an assignment's expiry and observations

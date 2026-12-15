@@ -2,6 +2,7 @@ package outboundeval
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +27,29 @@ const maxRecordedTokens = 32
 // as long. Counting from the last save by the device's own clock keeps it clear
 // of that clock's offset from the server's.
 const progressRetention = 24 * time.Hour
+
+// A timed-out Close can leave a runner writing progress after its box is gone.
+var activePaths sync.Map
+
+func (s *Service) claimState(ctx context.Context, path string) (func(), error) {
+	path = filepath.Clean(path)
+	done := make(chan struct{})
+	for {
+		owner, busy := activePaths.LoadOrStore(path, done)
+		if !busy {
+			return func() {
+				activePaths.Delete(path)
+				close(done)
+			}, nil
+		}
+		s.logger.Debug("outbound evaluation waiting for the previous runner to release its state")
+		select {
+		case <-owner.(chan struct{}):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
 
 // stateMu serializes updates of a state file that services share.
 var stateMu sync.Mutex
@@ -53,24 +77,16 @@ type progress struct {
 	SavedAt time.Time `json:"saved_at"`
 }
 
-// resumeToken returns what the state file at path holds for token once
-// progressRetention is applied: whether it is spent, and otherwise its
-// progress, nil when it had none and fresh was stored in its place. The file
-// is rewritten in every case, so one that cannot take progress fails before
-// anything is spent.
-func resumeToken(path, token string, fresh progress) (spent bool, saved *progress, err error) {
-	digest := tokenDigest(token)
-	err = updateState(path, func(current *state) {
-		current.retire()
-		if slices.Contains(current.Spent, digest) {
-			spent = true
-		} else if found, ok := current.Progress[digest]; ok {
-			saved = &found
-		} else {
-			current.save(digest, fresh)
-		}
-	})
-	return spent, saved, err
+func (s *state) resume(digest string, fresh progress) (bool, *progress) {
+	s.retire()
+	if slices.Contains(s.Spent, digest) {
+		return true, nil
+	}
+	if saved, ok := s.Progress[digest]; ok {
+		return false, &saved
+	}
+	s.save(digest, fresh)
+	return false, nil
 }
 
 // saveProgress keeps saved as token's progress in the state file at path,

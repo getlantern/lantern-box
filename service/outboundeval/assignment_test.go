@@ -64,15 +64,26 @@ func attestAll(context.Context, AttestationRequest) (Attestation, error) {
 	return Attestation{Token: "attestation"}, nil
 }
 
-func newTestService(t *testing.T, options option.OutboundEvalServiceOptions) *Service {
+type testRunner struct {
+	*runner
+	cancel context.CancelFunc
+}
+
+func (s *testRunner) Close() error {
+	s.cancel()
+	return s.stop()
+}
+
+func newTestRunner(t *testing.T, options option.OutboundEvalServiceOptions) *testRunner {
 	t.Helper()
 	created, err := NewService(targetContext(context.Background()), log.NewNOPFactory().Logger(), "eval", options)
 	require.NoError(t, err)
 	s := created.(*Service)
-	s.retryDelay = time.Millisecond
 	s.timeService = liveTime{}
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	return s
+	r := &testRunner{s.newRunner(s.ctx, s.desired), s.cancel}
+	r.retryDelay = time.Millisecond
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	return r
 }
 
 // recorder collects strings from concurrent callers.
@@ -95,7 +106,7 @@ func (r *recorder) recorded() []string {
 
 func TestRunAssignmentMeasuresEachPairTogether(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		calls := &recorder{}
 		s.measure = func(_ context.Context, out A.Outbound, _ string) Attempt {
 			calls.record(out.Tag())
@@ -142,7 +153,7 @@ func TestRunAssignmentMeasurementURL(t *testing.T) {
 				assignment := validAssignment()
 				assignment.MeasurementURL = decoded.MeasurementURL
 				require.NoError(t, assignment.validate(fixedNow, testBounds()))
-				s := newTestService(t, testOptions())
+				s := newTestRunner(t, testOptions())
 				s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
 					return Attestation{Token: "attested"}, nil
 				}
@@ -178,7 +189,7 @@ func TestRunAssignmentStopsAtAnUnattestedWindow(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				s := newTestService(t, testOptions())
+				s := newTestRunner(t, testOptions())
 				var measured atomic.Int32
 				s.measure = func(context.Context, A.Outbound, string) Attempt {
 					measured.Add(1)
@@ -207,7 +218,7 @@ func TestRunAssignmentStopsAtAnUnattestedWindow(t *testing.T) {
 }
 
 func TestAttestWindowRetriesWhileTheFailureMayPass(t *testing.T) {
-	s := newTestService(t, testOptions())
+	s := newTestRunner(t, testOptions())
 	attempts := 0
 	s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
 		attempts++
@@ -226,7 +237,7 @@ func TestAttestWindowRetriesWhileTheFailureMayPass(t *testing.T) {
 }
 
 func TestAttestWindowDoesNotRetryARefusal(t *testing.T) {
-	s := newTestService(t, testOptions())
+	s := newTestRunner(t, testOptions())
 	attempts := 0
 	s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
 		attempts++
@@ -242,7 +253,7 @@ func TestAttestWindowDoesNotRetryARefusal(t *testing.T) {
 
 func TestRunAssignmentPadsWhenTheWindowRunsOutOfTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		s.attest = attestAll
 		s.measure = func(ctx context.Context, _ A.Outbound, _ string) Attempt {
 			if !sleepContext(ctx, 300*time.Millisecond) {
@@ -269,7 +280,7 @@ func TestRunAssignmentPadsWhenTheWindowRunsOutOfTime(t *testing.T) {
 
 func TestRunAssignmentGivesUpWhenItEndsDuringTheSpacing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		s.attest = func(context.Context, AttestationRequest) (Attestation, error) {
 			t.Error("a window that never opened must not be attested")
 			return Attestation{Token: "attestation"}, nil
@@ -293,7 +304,7 @@ func TestRunAssignmentGivesUpWhenItEndsDuringTheSpacing(t *testing.T) {
 
 func TestRunAssignmentGivesUpWhenAttestationOutlastsTheWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		s.attest = func(ctx context.Context, _ AttestationRequest) (Attestation, error) {
 			<-ctx.Done()
 			return Attestation{}, ctx.Err()
@@ -315,7 +326,7 @@ func TestRunAssignmentGivesUpWhenAttestationOutlastsTheWindow(t *testing.T) {
 
 func TestRunWindowDoesNotSpendTheWindowOnItsSpacing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		s.attest = attestAll
 		s.measure = reachableMeasure
 
@@ -339,7 +350,7 @@ func TestRunWindowDoesNotSpendTheWindowOnItsSpacing(t *testing.T) {
 // inconclusive.
 func TestRunWindowLetsAControlOutlastADeadCandidate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		s.attest = attestAll
 		s.measure = func(ctx context.Context, out A.Outbound, _ string) Attempt {
 			if out.Tag() != "candidate" {
@@ -375,7 +386,7 @@ func TestRunWindowLetsAControlOutlastADeadCandidate(t *testing.T) {
 
 func TestRunWindowKeepsACompletedVerdictAtTheDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		s.attest = attestAll
 		// The seam ignores the window context, so both eval targets reach a
 		// verdict of their own even though the window ends during the pair.
@@ -405,7 +416,7 @@ func TestRunWindowKeepsACompletedVerdictAtTheDeadline(t *testing.T) {
 
 func TestRunAssignmentStampsObservationOnTheBoxsClock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		corrected := time.Now().UTC().Add(90 * time.Minute)
 		s.timeService = fixedTime{at: corrected}
 		s.attest = attestAll
@@ -420,7 +431,7 @@ func TestRunAssignmentStampsObservationOnTheBoxsClock(t *testing.T) {
 }
 
 func TestRunAssignmentKeepsEachAttemptWithinItsWindow(t *testing.T) {
-	s := newTestService(t, testOptions())
+	s := newTestRunner(t, testOptions())
 	s.attest = attestAll
 	assignment := validAssignment()
 	window := assignment.Sample.windowDuration().Milliseconds()
@@ -449,7 +460,7 @@ func TestRunWindowWaitsAtLeastTheMinimumSpacing(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				options := testOptions()
 				options.MinFreshSessionDelay = badoption.Duration(test.minimum)
-				s := newTestService(t, options)
+				s := newTestRunner(t, options)
 				s.attest = attestAll
 				s.measure = reachableMeasure
 
@@ -467,7 +478,7 @@ func TestRunWindowWaitsAtLeastTheMinimumSpacing(t *testing.T) {
 
 func TestRunAssignmentReportsAnAssignmentThatEndsDuringAttestation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTestService(t, testOptions())
+		s := newTestRunner(t, testOptions())
 		s.attest = func(ctx context.Context, _ AttestationRequest) (Attestation, error) {
 			<-ctx.Done()
 			return Attestation{}, ctx.Err()

@@ -6,10 +6,10 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	A "github.com/sagernet/sing-box/adapter"
@@ -55,20 +55,45 @@ func RegisterService(registry *boxService.Registry) {
 	boxService.Register[option.OutboundEvalServiceOptions](registry, constant.TypeOutboundEval, NewService)
 }
 
-// Service is the measurement runner. Each start runs at most one assignment and
-// then stops.
+// Grant authorizes one evaluation until ExpiresAt and bounds its measurement traffic.
+// Both byte limits must be positive.
+type Grant struct {
+	Token              string
+	CountryCode        string
+	ExpiresAt          time.Time
+	MaxResponseBytes   int64
+	MaxAssignmentBytes int64
+}
+
+// Service evaluates at most one grant at a time.
 type Service struct {
 	boxService.Adapter
+	ctx         context.Context
+	cancel      context.CancelFunc
+	logger      log.ContextLogger
+	options     option.OutboundEvalServiceOptions
+	control     A.Outbound
+	timeService ntp.TimeService
+	ntpOptions  ntp.Options
+	memory      state
+	makeRunner  func(context.Context, Grant) *runner
 
+	mu        sync.Mutex
+	desired   Grant
+	cancelRun context.CancelFunc
+	wake      chan struct{}
+	done      chan error
+	closeOnce sync.Once
+	closeErr  error
+}
+
+type runner struct {
+	memory *state
 	ctx    context.Context
-	cancel context.CancelFunc
 	done   chan struct{}
 	logger log.ContextLogger
 
 	options option.OutboundEvalServiceOptions
-
-	// requestKey, lastAsk, expiresAt, report and spentBytes are owned by the
-	// run loop.
 
 	// requestKey is the idempotency key of every acquisition, so a retried
 	// cycle is handed the same assignment.
@@ -84,23 +109,16 @@ type Service struct {
 	// cut short by a restart.
 	spentBytes int64
 
-	started   atomic.Bool
-	closeOnce sync.Once
-	closeErr  error
-
-	// assignmentMu serializes assignment target creation and removal with Close.
+	// assignmentMu serializes target creation with cleanup during cancellation.
 	assignmentMu      sync.Mutex
 	assignmentTargets []createdTarget
 
-	router    A.Router
-	outbounds A.OutboundManager
-	endpoints A.EndpointManager
-	api       *apiClient
-	// timeService keeps the clock a report is judged and stamped against. Start
-	// resolves it before anything reads it.
+	router      A.Router
+	outbounds   A.OutboundManager
+	endpoints   A.EndpointManager
+	api         *apiClient
 	timeService ntp.TimeService
-	// clock is the time service this service owns, nil when the box provides
-	// one. Its first sync blocks, so the runner starts it rather than Start.
+	// clock is nil when the box owns the time service.
 	clock interface {
 		Start() error
 		Close() error
@@ -120,8 +138,7 @@ type Service struct {
 
 var _ A.Service = (*Service)(nil)
 
-// NewService builds the runner from its options, resolving no outbound and
-// making no request until Start reaches A.StartStateStarted.
+// NewService returns a service that waits for the box to finish starting.
 func NewService(
 	ctx context.Context,
 	logger log.ContextLogger,
@@ -133,31 +150,62 @@ func NewService(
 	if err := validateOptions(options); err != nil {
 		return nil, err
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	outbounds := service.FromContext[A.OutboundManager](ctx)
-	endpoints := service.FromContext[A.EndpointManager](ctx)
-	router := service.FromContext[A.Router](ctx)
+	ctx, cancel := context.WithCancel(ctx)
 	s := &Service{
-		Adapter:    boxService.NewAdapter(constant.TypeOutboundEval, tag),
-		ctx:        runCtx,
-		cancel:     cancel,
-		done:       make(chan struct{}),
-		logger:     logger,
-		options:    options,
-		requestKey: rand.Text(),
-
-		router:    router,
-		outbounds: outbounds,
-		endpoints: endpoints,
-
-		retryDelay: defaultRetryDelay,
-		retryBase:  retryBaseWait,
+		Adapter: boxService.NewAdapter(constant.TypeOutboundEval, tag),
+		ctx:     ctx,
+		cancel:  cancel,
+		logger:  logger,
+		options: options,
+		wake:    make(chan struct{}, 1),
 	}
-	s.measure = s.measureOnce
+	s.makeRunner = s.newRunner
+	if !options.StartIdle {
+		s.desired = Grant{
+			Token:              options.Token,
+			CountryCode:        options.CountryCode,
+			MaxResponseBytes:   options.MaxResponseBytes,
+			MaxAssignmentBytes: options.MaxAssignmentBytes,
+		}
+		s.wake <- struct{}{}
+	}
+	s.options.Token, s.options.CountryCode = "", ""
 	return s, nil
 }
 
-func (s *Service) limits() bounds {
+func (s *Service) newRunner(ctx context.Context, grant Grant) *runner {
+	options := s.options
+	options.Token, options.CountryCode = grant.Token, grant.CountryCode
+	options.MaxResponseBytes, options.MaxAssignmentBytes = grant.MaxResponseBytes, grant.MaxAssignmentBytes
+	r := &runner{
+		ctx:         ctx,
+		logger:      s.logger,
+		options:     options,
+		memory:      &s.memory,
+		requestKey:  rand.Text(),
+		router:      service.FromContext[A.Router](ctx),
+		outbounds:   service.FromContext[A.OutboundManager](ctx),
+		endpoints:   service.FromContext[A.EndpointManager](ctx),
+		timeService: s.timeService,
+		retryDelay:  defaultRetryDelay,
+		retryBase:   retryBaseWait,
+	}
+	if r.timeService == nil {
+		// Keep the runner's TLS clock private to evaluation.
+		r.ctx = service.ExtendContext(ctx)
+		opts := s.ntpOptions
+		opts.Context = r.ctx
+		clock := ntp.NewService(opts)
+		r.clock, r.timeService = clock, clock
+		service.MustRegister[ntp.TimeService](r.ctx, clock)
+	}
+	r.api = newAPIClient(r.ctx, s.control, r.timeService.TimeFunc(), options)
+	r.attest = r.api.attest
+	r.measure = r.measureOnce
+	return r
+}
+
+func (s *runner) limits() bounds {
 	return bounds{
 		windows:           s.options.MaxWindows,
 		attemptsPerWindow: s.options.MaxAttemptsPerWindow,
@@ -166,71 +214,194 @@ func (s *Service) limits() bounds {
 	}
 }
 
-// Start acts only at A.StartStateStarted: creating an assignment's targets any
-// earlier races the box's own start.
+// Start allows evaluation only after the box has started its outbounds.
 func (s *Service) Start(stage A.StartStage) error {
 	if stage != A.StartStateStarted {
 		return nil
 	}
-	control, found := s.outbounds.Outbound(s.options.ControlOutboundTag)
-	if !found {
-		return fmt.Errorf("control outbound %q is not declared in this config",
-			s.options.ControlOutboundTag)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return os.ErrClosed
 	}
-	if timeService := service.FromContext[ntp.TimeService](s.ctx); timeService != nil {
-		s.timeService = timeService
-	} else {
-		// Cloning the registry keeps this clock off the box's own, where
-		// autoselect and urltest would judge TLS validity against it.
-		s.ctx = service.ExtendContext(s.ctx)
+	if s.done != nil {
+		return nil
+	}
+	manager := service.FromContext[A.OutboundManager](s.ctx)
+	control, found := manager.Outbound(s.options.ControlOutboundTag)
+	if !found {
+		return fmt.Errorf("control outbound %q is not declared in this config", s.options.ControlOutboundTag)
+	}
+	s.control = control
+	s.timeService = service.FromContext[ntp.TimeService](s.ctx)
+	if s.timeService == nil {
 		server := M.ParseSocksaddr(s.options.NTPServer)
 		ntpDialer, err := dialer.New(s.ctx, O.DialerOptions{}, server.IsDomain())
 		if err != nil {
 			return fmt.Errorf("build ntp dialer: %w", err)
 		}
-		ntpService := ntp.NewService(ntp.Options{
-			Context: s.ctx,
-			Dialer:  ntpDialer,
-			Logger:  s.logger,
-			Server:  server,
-		})
-		s.clock = ntpService
-		// probe.Measure resolves its TLS clock from the context rather than
-		// from this service, so the eval targets need it registered too.
-		service.MustRegister[ntp.TimeService](s.ctx, ntpService)
-		s.timeService = ntpService
+		s.ntpOptions = ntp.Options{Dialer: ntpDialer, Logger: s.logger, Server: server}
 	}
-	s.api = newAPIClient(s.ctx, control, s.timeService.TimeFunc(), s.options)
-	s.attest = s.api.attest
-	s.started.Store(true)
-	go s.run()
+	s.done = make(chan error, 1)
+	go s.supervise()
 	return nil
 }
 
+func (g *Grant) normalized() (Grant, error) {
+	if g == nil {
+		return Grant{}, nil
+	}
+	next := *g
+	next.CountryCode = strings.ToUpper(g.CountryCode)
+	next.ExpiresAt = g.ExpiresAt.UTC()
+	switch {
+	case next.Token == "" || !isCountryCode(next.CountryCode):
+		return Grant{}, errors.New("invalid evaluation token or country")
+	case next.MaxResponseBytes <= 0 || next.MaxAssignmentBytes <= 0:
+		return Grant{}, errors.New("evaluation byte limits must be positive")
+	case next.ExpiresAt.IsZero():
+		return Grant{}, errors.New("evaluation grant requires an expiry")
+	case !next.ExpiresAt.After(time.Now()):
+		return Grant{}, nil
+	}
+	return next, nil
+}
+
+// Update copies the latest grant without waiting for the old run to stop.
+// A nil, expired or invalid grant withdraws authorization. Identical updates
+// leave an active or completed run alone. Update is safe to call concurrently
+// and returns os.ErrClosed after shutdown.
+func (s *Service) Update(grant *Grant) error {
+	next, err := grant.normalized()
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return os.ErrClosed
+	}
+	previous := s.desired
+	if next != previous {
+		s.desired = next
+		if s.cancelRun != nil {
+			s.cancelRun()
+		}
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
+	}
+	s.mu.Unlock()
+
+	switch {
+	case err != nil:
+		s.logger.Warn("outbound evaluation grant rejected: ", err)
+	case grant != nil && next.Token == "":
+		s.logger.Debug("outbound evaluation grant already expired")
+	case next == previous:
+		s.logger.Trace("outbound evaluation grant unchanged")
+	case next.Token == "":
+		s.logger.Info("outbound evaluation grant withdrawn")
+	case previous.Token == "":
+		s.logger.Debug("outbound evaluation grant received")
+	case next.Token == previous.Token:
+		s.logger.Debug("outbound evaluation grant updated; max_response_bytes=", next.MaxResponseBytes,
+			", max_assignment_bytes=", next.MaxAssignmentBytes)
+	default:
+		s.logger.Debug("outbound evaluation grant replaced")
+	}
+	return err
+}
+
+func (s *Service) supervise() {
+	defer close(s.done)
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.wake:
+		}
+		s.mu.Lock()
+		// A second wake already belongs to the snapshot below.
+		select {
+		case <-s.wake:
+		default:
+		}
+		g := s.desired
+		if g.Token == "" || s.ctx.Err() != nil {
+			s.mu.Unlock()
+			continue
+		}
+		var ctx context.Context
+		if g.ExpiresAt.IsZero() {
+			ctx, s.cancelRun = context.WithCancel(s.ctx)
+		} else {
+			ctx, s.cancelRun = context.WithDeadline(s.ctx, g.ExpiresAt)
+		}
+		cancel := s.cancelRun
+		s.mu.Unlock()
+
+		err := s.evaluate(ctx, g)
+		if ctx.Err() == context.DeadlineExceeded && s.ctx.Err() == nil {
+			s.logger.Info("outbound evaluation grant expired")
+		}
+		cancel()
+		s.mu.Lock()
+		s.cancelRun = nil
+		if s.ctx.Err() != nil {
+			s.done <- err
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Unlock()
+		if err != nil {
+			s.logger.Warn("outbound evaluation cleanup failed: ", err)
+		}
+	}
+}
+
+func (s *Service) evaluate(ctx context.Context, g Grant) error {
+	if path := s.options.StatePath; path != "" {
+		release, err := s.claimState(ctx, path)
+		if err != nil {
+			return nil
+		}
+		defer release()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	r := s.makeRunner(ctx, g)
+	r.done = make(chan struct{})
+	go r.run()
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+	}
+	return r.stop()
+}
+
+func (r *runner) stop() error {
+	err := r.closeAssignmentOutbounds()
+	if r.done != nil {
+		<-r.done
+	}
+	r.api.close()
+	return err
+}
+
+// Close cancels evaluation and waits up to three seconds for cleanup.
 func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
+		s.mu.Lock()
 		s.cancel()
-		// Removal waits for a target still being created, so it shares the
-		// grace period too.
-		grace, cancel := context.WithTimeout(context.Background(), closeGracePeriod)
-		defer cancel()
-		removed := make(chan error, 1)
-		go func() { removed <- s.closeAssignmentOutbounds() }()
-		select {
-		case s.closeErr = <-removed:
-		case <-grace.Done():
-		}
-		if s.started.Load() {
+		s.desired = Grant{}
+		done := s.done
+		s.mu.Unlock()
+		if done != nil {
 			select {
-			case <-s.done:
-			case <-grace.Done():
+			case s.closeErr = <-done:
+			case <-time.After(closeGracePeriod):
+				s.logger.Warn("outbound evaluation did not stop within ", closeGracePeriod)
 			}
-		}
-		if grace.Err() != nil {
-			s.logger.Warn("outbound evaluation did not stop within ", closeGracePeriod)
-		}
-		if s.api != nil {
-			s.api.close()
 		}
 	})
 	return s.closeErr
@@ -289,10 +460,10 @@ func validateOptions(options option.OutboundEvalServiceOptions) error {
 			return fmt.Errorf("%s must be an absolute HTTPS URL with a hostname", endpoint.name)
 		}
 	}
-	if options.Token == "" {
+	if !options.StartIdle && options.Token == "" {
 		return errors.New("token is required")
 	}
-	if !isCountryCode(options.CountryCode) {
+	if !options.StartIdle && !isCountryCode(options.CountryCode) {
 		return fmt.Errorf("country_code %q is not an ISO-3166 alpha-2 code", options.CountryCode)
 	}
 	if options.StatePath != "" && !filepath.IsAbs(options.StatePath) {

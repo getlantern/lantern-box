@@ -25,9 +25,7 @@ func contextWithOutbounds(outbounds map[string]A.Outbound) context.Context {
 	)
 }
 
-// wiredService is a service pointed at a stub control API, wired as Start would
-// wire it but without the cycle loop running.
-func wiredService(t *testing.T, handler http.HandlerFunc) *Service {
+func wiredRunner(t *testing.T, handler http.HandlerFunc) *testRunner {
 	t.Helper()
 	server := httptest.NewTLSServer(handler)
 	t.Cleanup(server.Close)
@@ -38,7 +36,7 @@ func wiredService(t *testing.T, handler http.HandlerFunc) *Service {
 	options.SubmitURL = server.URL + "/reports"
 
 	control := &stubOutbound{tag: "direct", address: server.Listener.Addr().String()}
-	s := newTestService(t, options)
+	s := newTestRunner(t, options)
 	s.outbounds = &assignmentTestManager{outbounds: map[string]A.Outbound{"direct": control}}
 	s.api = newAPIClient(s.ctx, control, time.Now, s.options)
 	roots := x509.NewCertPool()
@@ -51,7 +49,7 @@ func wiredService(t *testing.T, handler http.HandlerFunc) *Service {
 func TestNewServiceAppliesDefaults(t *testing.T) {
 	options := testOptions()
 	options.MinFreshSessionDelay = 0
-	s := newTestService(t, options)
+	s := newTestRunner(t, options)
 
 	assert.Equal(t, defaultControlOutboundTag, s.options.ControlOutboundTag)
 	assert.Equal(t, 5*time.Minute, time.Duration(s.options.PollInterval))
@@ -66,7 +64,7 @@ func TestNewServiceAppliesDefaults(t *testing.T) {
 }
 
 func TestDefaultPollingLeavesRoomWithinRunnerActivityWindow(t *testing.T) {
-	s := newTestService(t, testOptions())
+	s := newTestRunner(t, testOptions())
 	const assignmentLifetime = 15 * time.Minute
 	const activityWindow = 30 * time.Minute
 
@@ -229,18 +227,18 @@ func TestStartRequiresTheControlOutbound(t *testing.T) {
 }
 
 func TestStartMeasuresNothingBeforeItsStage(t *testing.T) {
-	requests := 0
-	s := wiredService(t, func(http.ResponseWriter, *http.Request) { requests++ })
-
+	s, err := NewService(context.Background(), log.NewNOPFactory().Logger(), "eval", testOptions())
+	require.NoError(t, err)
+	defer s.Close()
 	for _, stage := range []A.StartStage{A.StartStateInitialize, A.StartStateStart, A.StartStatePostStart} {
 		require.NoError(t, s.Start(stage))
 	}
-	assert.False(t, s.started.Load())
-	assert.Zero(t, requests)
+	assert.Nil(t, s.(*Service).done)
 }
 
 func TestCloseIsIdempotentAndPromptWithoutAStart(t *testing.T) {
-	s := newTestService(t, testOptions())
+	s, err := NewService(context.Background(), log.NewNOPFactory().Logger(), "eval", testOptions())
+	require.NoError(t, err)
 
 	done := make(chan struct{})
 	go func() {

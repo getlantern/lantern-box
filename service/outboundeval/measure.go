@@ -11,7 +11,7 @@ import (
 
 // measureOnce fetches target once through out, under the limits this service
 // was configured with.
-func (s *Service) measureOnce(ctx context.Context, out A.Outbound, target string) Attempt {
+func (s *runner) measureOnce(ctx context.Context, out A.Outbound, target string) Attempt {
 	return measureAttempt(ctx, out, target,
 		time.Duration(s.options.RequestTimeout), s.options.MaxResponseBytes)
 }
