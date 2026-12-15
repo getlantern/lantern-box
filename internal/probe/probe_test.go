@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -171,6 +174,18 @@ func TestRun_DialFailureWrapsTheOutboundsError(t *testing.T) {
 	assert.ErrorIs(t, err, denied)
 	assert.NotErrorIs(t, err, ErrUnusableInput, "the dial happened; it failed")
 	assert.Zero(t, delay)
+}
+
+func TestRun_DialFailureHoldsNoOutboundURLCredentials(t *testing.T) {
+	out := &stubOutbound{dial: func(context.Context) (net.Conn, error) {
+		return nil, fmt.Errorf("socks handshake: %w", &url.Error{Op: "Post", URL: "https://front.test/?token=secret", Err: io.EOF})
+	}}
+
+	_, err := Run(context.Background(), out, "http://probe.test/", time.Second)
+
+	require.ErrorIs(t, err, io.EOF)
+	assert.NotContains(t, err.Error(), "secret")
+	assert.Contains(t, err.Error(), "socks handshake", "the outbound's own context stays")
 }
 
 func TestRun_TimeoutBoundsTheAttempt(t *testing.T) {

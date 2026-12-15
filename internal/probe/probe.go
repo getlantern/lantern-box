@@ -56,7 +56,9 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 
 	conn, err := out.DialContext(probeCtx, "tcp", destination)
 	if err != nil {
-		return 0, fmt.Errorf("dial: %w", err)
+		// An outbound that dials over HTTP, as Meek does, can return a
+		// *url.Error holding its own URL.
+		return 0, fmt.Errorf("dial: %w", redactedError{err})
 	}
 	defer conn.Close()
 

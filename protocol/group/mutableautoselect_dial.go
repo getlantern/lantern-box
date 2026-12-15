@@ -212,8 +212,10 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		}
 		trial, ok = s.takeTrial(network)
 	}
-	// trialFailed is the member whose trial failed in this setup, if one did.
+	// trialFailed is the member whose trial failed in this setup, if one did,
+	// with trialErr.
 	var trialFailed string
+	var trialErr error
 	if ok {
 		limit := trialSetupTimeout
 		if beh := behaviorFor(trial.out.Type()); beh.lastResort {
@@ -232,7 +234,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 			conn.Close()
 			release()
 		default:
-			trialFailed = trial.out.Tag()
+			trialFailed, trialErr = trial.out.Tag(), err
 			s.logger.ErrorContext(ctx, err)
 			// A caller giving up says nothing about the member on trial.
 			if ctx.Err() == nil && !destinationFailed(err) {
@@ -247,6 +249,9 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 			}
 			return none, err
 		}
+		if s.isClosed() {
+			return none, net.ErrClosed
+		}
 	}
 	origin, err := s.selectOrigin(network, primaryRoute)
 	if err != nil {
@@ -254,53 +259,77 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	}
 	outerTag, ladderGeneration := origin.out.Tag(), origin.generation
 	dialed := time.Now()
-	origin.setupStarted = dialed
-	conn, release, err := k.dialSelection(ctx, origin, dialed)
-	var current bool
-	if err != nil && ctx.Err() != nil {
-		// The caller's context ending says nothing of whether the device
-		// can set up conns.
-		current = s.originCurrent(origin)
+	var conn C
+	if outerTag == trialFailed {
+		// Its setup just failed as a trial: dialed again, now without the
+		// trial's limit, it could use up the caller's deadline. The alternate
+		// is tried instead, and the selection is left as the pick made it.
+		// A trial that failed only for its destination, or for want of a
+		// network, says nothing of the members, as below.
+		if destinationFailed(trialErr) || noNetwork(trialErr) {
+			return none, trialErr
+		}
+		err = trialErr
 	} else {
-		current = s.noteSelectionSetup(origin, network, err == nil || destinationFailed(err))
-	}
-	if !current {
-		// The member was removed during the setup: its result is no one's.
-		if err == nil {
-			conn.Close()
-			if release != nil {
-				release()
+		origin.setupStarted = dialed
+		var release func()
+		conn, release, err = k.dialSelection(ctx, origin, dialed)
+		if s.isClosed() {
+			// Nothing is charged or failed over to for a group that's gone.
+			if err == nil {
+				conn.Close()
+				if release != nil {
+					release()
+				}
 			}
-			err = errAbandonedDial
+			return none, net.ErrClosed
 		}
-		return none, err
-	}
-	// discarded is set for a setup that succeeded, on a member already failing.
-	discarded := false
-	if err == nil {
-		wrapped := k.wrap(conn, origin, release)
-		// Registered by now, so a release from here on closes it with the
-		// rest; one that came before it was registered is caught here.
-		if !k.recheck() || !s.failedSince(outerTag, N.NetworkName(network), dialed) {
-			return wrapped, nil
+		var current bool
+		if err != nil && ctx.Err() != nil {
+			// The caller's context ending says nothing of whether the device
+			// can set up conns.
+			current = s.originCurrent(origin)
+		} else {
+			current = s.noteSelectionSetup(origin, network, err == nil || destinationFailed(err))
 		}
-		wrapped.Close()
-		err, discarded = errAbandonedDial, true
-	}
-	s.logger.ErrorContext(ctx, err)
-	// A caller giving up says nothing about the member, nor does a server
-	// that answered but couldn't reach the destination, nor a device with no
-	// network to dial on, so nothing is charged or probed; the caller's
-	// deadline expiring does. A device that failed only this member's dial,
-	// as with no route to its address, still tries the alternate.
-	if errors.Is(ctx.Err(), context.Canceled) || destinationFailed(err) || noNetwork(err) {
-		if destinationFailed(err) && confirms(origin, network) {
-			s.confirmDestinationFailure(origin)
+		if !current {
+			// The member was removed during the setup: its result is no one's.
+			if err == nil {
+				conn.Close()
+				if release != nil {
+					release()
+				}
+				err = errAbandonedDial
+			}
+			return none, err
 		}
-		return none, err
-	}
-	if !discarded {
-		s.recordSetupFailure(origin, dialed, network, k.dest(), err)
+		// discarded is set for a setup that succeeded, on a member already failing.
+		discarded := false
+		if err == nil {
+			wrapped := k.wrap(conn, origin, release)
+			// Registered by now, so a release from here on closes it with the
+			// rest; one that came before it was registered is caught here.
+			if !k.recheck() || !s.failedSince(outerTag, N.NetworkName(network), dialed) {
+				return wrapped, nil
+			}
+			wrapped.Close()
+			err, discarded = errAbandonedDial, true
+		}
+		s.logger.ErrorContext(ctx, err)
+		// A caller giving up says nothing about the member, nor does a server
+		// that answered but couldn't reach the destination, nor a device with no
+		// network to dial on, so nothing is charged or probed; the caller's
+		// deadline expiring does. A device that failed only this member's dial,
+		// as with no route to its address, still tries the alternate.
+		if errors.Is(ctx.Err(), context.Canceled) || destinationFailed(err) || noNetwork(err) {
+			if destinationFailed(err) && confirms(origin, network) {
+				s.confirmDestinationFailure(origin)
+			}
+			return none, err
+		}
+		if !discarded {
+			s.recordSetupFailure(origin, dialed, network, k.dest(), err)
+		}
 	}
 
 	// Fast failover: try one alternate from the current rank. The active
@@ -391,7 +420,8 @@ var errAbandonedDial = errors.New("dial abandoned: member failed while it was se
 // conn it returns late is closed. The dial runs under a context derived from
 // ctx, which some outbounds tie their conns to, so a TCP conn comes with a
 // release that cancels it, to run once the conn closes. If ctx ends first, it
-// gives up the same way and returns ctx's error. The dial runs on its own
+// gives up the same way and returns ctx's error, or net.ErrClosed if the
+// group closes first. The dial runs on its own
 // goroutine so giving up never waits on an outbound that ignores ctx.
 func (s *MutableAutoSelect) dialPrimary(ctx context.Context, origin connOrigin, network string, destination M.Socksaddr, dialed time.Time) (net.Conn, func(), error) {
 	o := origin.out
@@ -447,6 +477,8 @@ func (s *MutableAutoSelect) dialPrimary(ctx context.Context, origin connOrigin, 
 			return finish(r)
 		case <-ctx.Done():
 			return abandon(ctx.Err())
+		case <-s.ctx.Done():
+			return abandon(net.ErrClosed)
 		case <-slow.C:
 			s.requestEarlyConfirmation(origin)
 		case <-changed:

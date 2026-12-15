@@ -2049,8 +2049,10 @@ func TestOutage_SuspicionDropsFailureStreaks(t *testing.T) {
 	recordSuccess(s, "a", 100)
 	s.selections[ledger.TCP].tag.Store("a")
 	generation := s.networkGeneration.Load()
-	s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
-	s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now().Add(time.Second), time.Now().Add(time.Second))
+	// Each miss's conn opens after the last was seen, as in a streak.
+	for _, at := range []time.Time{time.Now(), time.Now().Add(time.Second)} {
+		s.noteUnansweredAt(s.originAt("a", generation), "tcp", "", 0, at, at, at)
+	}
 	s.access.Lock()
 	defer s.access.Unlock()
 	require.EqualValues(t, 2, streakCountLocked(s, "a", ledger.TCP, time.Now().Add(time.Second)))
@@ -2689,8 +2691,10 @@ func TestSplitHealthy_StreakBumpKeepsTierOrder(t *testing.T) {
 	addUserFailureN(s, "b", int(s.hist.softFailLimit))
 	addUserFailureN(s, "c", int(s.hist.softFailLimit))
 	generation := s.networkGeneration.Load()
-	s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
-	s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now().Add(time.Second), time.Now().Add(time.Second))
+	// Each miss's conn opens after the last was seen, as in a streak.
+	for _, at := range []time.Time{time.Now(), time.Now().Add(time.Second)} {
+		s.noteUnansweredAt(s.originAt("a", generation), "tcp", "", 0, at, at, at)
+	}
 	s.access.Lock()
 	defer s.access.Unlock()
 	now := time.Now().Add(time.Second)
@@ -4971,6 +4975,183 @@ func TestListenPacket_SetUpAcrossANewEraCountsForNeitherEra(t *testing.T) {
 		_, _, fails, _ := s.historyForLocked("a").snapshot(time.Now(), s.hist.userFailureWindow)
 		assert.Zero(t, fails, "the handle's setup began before the era")
 	})
+}
+
+func TestAnswer_AfterCloseLeavesTheStoredHistory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newConfirmationTestMUR(t, "a", "b")
+		origin := s.originAt("a", s.networkGeneration.Load())
+		chargeTCPReset(s, "a", time.Now())
+		time.Sleep(time.Second)
+		s.Close()
+		// What a group built after this one stored for a.
+		s.history.Store("a", &adapter.TagHistory{LastSuccessDelayMs: 4242})
+		now := time.Now()
+		s.noteAnswer(origin, "tcp", "", 0, now, now)
+		assert.EqualValues(t, 4242, s.history.Load("a").LastSuccessDelayMs, "a closed group's answer writes nothing")
+	})
+}
+
+func TestDial_CloseEndsAPendingSetupWithoutFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		s.selections[ledger.TCP].tag.Store("a")
+		obs["a"].dial = hangUntilDone
+		var bDials atomic.Int32
+		obs["b"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn != "probe.test" {
+				bDials.Add(1)
+			}
+			return probeResponderConn(), nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			conn, err := s.DialContext(ctx, "tcp", metadata.ParseSocksaddr("x.test:443"))
+			if conn != nil {
+				conn.Close()
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		s.Close()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			assert.ErrorIs(t, err, net.ErrClosed)
+		default:
+			// Ended, so the bubble can exit and report this.
+			cancel()
+			<-done
+			t.Fatal("the setup is still pending after Close")
+		}
+		assert.Zero(t, bDials.Load(), "a closed group fails over to no one")
+	})
+}
+
+func TestTrial_DestinationFailureOnThePickTriesNoAlternate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		var aDials atomic.Int32
+		obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn == "probe.test" {
+				return nil, errors.New("probe endpoint down")
+			}
+			aDials.Add(1)
+			return probeResponderConn(), nil
+		}
+		obs["b"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn == "probe.test" {
+				return nil, errors.New("probe endpoint down")
+			}
+			time.Sleep(time.Second)
+			return nil, destinationErr()
+		}
+		generation := s.networkGeneration.Load()
+		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		require.NoError(t, err)
+		conn.Close()
+		seedProbe(s, "a", false, 0)
+		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
+		time.Sleep(3 * time.Second)
+		time.AfterFunc(250*time.Millisecond, func() { seedProbe(s, "a", true, 900) })
+		// b passes a fast probe, so the pick moves to it, as its trial fails.
+		time.AfterFunc(500*time.Millisecond, func() { seedProbe(s, "b", true, 5) })
+		before := aDials.Load()
+		_, err = s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		assert.True(t, destinationFailed(err), "got %v", err)
+		synctest.Wait()
+		assert.Equal(t, before, aDials.Load(), "a destination failure says nothing of b, so no alternate is tried")
+	})
+}
+
+func TestTrial_TimingOutAfterCloseDialsNoSelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		var aDials atomic.Int32
+		obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+			if dest.Fqdn == "probe.test" {
+				return nil, errors.New("probe endpoint down")
+			}
+			aDials.Add(1)
+			return probeResponderConn(), nil
+		}
+		obs["b"].dial = hangUntilDone
+		generation := s.networkGeneration.Load()
+		conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		require.NoError(t, err)
+		conn.Close()
+		seedProbe(s, "a", false, 0)
+		s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
+		time.Sleep(3 * time.Second)
+		before := aDials.Load()
+		time.AfterFunc(time.Second, func() { s.Close() })
+		_, err = s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+		assert.ErrorIs(t, err, net.ErrClosed)
+		// A dial started on its own goroutine lands only after this one returns.
+		synctest.Wait()
+		assert.Equal(t, before, aDials.Load(), "the trial through b timed out after Close")
+	})
+}
+
+func TestTrial_TimedOutMemberIsNotDialedAgainAsThePrimary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// streak soft-demotes the selection with resets instead of a probe
+		// passing, leaving b the only clean member.
+		streak bool
+	}{
+		{"same tier", false},
+		{"only clean member", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newConfirmationTestMUR(t, "a", "b")
+				var aDials, bDials atomic.Int32
+				obs["a"].dialTo = func(_ context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+					if dest.Fqdn == "probe.test" {
+						return nil, errors.New("probe endpoint down")
+					}
+					aDials.Add(1)
+					return probeResponderConn(), nil
+				}
+				obs["b"].dialTo = func(ctx context.Context, dest metadata.Socksaddr) (net.Conn, error) {
+					if dest.Fqdn == "probe.test" {
+						return nil, errors.New("probe endpoint down")
+					}
+					bDials.Add(1)
+					return hangUntilDone(ctx)
+				}
+				generation := s.networkGeneration.Load()
+				conn, err := s.DialContext(context.Background(), "tcp", metadata.Socksaddr{})
+				require.NoError(t, err)
+				conn.Close()
+				seedProbe(s, "a", false, 0)
+				s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
+				time.Sleep(3 * time.Second)
+				if tc.streak {
+					for range consecutiveUserFailureLimit {
+						chargeTCPReset(s, "a", time.Now())
+						time.Sleep(time.Second)
+					}
+				} else {
+					time.AfterFunc(500*time.Millisecond, func() { seedProbe(s, "a", true, 900) })
+				}
+				// b passes a fast probe while its trial hangs.
+				time.AfterFunc(time.Second, func() { seedProbe(s, "b", true, 5) })
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				start := time.Now()
+				conn, err = s.DialContext(ctx, "tcp", metadata.Socksaddr{})
+				require.NoError(t, err)
+				conn.Close()
+				assert.Equal(t, trialSetupTimeout, time.Since(start), "the request falls through to a once b's trial times out")
+				assert.EqualValues(t, 1, bDials.Load(), "b's setup timed out as a trial, so it isn't dialed again")
+				synctest.Wait()
+			})
+		})
+	}
 }
 
 func TestDial_AnswerOnAConnSetUpAcrossAFailureLeavesIt(t *testing.T) {

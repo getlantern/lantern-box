@@ -340,7 +340,7 @@ func (s *MutableAutoSelect) noteTrialAnswer(origin connOrigin, network, dest str
 // recordAnswerLocked is noteAnswer without acting on what the evidence then
 // says, and reports whether the answer counted.
 func (s *MutableAutoSelect) recordAnswerLocked(origin connOrigin, network, dest string, key uint64, opened, at time.Time) bool {
-	if !s.originCurrentLocked(origin) || !s.seenOnItsNetworkLocked(origin.generation, at) || s.lateLocked(origin.out.Tag(), at) {
+	if s.isClosed() || !s.originCurrentLocked(origin) || !s.seenOnItsNetworkLocked(origin.generation, at) || s.lateLocked(origin.out.Tag(), at) {
 		return false
 	}
 	sn := streakNetFor(network)
