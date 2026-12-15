@@ -192,15 +192,16 @@ func (s *MutableAutoSelect) probesCantDecideLocked(network, sticky string) bool 
 
 // noteSelectionSetup records whether a setup on network through origin, the
 // selection's, succeeded, and reports whether origin's membership still
-// holds; if not, nothing is recorded. A conn the device itself failed counts
-// as a failed setup: trials stop until the next one succeeds.
+// holds; if not, nothing is recorded, nor is it for a setup begun before the
+// latest pause, wake or network change. A conn the device itself failed
+// counts as a failed setup: trials stop until the next one succeeds.
 func (s *MutableAutoSelect) noteSelectionSetup(origin connOrigin, network string, ok bool) bool {
 	s.access.Lock()
 	defer s.access.Unlock()
 	if !s.originCurrentLocked(origin) {
 		return false
 	}
-	if t := s.trialsLocked(network); t.owner == origin.owner() && s.matchesGenerationLocked(origin.generation) {
+	if t := s.trialsLocked(network); t.owner == origin.owner() && s.matchesGenerationLocked(origin.generation) && s.setupInEraLocked(origin) {
 		t.setupOK = ok
 	}
 	return true

@@ -86,6 +86,14 @@ func (s *MutableAutoSelect) inEraLocked(started time.Time) bool {
 	return s.evidenceLocked().InEra(started)
 }
 
+// setupInEraLocked reports whether origin's conn's setup began since the
+// latest pause, wake or network change: like a failure begun before then, a
+// setup begun then says nothing of its member since. Caller must hold
+// s.access.
+func (s *MutableAutoSelect) setupInEraLocked(origin connOrigin) bool {
+	return s.inEraLocked(origin.setupStarted)
+}
+
 // networkChange is when the network generation became generation.
 type networkChange struct {
 	generation uint64

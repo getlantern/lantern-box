@@ -805,10 +805,9 @@ func (s *MutableAutoSelect) confirmDestinationFailure(origin connOrigin) {
 }
 
 // confirmableLocked reports whether origin's member is current and its setup
-// began in the current era: like a failure begun before the latest pause, wake
-// or network change, a setup begun then says nothing of the member since.
+// began in the current era.
 func (s *MutableAutoSelect) confirmableLocked(origin connOrigin) bool {
-	return s.originCurrentLocked(origin) && s.inEraLocked(origin.setupStarted)
+	return s.originCurrentLocked(origin) && s.setupInEraLocked(origin)
 }
 
 // requestFailureConfirmation confirms origin's member, the TCP selection, with
@@ -816,7 +815,7 @@ func (s *MutableAutoSelect) confirmableLocked(origin connOrigin) bool {
 func (s *MutableAutoSelect) requestFailureConfirmation(origin connOrigin, replacement string) {
 	s.access.Lock()
 	defer s.access.Unlock()
-	if s.originCurrentLocked(origin) {
+	if s.confirmableLocked(origin) {
 		s.requestFailureConfirmationLocked(origin.out.Tag(), replacement, origin.generation)
 	}
 }

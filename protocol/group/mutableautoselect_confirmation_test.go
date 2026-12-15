@@ -614,3 +614,35 @@ func TestConfirmation_SetupBegunBeforeAPauseConfirmsNothing(t *testing.T) {
 		}
 	}
 }
+
+// TestConfirmation_ChargedFailureBeforeAPauseConfirmsNothing covers a pause and
+// wake landing between a charged failure and its confirmation request.
+func TestConfirmation_ChargedFailureBeforeAPauseConfirmsNothing(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paused=%v", paused), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newConfirmationTestMUR(t, "a", "b")
+				for _, o := range obs {
+					o.dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+				}
+				origin := s.originAt("a", s.networkGeneration.Load())
+				origin.setupStarted = time.Now()
+				time.Sleep(time.Second)
+				if paused {
+					s.onProbePause(pause.EventDevicePaused)
+					time.Sleep(time.Second)
+					s.onProbePause(pause.EventDeviceWake)
+				}
+				s.requestFailureConfirmation(origin, "")
+				s.access.Lock()
+				confirmed := s.members["a"].confirmSequence
+				s.access.Unlock()
+				if paused {
+					assert.Zero(t, confirmed, "a conn set up before the pause requests no confirmation")
+				} else {
+					assert.NotZero(t, confirmed, "the same request with no pause confirms a")
+				}
+			})
+		})
+	}
+}

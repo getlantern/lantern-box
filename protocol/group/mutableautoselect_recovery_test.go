@@ -4651,12 +4651,36 @@ func TestTrial_OldNetworksLocalFailureLeavesTheNewSetup(t *testing.T) {
 		s.access.Lock()
 		s.advanceNetworkLocked()
 		s.access.Unlock()
-		current := s.networkGeneration.Load()
-		s.noteSelectionSetup(s.originAt("a", current), "tcp", true)
+		setUp := s.originAt("a", s.networkGeneration.Load())
+		setUp.setupStarted = time.Now()
+		s.noteSelectionSetup(setUp, "tcp", true)
 		s.noteSelectionSetup(s.originAt("a", old), "tcp", false)
 		s.access.Lock()
 		defer s.access.Unlock()
 		assert.True(t, s.trialsLocked("tcp").setupOK, "a conn from the old network says nothing of this one")
+	})
+}
+
+func TestTrial_PrePauseLocalFailureLeavesTheNewSetup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		for _, o := range obs {
+			o.dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+		}
+		generation := s.networkGeneration.Load()
+		old := s.originAt("a", generation)
+		old.setupStarted = time.Now()
+		time.Sleep(time.Second)
+		s.onProbePause(pause.EventDevicePaused)
+		time.Sleep(time.Second)
+		s.onProbePause(pause.EventDeviceWake)
+		current := s.originAt("a", generation)
+		current.setupStarted = time.Now()
+		require.True(t, s.noteSelectionSetup(current, "tcp", true))
+		assert.True(t, s.noteSelectionSetup(old, "tcp", false), "its membership still holds")
+		s.access.Lock()
+		defer s.access.Unlock()
+		assert.True(t, s.trialsLocked("tcp").setupOK, "a conn set up before the pause says nothing of the setup since")
 	})
 }
 
@@ -5169,13 +5193,15 @@ func TestTrial_TimedOutMemberIsNotDialedAgainAsThePrimary(t *testing.T) {
 		// streak soft-demotes the selection with resets instead of a probe
 		// passing, leaving b the only clean member.
 		streak bool
-		// pausedFirst starts a new era before any of it, so b's skipped
-		// setup is judged against it.
-		pausedFirst bool
+		// pausedFirst starts the era before any of it, so b's skipped setup,
+		// begun with its trial, began in it; pausedDuringTrial pauses and
+		// wakes while b's trial runs, so the setup began before the era.
+		pausedFirst, pausedDuringTrial bool
 	}{
-		{"same tier", false, false},
-		{"only clean member", true, false},
-		{"same tier after a pause", false, true},
+		{"same tier", false, false, false},
+		{"only clean member", true, false, false},
+		{"same tier after a pause", false, true, false},
+		{"same tier, paused during the trial", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -5216,6 +5242,10 @@ func TestTrial_TimedOutMemberIsNotDialedAgainAsThePrimary(t *testing.T) {
 				}
 				// b passes a fast probe while its trial hangs.
 				time.AfterFunc(time.Second, func() { seedProbe(s, "b", true, 5) })
+				if tc.pausedDuringTrial {
+					time.AfterFunc(1500*time.Millisecond, func() { s.onProbePause(pause.EventDevicePaused) })
+					time.AfterFunc(2*time.Second, func() { s.onProbePause(pause.EventDeviceWake) })
+				}
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 				start := time.Now()
@@ -5228,7 +5258,11 @@ func TestTrial_TimedOutMemberIsNotDialedAgainAsThePrimary(t *testing.T) {
 				s.access.Lock()
 				confirmed := s.members["b"].confirmSequence
 				s.access.Unlock()
-				assert.NotZero(t, confirmed, "b, picked and failed over from, is confirmed")
+				if tc.pausedDuringTrial {
+					assert.Zero(t, confirmed, "b's setup began with its trial, before the pause")
+				} else {
+					assert.NotZero(t, confirmed, "b, picked and failed over from, is confirmed")
+				}
 			})
 		})
 	}
