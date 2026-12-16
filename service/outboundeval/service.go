@@ -20,7 +20,9 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/ntp"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 
 	"github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
@@ -87,11 +89,25 @@ type Service struct {
 	closeErr  error
 }
 
+// clockPause retains the private NTP callback because sing leaves it registered on Close.
+type clockPause struct {
+	pause.Manager
+	callback *list.Element[pause.Callback]
+}
+
+func (p *clockPause) RegisterCallback(fn pause.Callback) *list.Element[pause.Callback] {
+	p.callback = p.Manager.RegisterCallback(fn)
+	return p.callback
+}
+
 type runner struct {
-	memory *state
-	ctx    context.Context
-	done   chan struct{}
-	logger log.ContextLogger
+	clockPause  *clockPause
+	clockDone   chan struct{}
+	stateFailed bool
+	memory      *state
+	ctx         context.Context
+	done        chan struct{}
+	logger      log.ContextLogger
 
 	options option.OutboundEvalServiceOptions
 
@@ -195,6 +211,10 @@ func (s *Service) newRunner(ctx context.Context, grant Grant) *runner {
 		r.ctx = service.ExtendContext(ctx)
 		opts := s.ntpOptions
 		opts.Context = r.ctx
+		if manager := service.FromContext[pause.Manager](r.ctx); manager != nil {
+			r.clockPause = &clockPause{Manager: manager}
+			opts.Context = service.ContextWith[pause.Manager](service.ExtendContext(r.ctx), r.clockPause)
+		}
 		clock := ntp.NewService(opts)
 		r.clock, r.timeService = clock, clock
 		service.MustRegister[ntp.TimeService](r.ctx, clock)
@@ -269,8 +289,8 @@ func (g *Grant) normalized() (Grant, error) {
 
 // Update copies the latest grant without waiting for the old run to stop.
 // A nil, expired or invalid grant withdraws authorization. Identical updates
-// leave an active or completed run alone. Update is safe to call concurrently
-// and returns os.ErrClosed after shutdown.
+// retry after a state I/O failure and leave active or completed runs alone.
+// Update is safe to call concurrently and returns os.ErrClosed after shutdown.
 func (s *Service) Update(grant *Grant) error {
 	next, err := grant.normalized()
 	s.mu.Lock()
@@ -343,8 +363,11 @@ func (s *Service) supervise() {
 		if ctx.Err() == context.DeadlineExceeded && s.ctx.Err() == nil {
 			s.logger.Info("outbound evaluation grant expired")
 		}
-		cancel()
 		s.mu.Lock()
+		if errors.Is(err, errStateUnsaved) && ctx.Err() == nil {
+			s.desired = Grant{}
+		}
+		cancel()
 		s.cancelRun = nil
 		if s.ctx.Err() != nil {
 			s.done <- err
@@ -353,13 +376,20 @@ func (s *Service) supervise() {
 		}
 		s.mu.Unlock()
 		if err != nil {
-			s.logger.Warn("outbound evaluation cleanup failed: ", err)
+			s.logger.Warn("outbound evaluation stopped: ", err)
 		}
 	}
 }
 
 func (s *Service) evaluate(ctx context.Context, g Grant) error {
-	if path := s.options.StatePath; path != "" {
+	path := s.options.StatePath
+	if path != "" {
+		dir, name := filepath.Split(path)
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return fmt.Errorf("%w: cannot resolve state directory", errStateUnsaved)
+		}
+		path = filepath.Join(resolved, name)
 		release, err := s.claimState(ctx, path)
 		if err != nil {
 			return nil
@@ -370,13 +400,25 @@ func (s *Service) evaluate(ctx context.Context, g Grant) error {
 		return nil
 	}
 	r := s.makeRunner(ctx, g)
+	r.options.StatePath = path
 	r.done = make(chan struct{})
 	go r.run()
 	select {
 	case <-r.done:
 	case <-ctx.Done():
 	}
-	return r.stop()
+	err := r.stop()
+	if r.clockDone != nil {
+		// A replacement must wait for the first sync, but box shutdown must not.
+		select {
+		case <-r.clockDone:
+		case <-s.ctx.Done():
+		}
+	}
+	if r.stateFailed {
+		return errors.Join(errStateUnsaved, err)
+	}
+	return err
 }
 
 func (r *runner) stop() error {

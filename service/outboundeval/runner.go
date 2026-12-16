@@ -39,7 +39,7 @@ func (s *runner) run() {
 		return
 	}
 	if spent, err := s.restoreState(); err != nil {
-		s.logger.Warn("outbound evaluation state unusable; requesting nothing: ", err)
+		s.stateFailed = true
 		return
 	} else if spent {
 		s.logger.Info("outbound evaluation token already used; requesting nothing")
@@ -51,10 +51,15 @@ func (s *runner) run() {
 	synced, runEnded := make(chan struct{}), make(chan struct{})
 	defer close(runEnded)
 	if s.clock != nil {
+		s.clockDone = make(chan struct{})
 		go func() {
+			defer close(s.clockDone)
 			_ = s.clock.Start()
 			close(synced)
 			<-runEnded
+			if p := s.clockPause; p != nil && p.callback != nil {
+				p.UnregisterCallback(p.callback)
+			}
 			_ = s.clock.Close()
 		}()
 	} else {
@@ -83,7 +88,7 @@ func (s *runner) run() {
 	for {
 		err := s.runCycle()
 		if errors.Is(err, errStateUnsaved) {
-			s.logger.Warn("outbound evaluation stopped: ", err)
+			s.stateFailed = true
 			return
 		}
 		// A final response still spends the token if it races cancellation.

@@ -15,7 +15,9 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/ntp"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/pause"
 	"github.com/stretchr/testify/require"
 )
 
@@ -127,8 +129,25 @@ func TestUpdateWaitsForPreviousRunAndCoalesces(t *testing.T) {
 }
 
 func TestCloseTimeoutKeepsStateExclusive(t *testing.T) {
+	testStateHandoff(t, false)
+}
+
+func TestCloseTimeoutKeepsAliasedStateExclusive(t *testing.T) {
+	testStateHandoff(t, true)
+}
+
+func testStateHandoff(t *testing.T, alias bool) {
 	synctest.Test(t, func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "state")
+		dir := t.TempDir()
+		path := filepath.Join(dir, "state")
+		other := path
+		if alias {
+			link := filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(dir, link); err != nil {
+				t.Skipf("directory symlink unavailable: %v", err)
+			}
+			other = filepath.Join(link, "state")
+		}
 		release := make(chan struct{})
 		first, _ := liveService(t, path, func(w http.ResponseWriter, r *http.Request) {
 			<-release
@@ -142,7 +161,7 @@ func TestCloseTimeoutKeepsStateExclusive(t *testing.T) {
 		require.NoError(t, first.Close())
 		require.Equal(t, closeGracePeriod, time.Since(start))
 		api := newControlAPI()
-		second, _ := liveService(t, path, api.handler(t))
+		second, _ := liveService(t, other, api.handler(t))
 		require.NoError(t, second.Start(A.StartStateStarted))
 		require.NoError(t, second.Update(testGrant("a")))
 		time.Sleep(time.Minute)
@@ -378,5 +397,100 @@ func TestGrantLogsOmitCredentials(t *testing.T) {
 		for _, sensitive := range []string{"secret-first", "secret-second", path, "report-token", "private-country", "PRIVATE-COUNTRY"} {
 			require.NotContains(t, output, sensitive)
 		}
+	})
+}
+
+func TestGrantRetryAfterStateFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "missing")
+		path := filepath.Join(dir, "state")
+		api := newControlAPI()
+		handler, count, _ := countingAcquires(t, api.handler(t))
+		s, _ := liveService(t, path, handler)
+		g := testGrant("a")
+		require.NoError(t, s.Start(A.StartStateStarted))
+		require.NoError(t, s.Update(g))
+		synctest.Wait()
+		require.NoError(t, os.Mkdir(dir, 0700))
+		require.NoError(t, os.WriteFile(path, []byte("{"), 0600))
+		require.NoError(t, s.Update(g))
+		synctest.Wait()
+		require.NoError(t, os.Remove(path))
+		time.Sleep(time.Minute)
+		require.Zero(t, count.Load())
+		require.NoError(t, s.Update(g))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Len(t, api.reports(), 1)
+		require.NoError(t, s.Update(g))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 1, count.Load())
+	})
+}
+
+func TestGrantHandoffWaitsForClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		api := newControlAPI()
+		s, _ := liveService(t, "", api.handler(t))
+		clock := &blockingClock{release: make(chan struct{})}
+		makeRunner := s.makeRunner
+		var started []string
+		s.makeRunner = func(ctx context.Context, g Grant) *runner {
+			started = append(started, g.Token)
+			r := makeRunner(ctx, g)
+			if g.Token == "a" {
+				r.clock = clock
+			}
+			return r
+		}
+		require.NoError(t, s.Start(A.StartStateStarted))
+		require.NoError(t, s.Update(testGrant("a")))
+		synctest.Wait()
+		require.NoError(t, s.Update(testGrant("b")))
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Equal(t, []string{"a"}, started)
+		close(clock.release)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.True(t, clock.closed.Load())
+		require.Equal(t, []string{"a", "b"}, started)
+		require.Len(t, api.reports(), 1)
+	})
+}
+
+type trackedPause struct {
+	pause.Manager
+	callbacks list.List[pause.Callback]
+}
+
+func (p *trackedPause) RegisterCallback(fn pause.Callback) *list.Element[pause.Callback] {
+	return p.callbacks.PushBack(fn)
+}
+
+func (p *trackedPause) UnregisterCallback(e *list.Element[pause.Callback]) {
+	p.callbacks.Remove(e)
+}
+
+func TestPrivateClockReleasesPauseCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := pause.WithDefaultManager(targetContext(context.Background()))
+		manager := &trackedPause{Manager: service.FromContext[pause.Manager](ctx)}
+		service.MustRegister[pause.Manager](ctx, manager)
+		created, err := NewService(ctx, log.NewNOPFactory().Logger(), "eval", testOptions())
+		require.NoError(t, err)
+		s := created.(*Service)
+		s.ntpOptions.Dialer = &stubOutbound{address: "bad address"}
+		r := s.newRunner(s.ctx, s.desired)
+		require.Same(t, manager, service.FromContext[pause.Manager](r.ctx))
+		r.done = make(chan struct{})
+		go r.run()
+		synctest.Wait()
+		require.Equal(t, 1, manager.callbacks.Len())
+		require.NoError(t, s.Close())
+		require.NoError(t, r.stop())
+		<-r.clockDone
+		require.Zero(t, manager.callbacks.Len())
 	})
 }

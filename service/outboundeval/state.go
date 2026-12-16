@@ -32,7 +32,6 @@ const progressRetention = 24 * time.Hour
 var activePaths sync.Map
 
 func (s *Service) claimState(ctx context.Context, path string) (func(), error) {
-	path = filepath.Clean(path)
 	done := make(chan struct{})
 	for {
 		owner, busy := activePaths.LoadOrStore(path, done)
