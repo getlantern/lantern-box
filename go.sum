@@ -299,8 +299,8 @@ github.com/getlantern/ops v0.0.0-20190325191751-d70cb0d6f85f/go.mod h1:D5ao98qkA
 github.com/getlantern/ops v0.0.0-20220713155959-1315d978fff7/go.mod h1:D5ao98qkA6pxftxoqzibIBBrLSUli+kYnJqrgBf9cIA=
 github.com/getlantern/ops v0.0.0-20231025133620-f368ab734534 h1:3BwvWj0JZzFEvNNiMhCu4bf60nqcIuQpTYb00Ezm1ag=
 github.com/getlantern/ops v0.0.0-20231025133620-f368ab734534/go.mod h1:ZsLfOY6gKQOTyEcPYNA9ws5/XHZQFroxqCOhHjGcs9Y=
-github.com/getlantern/outline-sdk v0.1.0-lantern.1 h1:qI1IPiw/5snxkSUvB0lgn/5FEtYJf15GHilLN+oxonk=
-github.com/getlantern/outline-sdk v0.1.0-lantern.1/go.mod h1:nKZlO//e/sRFk+rp8gm8EJ5RasDSyY+fGDNSd3I2iaA=
+github.com/getlantern/outline-sdk v0.1.1-lantern.2 h1:cTCDP9vPx14jZ3UF2VQbXLaJr3m/NI3nfHI5tp2CMUA=
+github.com/getlantern/outline-sdk v0.1.1-lantern.2/go.mod h1:7mA/rT1uGqwQtyyyvyN5DSU9INwcZScQn0YqDmqrr/g=
 github.com/getlantern/outline-sdk/x v0.3.0-lantern.3 h1:eecYZ3dpduNphJEqWCFK9yFg7IzdetukTI3wkmW9gRc=
 github.com/getlantern/outline-sdk/x v0.3.0-lantern.3/go.mod h1:Iv6LLO6GMmnVQI3ktJz9kGREOU4dVrwEqKdJAhRKo5s=
 github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded h1:vH2G0xioKMdV6NpGI0MbNTeuof0qeOl5RragE3vejqk=

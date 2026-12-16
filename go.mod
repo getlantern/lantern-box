@@ -36,12 +36,12 @@ replace github.com/quic-go/quic-go => github.com/getlantern/quic-go-unbounded-fo
 // x releases include them.
 replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.0-lantern.3
 
-// v0.1.0 plus getlantern/outline-sdk#5: DNS queries end when their context is
-// cancelled, a failed DNS-over-TLS handshake closes its socket, and idle
-// DNS-over-HTTPS connections close. The per-site strategy searches make many
-// resolvers, so these would otherwise hold sockets. Drop once an upstream
-// release includes them.
-replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.0-lantern.1
+// v0.1.1 plus getlantern/outline-sdk#5 and #21: DNS queries end when their
+// context is cancelled, a failed DNS-over-TLS handshake closes its socket, and
+// idle DNS-over-HTTPS connections close after 5 seconds. The per-site strategy
+// searches make many resolvers, so these would otherwise hold sockets. Drop
+// once an upstream release includes them.
+replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.1-lantern.2
 
 // sing-box/sing-tun/tailscale need gvisor's v0.0.0-20260727.0-sing-box-mod.1
 // API (WritePacketDirect, the new udp.NewForwarder signature). That tag's first
