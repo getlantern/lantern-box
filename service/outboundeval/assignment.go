@@ -27,7 +27,7 @@ type windowTargets func(ctx context.Context) (candidate, control A.Outbound, rel
 // runAssignment fails at the first window it cannot attest, whether
 // attestation fails or the assignment ends first, because the server refuses a
 // report with an unattested window.
-func (s *Service) runAssignment(ctx context.Context, targets windowTargets, assignment Assignment) (Report, error) {
+func (s *runner) runAssignment(ctx context.Context, targets windowTargets, assignment Assignment) (Report, error) {
 	report := Report{
 		ReportToken:    assignment.ReportToken,
 		IdempotencyKey: assignment.ID,
@@ -46,7 +46,7 @@ func (s *Service) runAssignment(ctx context.Context, targets windowTargets, assi
 // runWindow measures through targets opened for the window alone, as a fresh
 // session would: one an earlier window established could outlive a block on
 // new connections.
-func (s *Service) runWindow(
+func (s *runner) runWindow(
 	ctx context.Context,
 	targets windowTargets,
 	assignment Assignment,
@@ -147,7 +147,7 @@ func (s *Service) runWindow(
 // The pair's worst case is saved as spent before it is measured, so a restart
 // that cuts the pair short still counts it; measurePair measures nothing once
 // the progress cannot be saved.
-func (s *Service) measurePair(
+func (s *runner) measurePair(
 	ctx context.Context,
 	candidate, control A.Outbound,
 	target string,
@@ -167,13 +167,13 @@ func (s *Service) measurePair(
 }
 
 // windowSpacing is the wait before each of sample's windows.
-func (s *Service) windowSpacing(sample SampleSpec) time.Duration {
+func (s *runner) windowSpacing(sample SampleSpec) time.Duration {
 	return max(sample.freshSessionDelay(), time.Duration(s.options.MinFreshSessionDelay))
 }
 
 // attestWindow proves the address this window measures from, retrying a failure
 // a later attempt may clear.
-func (s *Service) attestWindow(ctx context.Context, challenge WindowChallenge) (Attestation, error) {
+func (s *runner) attestWindow(ctx context.Context, challenge WindowChallenge) (Attestation, error) {
 	request := AttestationRequest{Challenge: challenge.Challenge}
 	var err error
 	for attempt := 1; attempt <= attestAttempts; attempt++ {

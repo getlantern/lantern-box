@@ -152,9 +152,9 @@ func assignmentWithOutbounds() Assignment {
 	return assignment
 }
 
-func serviceWithAssignmentManager(t *testing.T) (*Service, *assignmentTestManager) {
+func serviceWithAssignmentManager(t *testing.T) (*testRunner, *assignmentTestManager) {
 	t.Helper()
-	s := newTestService(t, testOptions())
+	s := newTestRunner(t, testOptions())
 	manager := &assignmentTestManager{outbounds: map[string]A.Outbound{
 		"candidate": testCandidate(), "direct": testControl(),
 	}}
@@ -390,14 +390,15 @@ func TestCloseDuringAssignmentOutboundCreation(t *testing.T) {
 // Not in a synctest bubble: a goroutine waiting on a mutex does not let its
 // clock advance.
 func TestCloseDoesNotOutwaitItsGracePeriodForAStalledCreation(t *testing.T) {
-	s, manager := serviceWithAssignmentManager(t)
+	s, manager := liveService(t, "", newControlAPI().handler(t))
 	creating, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
 	manager.onCreate = func(context.Context) {
 		close(creating)
 		<-release
 	}
-	go func() { _, _ = s.measureAssignment(assignmentWithOutbounds()) }()
+	require.NoError(t, s.Start(A.StartStateStarted))
+	require.NoError(t, s.Update(testGrant("a")))
 	<-creating
 	start := time.Now()
 

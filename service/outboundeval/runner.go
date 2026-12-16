@@ -32,11 +32,14 @@ var (
 	errReportRefused = errors.New("outbound evaluation report refused")
 )
 
-func (s *Service) run() {
+func (s *runner) run() {
 	defer close(s.done)
 	defer s.logger.Info("outbound evaluation runner stopped")
+	if s.ctx.Err() != nil {
+		return
+	}
 	if spent, err := s.restoreState(); err != nil {
-		s.logger.Warn("outbound evaluation state unusable; requesting nothing: ", err)
+		s.stateFailed = true
 		return
 	} else if spent {
 		s.logger.Info("outbound evaluation token already used; requesting nothing")
@@ -48,17 +51,22 @@ func (s *Service) run() {
 	synced, runEnded := make(chan struct{}), make(chan struct{})
 	defer close(runEnded)
 	if s.clock != nil {
+		s.clockDone = make(chan struct{})
 		go func() {
+			defer close(s.clockDone)
 			_ = s.clock.Start()
 			close(synced)
 			<-runEnded
+			if p := s.clockPause; p != nil && p.callback != nil {
+				p.UnregisterCallback(p.callback)
+			}
 			_ = s.clock.Close()
 		}()
 	} else {
 		close(synced)
 	}
 	if !s.expiresAt.IsZero() {
-		s.logger.Info("outbound evaluation runner started; resuming an assignment acquired before a restart")
+		s.logger.Info("outbound evaluation runner started; resuming a saved assignment")
 	} else {
 		s.logger.Info("outbound evaluation runner started; first poll in ", time.Duration(s.options.PollInterval))
 		if !sleepContext(s.ctx, time.Duration(s.options.PollInterval)) {
@@ -80,11 +88,10 @@ func (s *Service) run() {
 	for {
 		err := s.runCycle()
 		if errors.Is(err, errStateUnsaved) {
-			s.logger.Warn("outbound evaluation stopped: ", err)
+			s.stateFailed = true
 			return
 		}
-		// A final answer that arrives as Close cancels the cycle still spends
-		// the token.
+		// A final response still spends the token if it races cancellation.
 		if s.settled(err) {
 			s.recordTokenSpent()
 			return
@@ -112,11 +119,9 @@ func (s *Service) run() {
 	}
 }
 
-// stopAtExpiry reports whether the runner stops because its clock says the
-// assignment expired, spending the token unless it holds a report. A held
-// report stays on disk: the clock may be wrong, so only the server's answer to
-// a later start, or the state file's retention, retires it.
-func (s *Service) stopAtExpiry() bool {
+// stopAtExpiry reports whether local assignment expiry stops the runner.
+// It retains pending reports because the local clock may be wrong.
+func (s *runner) stopAtExpiry() bool {
 	if !s.expired() {
 		return false
 	}
@@ -129,15 +134,19 @@ func (s *Service) stopAtExpiry() bool {
 	return true
 }
 
-// restoreState reports whether the state file records the token as spent, and
-// otherwise resumes the progress a previous run saved.
-func (s *Service) restoreState() (spent bool, err error) {
-	if s.options.StatePath == "" {
-		return false, nil
+// restoreState reports whether the token is spent and resumes any unfinished assignment.
+func (s *runner) restoreState() (spent bool, err error) {
+	var saved *progress
+	resume := func(current *state) {
+		spent, saved = current.resume(tokenDigest(s.options.Token), progress{RequestKey: s.requestKey})
 	}
-	removeStaleTemps(s.options.StatePath)
-	// The key goes to disk before any request can bind an assignment to it.
-	spent, saved, err := resumeToken(s.options.StatePath, s.options.Token, progress{RequestKey: s.requestKey})
+	if path := s.options.StatePath; path != "" {
+		removeStaleTemps(path)
+		// Persist the key before any request can bind an assignment to it.
+		err = updateState(path, resume)
+	} else {
+		resume(s.memory)
+	}
 	if err != nil || spent || saved == nil {
 		return spent, err
 	}
@@ -145,33 +154,39 @@ func (s *Service) restoreState() (spent bool, err error) {
 	s.expiresAt = saved.ExpiresAt
 	s.spentBytes = saved.SpentBytes
 	s.report = saved.Report
+	s.logger.Debug("outbound evaluation progress restored; spent_bytes=", s.spentBytes,
+		", pending_report=", s.report != nil)
 	return false, nil
 }
 
-func (s *Service) saveProgress() {
+func (s *runner) saveProgress() {
 	if err := s.trySaveProgress(); err != nil {
 		s.logger.Warn("save outbound evaluation progress: ", err)
 	}
 }
 
-func (s *Service) trySaveProgress() error {
-	if s.options.StatePath == "" {
-		return nil
-	}
-	err := saveProgress(s.options.StatePath, s.options.Token, progress{
+func (s *runner) trySaveProgress() error {
+	saved := progress{
 		RequestKey: s.requestKey,
 		ExpiresAt:  s.expiresAt,
 		SpentBytes: s.spentBytes,
 		Report:     s.report,
-	})
+	}
+	if s.options.StatePath == "" {
+		s.memory.save(tokenDigest(s.options.Token), saved)
+		return nil
+	}
+	err := saveProgress(s.options.StatePath, s.options.Token, saved)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errStateUnsaved, err)
 	}
 	return nil
 }
 
-func (s *Service) recordTokenSpent() {
+func (s *runner) recordTokenSpent() {
 	if s.options.StatePath == "" {
+		s.memory.spend(tokenDigest(s.options.Token))
+		s.memory.retire()
 		return
 	}
 	if err := recordToken(s.options.StatePath, s.options.Token); err != nil {
@@ -181,20 +196,20 @@ func (s *Service) recordTokenSpent() {
 
 // untilExpiry returns a context that ends with s.ctx or at the acquired
 // assignment's expiry, whichever comes first.
-func (s *Service) untilExpiry() (context.Context, context.CancelFunc) {
+func (s *runner) untilExpiry() (context.Context, context.CancelFunc) {
 	if s.expiresAt.IsZero() {
 		return context.WithCancel(s.ctx)
 	}
 	return context.WithTimeout(s.ctx, s.expiresAt.Sub(s.timeService.TimeFunc()()))
 }
 
-func (s *Service) expired() bool {
+func (s *runner) expired() bool {
 	return !s.expiresAt.IsZero() && !s.timeService.TimeFunc()().Before(s.expiresAt)
 }
 
 // settled reports whether the cycle that returned err settled the assignment for
 // good, and logs how when it did.
-func (s *Service) settled(err error) bool {
+func (s *runner) settled(err error) bool {
 	var status apiError
 	switch {
 	case err == nil:
@@ -212,7 +227,7 @@ func (s *Service) settled(err error) bool {
 	return true
 }
 
-func (s *Service) runCycle() error {
+func (s *runner) runCycle() error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
@@ -239,7 +254,7 @@ func (s *Service) runCycle() error {
 	return err
 }
 
-func (s *Service) acquireAndMeasure() (Report, error) {
+func (s *runner) acquireAndMeasure() (Report, error) {
 	s.logger.Trace("requesting outbound evaluation assignment")
 	s.lastAsk = time.Now()
 	assignment, err := s.api.acquire(s.options.Token, AssignmentRequest{
@@ -285,7 +300,7 @@ func (s *Service) acquireAndMeasure() (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	// A grid Close cut short is padded, which is no report to send.
+	// Cancellation can leave a padded grid that must never be submitted.
 	if err := s.ctx.Err(); err != nil {
 		return Report{}, err
 	}
@@ -298,7 +313,7 @@ func (s *Service) acquireAndMeasure() (Report, error) {
 // failures, and returns errAssignmentEnded once the assignment has expired,
 // after which the server accepts no report. The first attempt goes out whatever
 // the local clock says, since that clock may be wrong.
-func (s *Service) submitReport(report Report) error {
+func (s *runner) submitReport(report Report) error {
 	var err error
 	for attempt := 1; attempt <= submitAttempts; attempt++ {
 		if err := s.ctx.Err(); err != nil {
