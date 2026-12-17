@@ -207,7 +207,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	// A trial due goes first: the probes a release waits on can't decide.
 	trial, ok := s.takeTrial(network)
 	if !ok {
-		if err := s.awaitStreakReplacement(ctx, network); err != nil {
+		if err := s.awaitReplacement(ctx, network); err != nil {
 			return none, err
 		}
 		trial, ok = s.takeTrial(network)
@@ -388,7 +388,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 // than those in exclude, and returns the conn's origin by route, captured as
 // it picks it. With none excluded, it picks the selection.
 func (s *MutableAutoSelect) selectOrigin(network string, route routeKind, exclude ...string) (connOrigin, error) {
-	if network != N.NetworkTCP && network != N.NetworkUDP {
+	if !supportedNetwork(network) {
 		return connOrigin{}, fmt.Errorf("network %s not supported", network)
 	}
 	s.access.Lock()
