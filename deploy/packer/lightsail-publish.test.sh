@@ -14,11 +14,13 @@ cleanup() {
 trap cleanup EXIT
 
 # make_fakes prints a dir holding fake aws and ssh. Each logs one line per call to
-# $FAKE_DIR/calls. aws state (instance running/stopped) lives in files there.
+# $FAKE_DIR/calls, and ssh appends what it was sent to $FAKE_DIR/stdin. The fake
+# instance reports stopping for one poll after stop-instance, and a snapshot of an
+# instance that is not stopped, or an import of a non-RSA key, fails as AWS would.
 # Knobs: FAKE_PROVISION_FAIL=1 fails the provision.sh ssh call; FAKE_COPY_FAIL=<region>
 # fails copy-snapshot there; FAKE_NEVER_AVAILABLE=<region> keeps that region's snapshot
-# pending; FAKE_SNAPS (oldest first), FAKE_INSTANCES_JSON and FAKE_KEYPAIRS_JSON feed
-# prune's listings.
+# pending; FAKE_SNAPS_JSON, FAKE_INSTANCES_JSON and FAKE_KEYPAIRS_JSON feed prune's
+# listings; deleting the snapshot FAKE_GONE answers NotFoundException.
 make_fakes() {
   local dir
   dir=$(mktemp -d)
@@ -33,12 +35,18 @@ case "$cmd" in
   get-instance)
     if [[ "$*" == *publicIpAddress* ]]; then echo 203.0.113.5
     elif [ -f "$d/stopped" ]; then echo stopped
+    elif [ -f "$d/stopping" ]; then echo stopping; mv "$d/stopping" "$d/stopped"
     else echo running; fi ;;
-  stop-instance) touch "$d/stopped" ;;
+  stop-instance) touch "$d/stopping" ;;
+  import-key-pair) [[ "$*" == *"--public-key-base64 ssh-rsa "* ]] || { echo "InvalidInputException: key type" >&2; exit 254; } ;;
+  create-instance-snapshot) [ -f "$d/stopped" ] || { echo "InvalidInputException: instance is not stopped" >&2; exit 254; } ;;
+  delete-instance-snapshot)
+    [[ -n "${FAKE_GONE:-}" && "$*" == *"--instance-snapshot-name $FAKE_GONE"* ]] &&
+      { echo "An error occurred (NotFoundException) when calling DeleteInstanceSnapshot" >&2; exit 254; } ;;
   get-instance-snapshot)
     if [ "$region" = "${FAKE_NEVER_AVAILABLE:-}" ]; then echo pending; else echo available; fi ;;
   copy-snapshot) [ "$region" = "${FAKE_COPY_FAIL:-}" ] && exit 1 ;;
-  get-instance-snapshots) echo "${FAKE_SNAPS:-}" ;;
+  get-instance-snapshots) echo "${FAKE_SNAPS_JSON:-{\"instanceSnapshots\":[]\}}" ;;
   get-instances) echo "${FAKE_INSTANCES_JSON:-{\"instances\":[]\}}" ;;
   get-key-pairs) echo "${FAKE_KEYPAIRS_JSON:-{\"keyPairs\":[]\}}" ;;
 esac
@@ -47,7 +55,7 @@ FAKE
   cat >"$dir/ssh" <<'FAKE'
 #!/usr/bin/env bash
 echo "ssh ${*: -1}" >>"$FAKE_DIR/calls"
-cat >/dev/null
+{ echo "### ${*: -1}"; cat; } >>"$FAKE_DIR/stdin"
 [[ "$*" == *VERSION=* && -n "${FAKE_PROVISION_FAIL:-}" ]] && exit 1
 exit 0
 FAKE
@@ -60,10 +68,11 @@ run() {
   dir=$(make_fakes)
   TMP_DIRS+=("$dir")
   export FAKE_DIR="$dir"
-  OUT=$(PATH="$dir:$PATH" POLL_SECS=0 SNAPSHOT_POLLS=3 GITHUB_STEP_SUMMARY="$dir/summary" "$@" 2>&1)
+  OUT=$(PATH="$dir:$PATH" POLL_SECS=0 SNAPSHOT_POLLS=3 COPY_SECS=1 GITHUB_STEP_SUMMARY="$dir/summary" "$@" 2>&1)
   RC=$?
   CALLS=$(cat "$dir/calls" 2>/dev/null)
   SUMMARY=$(cat "$dir/summary" 2>/dev/null)
+  SENT=$(LC_ALL=C tr -d '\000' <"$dir/stdin" 2>/dev/null)
 }
 
 expect() { # expect <name> <condition-result> <detail>
@@ -94,6 +103,13 @@ has "$CALLS" "delete-instance --region eu-central-1 --instance-name build-lanter
 has "$CALLS" "delete-key-pair --region eu-central-1 --key-pair-name build-lantern-box-1.2.3-"; expect "deletes the key pair" $? "$CALLS"
 has "$CALLS" "--instance-snapshot-name lantern-box-1.2.3-"; expect "snapshot named lantern-box-<version>-<time>" $? "$CALLS"
 has "$SUMMARY" "ap-southeast-1: available"; expect "summary lists regions" $? "$SUMMARY"
+has "$SENT" "blocked-roots.sha256"; expect "uploads the trust bundle" $? "(ssh input)"
+has "$SENT" "$(head -1 "${SCRIPT_DIR}/otelcol.yaml")"; expect "uploads otelcol.yaml" $? "(ssh input)"
+for want in "cloud-init clean --logs --seed" "truncate -s 0 /etc/machine-id" "rm -f /etc/ssh/ssh_host_*" \
+  ": > /home/ubuntu/.ssh/authorized_keys" "passwd -l ubuntu"; do
+  has "$SENT" "$want"; expect "generalizes: $want" $? "(ssh input)"
+done
+before "$SENT" "set -euo pipefail" "cloud-init clean"; expect "generalizes after provisioning" $? "(ssh input)"
 
 # 2. A failed provision never snapshots and still cleans up.
 run env FAKE_PROVISION_FAIL=1 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
@@ -110,18 +126,23 @@ has "$SUMMARY" "ap-southeast-1: FAILED"; expect "stuck copy named" $? "$SUMMARY"
 has "$SUMMARY" "eu-west-2: available"; expect "other regions still land" $? "$SUMMARY"
 has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after copy failures" $? "$CALLS"
 
-# 4. Prune keeps the newest KEEP snapshots and removes stale build instances only.
+# 4. Prune keeps the newest KEEP snapshots across the whole listing, and removes
+#    stale build instances and key pairs only.
 old=$(TZ=UTC date -u -r $(($(date +%s) - 8 * 3600)) +%Y-%m-%dT%H:%M:%S.000000+00:00 2>/dev/null ||
   date -u -d "-8 hours" +%Y-%m-%dT%H:%M:%S.000000+00:00)
 new=$(TZ=UTC date -u +%Y-%m-%dT%H:%M:%S.000000+00:00)
-run env FAKE_SNAPS="lantern-box-1-a lantern-box-1-b lantern-box-1-c lantern-box-1-d lantern-box-1-e" \
+snap() { printf '{"name":"%s","createdAt":"2026-12-%02dT00:00:00+00:00","state":"%s"}' "$1" "$2" "${3:-available}"; }
+snaps="{\"instanceSnapshots\":[$(snap lantern-box-1-e 5),$(snap lantern-box-1-a 1),$(snap lantern-box-1-d 4),$(snap other-snap 1),$(snap lantern-box-1-c 3),$(snap lantern-box-1-f 6 pending),$(snap lantern-box-1-b 2)]}"
+run env FAKE_SNAPS_JSON="$snaps" FAKE_GONE=lantern-box-1-a \
   FAKE_INSTANCES_JSON="{\"instances\":[{\"name\":\"build-lantern-box-old\",\"createdAt\":\"$old\"},{\"name\":\"build-lantern-box-new\",\"createdAt\":\"$new\"},{\"name\":\"lc-vps-x\",\"createdAt\":\"$old\"}]}" \
   FAKE_KEYPAIRS_JSON="{\"keyPairs\":[{\"name\":\"build-lantern-box-oldkey\",\"createdAt\":\"$old\"},{\"name\":\"build-lantern-box-newkey\",\"createdAt\":\"$new\"},{\"name\":\"someone-else\",\"createdAt\":\"$old\"}]}" \
   KEEP=3 REGIONS=eu-central-1 bash "$PUBLISH" prune
-expect "prune succeeds" "$RC" "$OUT"
+expect "prune succeeds, an already-deleted snapshot included" "$RC" "$OUT"
 has "$CALLS" "--instance-snapshot-name lantern-box-1-a"; expect "deletes the oldest snapshot" $? "$CALLS"
 has "$CALLS" "--instance-snapshot-name lantern-box-1-b"; expect "deletes the second oldest" $? "$CALLS"
 lacks "$CALLS" "--instance-snapshot-name lantern-box-1-c"; expect "keeps the newest three" $? "$CALLS"
+lacks "$CALLS" "--instance-snapshot-name lantern-box-1-f"; expect "never deletes a pending copy" $? "$CALLS"
+lacks "$CALLS" "--instance-snapshot-name other-snap"; expect "never touches other snapshots" $? "$CALLS"
 has "$CALLS" "--instance-name build-lantern-box-old"; expect "deletes a stale build instance" $? "$CALLS"
 lacks "$CALLS" "--instance-name build-lantern-box-new"; expect "keeps a running build" $? "$CALLS"
 lacks "$CALLS" "--instance-name lc-vps-x"; expect "never touches route boxes" $? "$CALLS"
@@ -134,5 +155,9 @@ run env REGIONS=eu-central-1 bash "$PUBLISH" build
 expect "VERSION required" "$(failed)" "rc=$RC"
 run env VERSION=1 bash "$PUBLISH" build
 expect "REGIONS required" "$(failed)" "rc=$RC"
+run env bash "$PUBLISH" prune
+expect "REGIONS required for prune" "$(failed)" "rc=$RC"
+run env REGIONS=" , ," bash "$PUBLISH" prune
+expect "an empty region list fails prune" "$(failed)" "rc=$RC"
 
 exit "$FAILED"

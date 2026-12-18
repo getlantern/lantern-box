@@ -20,28 +20,49 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SNAPSHOT_PREFIX="lantern-box-"
 BUILD_PREFIX="build-lantern-box-"
 BLUEPRINT="${LIGHTSAIL_BLUEPRINT:-ubuntu_24_04}"
-# The smallest dual-stack bundle: a snapshot only launches into a bundle of the
-# same size or larger, so building small keeps every bundle lantern-cloud uses open.
-BUNDLE="${LIGHTSAIL_BUILD_BUNDLE:-nano_3_0}"
+# The smallest dual-stack bundle, and not configurable: a snapshot only launches
+# into a bundle of the same size or larger, and lantern-cloud launches every
+# bundle it uses from these snapshots.
+BUNDLE="nano_3_0"
 KEEP="${KEEP:-3}"
 POLL_SECS="${POLL_SECS:-10}"
 # Poll counts; at POLL_SECS=10, not counting each poll's own time: boot and SSH
-# 10min each, stop 10min, snapshot and each copy 60min.
+# 10min each, stop 10min, snapshot 40min. COPY_SECS bounds all copies together;
+# the sum stays inside the workflow job's 120 minutes.
 BOOT_POLLS="${BOOT_POLLS:-60}"
 STOP_POLLS="${STOP_POLLS:-60}"
-SNAPSHOT_POLLS="${SNAPSHOT_POLLS:-360}"
+SNAPSHOT_POLLS="${SNAPSHOT_POLLS:-240}"
+COPY_SECS="${COPY_SECS:-2400}"
 SSH_USER="ubuntu"
 
 log() { echo "==> $*" >&2; }
 die() { echo "::error::$*" >&2; exit 1; }
 
-regions_list() {
-  [ -n "${REGIONS:-}" ] || die "REGIONS is required (comma-separated Lightsail regions)"
-  tr ',' '\n' <<<"$REGIONS" | sed 's/[[:space:]]//g' | grep -v '^$'
+REGION_LIST=()
+parse_regions() {
+  local r
+  IFS=',' read -ra REGION_LIST <<<"${REGIONS:-}"
+  for r in "${!REGION_LIST[@]}"; do
+    REGION_LIST[$r]="${REGION_LIST[$r]//[[:space:]]/}"
+    [ -n "${REGION_LIST[$r]}" ] || unset 'REGION_LIST[r]'
+  done
+  REGION_LIST=("${REGION_LIST[@]}")
+  [ "${#REGION_LIST[@]}" -gt 0 ] || die "REGIONS is required (comma-separated Lightsail regions)"
 }
 
-# TZ=UTC: the CLI prints timestamps in the local zone, and prune parses them.
+# TZ=UTC: the CLI prints timestamps in the local zone, and prune parses and
+# sorts them as text.
 ls_aws() { TZ=UTC aws lightsail --output json "$@"; }
+
+# ls_delete <aws args...>: a resource that is already gone counts as deleted,
+# so overlapping prunes don't fail each other.
+ls_delete() {
+  local err
+  if err=$(ls_aws "$@" 2>&1 >/dev/null); then return 0; fi
+  [[ "$err" == *NotFoundException* || "$err" == *"does not exist"* ]] && return 0
+  echo "$err" >&2
+  return 1
+}
 
 instance_state() {
   ls_aws get-instance --region "$1" --instance-name "$2" --query 'instance.state.name' --output text
@@ -83,11 +104,12 @@ cleanup_build() {
   local rc=$?
   if [ -n "$INSTANCE" ]; then
     log "deleting build instance ${INSTANCE}"
-    ls_aws delete-instance --region "$BUILD_REGION" --instance-name "$INSTANCE" --force-delete-add-ons >/dev/null 2>&1 ||
-      echo "::warning::could not delete build instance ${INSTANCE} in ${BUILD_REGION}; prune removes it after 6 hours" >&2
+    ls_delete delete-instance --region "$BUILD_REGION" --instance-name "$INSTANCE" --force-delete-add-ons ||
+      echo "::warning::could not delete build instance ${INSTANCE} in ${BUILD_REGION}; a prune run after 6 hours removes it" >&2
   fi
   if [ -n "$KEYPAIR" ]; then
-    ls_aws delete-key-pair --region "$BUILD_REGION" --key-pair-name "$KEYPAIR" >/dev/null 2>&1 || true
+    ls_delete delete-key-pair --region "$BUILD_REGION" --key-pair-name "$KEYPAIR" ||
+      echo "::warning::could not delete key pair ${KEYPAIR} in ${BUILD_REGION}; a prune run after 6 hours removes it" >&2
   fi
   [ -n "$WORKDIR" ] && rm -rf "$WORKDIR"
   exit "$rc"
@@ -100,30 +122,35 @@ snapshot_available() { [ "$(snapshot_state "$1" "$2")" = available ]; }
 
 build() {
   : "${VERSION:?VERSION is required (image label, e.g. 1.2.3)}"
-  mapfile -t regions < <(regions_list)
+  parse_regions
+  local regions=("${REGION_LIST[@]}")
   BUILD_REGION="${regions[0]}"
-  local name
-  name="${SNAPSHOT_PREFIX}${VERSION}-$(date -u +%Y%m%d%H%M%S)"
-  INSTANCE="build-${name}"
-  KEYPAIR="build-${name}"
+  local name build
+  name="${SNAPSHOT_PREFIX}${VERSION}-$(date -u +%Y%m%d%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  build="build-${name}"
   WORKDIR=$(mktemp -d)
   KEY="${WORKDIR}/key"
+  # Cleanup only touches what this run created: INSTANCE and KEYPAIR are set
+  # once their create call succeeds.
   trap cleanup_build EXIT
 
   log "building ${name} in ${BUILD_REGION} (${BLUEPRINT}, ${BUNDLE})"
-  ssh-keygen -q -t ed25519 -N '' -C "$KEYPAIR" -f "$KEY"
-  ls_aws import-key-pair --region "$BUILD_REGION" --key-pair-name "$KEYPAIR" \
+  # Lightsail imports RSA keys only.
+  ssh-keygen -q -t rsa -b 4096 -N '' -C "$build" -f "$KEY"
+  ls_aws import-key-pair --region "$BUILD_REGION" --key-pair-name "$build" \
     --public-key-base64 "$(cat "${KEY}.pub")" >/dev/null
-  ls_aws create-instances --region "$BUILD_REGION" --instance-names "$INSTANCE" \
+  KEYPAIR="$build"
+  ls_aws create-instances --region "$BUILD_REGION" --instance-names "$build" \
     --availability-zone "${BUILD_REGION}a" --blueprint-id "$BLUEPRINT" --bundle-id "$BUNDLE" \
-    --key-pair-name "$KEYPAIR" --tags key=managed-by,value=lantern-box-image-build >/dev/null
+    --key-pair-name "$build" --tags key=managed-by,value=lantern-box-image-build >/dev/null
+  INSTANCE="$build"
 
   wait_for "$BOOT_POLLS" "build instance to run" is_running
   IP=$(ls_aws get-instance --region "$BUILD_REGION" --instance-name "$INSTANCE" \
     --query 'instance.publicIpAddress' --output text)
   [ -n "$IP" ] && [ "$IP" != None ] || die "build instance has no public IP"
   wait_for "$BOOT_POLLS" "SSH on the build instance" ssh_ready
-  remote 'cloud-init status --wait >/dev/null 2>&1 || true' </dev/null
+  remote 'timeout 600 cloud-init status --wait >/dev/null 2>&1 || true' </dev/null
 
   log "provisioning"
   remote 'sudo sh -s' <"${SCRIPT_DIR}/prepare-trust.sh"
@@ -161,20 +188,27 @@ CLEAN
     --instance-snapshot-name "$name" --tags key=managed-by,value=lantern-box-image-build >/dev/null
   wait_for "$SNAPSHOT_POLLS" "snapshot ${name} in ${BUILD_REGION}" snapshot_available "$BUILD_REGION" "$name"
 
-  local r failed=()
+  local r failed=() pending=() still deadline
   for r in "${regions[@]:1}"; do
     log "copying ${name} to ${r}"
-    if ! ls_aws copy-snapshot --region "$r" --source-region "$BUILD_REGION" \
+    if ls_aws copy-snapshot --region "$r" --source-region "$BUILD_REGION" \
       --source-snapshot-name "$name" --target-snapshot-name "$name" >/dev/null; then
+      pending+=("$r")
+    else
       failed+=("$r")
     fi
   done
-  for r in "${regions[@]:1}"; do
-    [[ " ${failed[*]:-} " == *" $r "* ]] && continue
-    if ! (wait_for "$SNAPSHOT_POLLS" "snapshot ${name} in ${r}" snapshot_available "$r" "$name"); then
-      failed+=("$r")
-    fi
+  deadline=$(($(date +%s) + COPY_SECS))
+  while [ "${#pending[@]}" -gt 0 ]; do
+    still=()
+    for r in "${pending[@]}"; do
+      snapshot_available "$r" "$name" || still+=("$r")
+    done
+    pending=("${still[@]:+${still[@]}}")
+    [ "${#pending[@]}" -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ] || break
+    sleep "$POLL_SECS"
   done
+  failed+=("${pending[@]:+${pending[@]}}")
 
   {
     echo "### Lightsail image \`${name}\`"
@@ -203,33 +237,30 @@ stale_builds() {
 
 delete_build() {
   case "$2" in
-    instance) ls_aws delete-instance --region "$1" --instance-name "$3" --force-delete-add-ons ;;
-    key-pair) ls_aws delete-key-pair --region "$1" --key-pair-name "$3" ;;
+    instance) ls_delete delete-instance --region "$1" --instance-name "$3" --force-delete-add-ons ;;
+    key-pair) ls_delete delete-key-pair --region "$1" --key-pair-name "$3" ;;
   esac
 }
 
 prune() {
-  local r errors=0 cutoff
+  parse_regions
+  local r s kind stale snaps errors=0 cutoff
   cutoff=$(($(date -u +%s) - 6 * 3600))
-  while IFS= read -r r; do
-    # Oldest first, available only, so an in-flight copy is never counted or deleted.
-    local snaps i=0 s
-    if ! snaps=$(ls_aws get-instance-snapshots --region "$r" --query \
-      "sort_by(instanceSnapshots[?starts_with(name, '${SNAPSHOT_PREFIX}') && state=='available'], &createdAt)[].name" \
-      --output text); then
+  for r in "${REGION_LIST[@]}"; do
+    # Sorted after the CLI has merged every page; available only, so an in-flight
+    # copy is never counted or deleted.
+    if ! snaps=$(ls_aws get-instance-snapshots --region "$r" | jq -r --arg p "$SNAPSHOT_PREFIX" --argjson keep "$KEEP" '
+      [.instanceSnapshots[] | select((.name | startswith($p)) and .state == "available")]
+      | sort_by(.createdAt) | .[: (length - $keep) | if . < 0 then 0 else . end][] | .name'); then
       echo "::warning::could not list snapshots in ${r}" >&2
       errors=$((errors + 1))
       continue
     fi
-    # shellcheck disable=SC2206
-    local arr=($snaps)
-    for ((i = ${#arr[@]} - 1 - KEEP; i >= 0; i--)); do
-      s="${arr[$i]}"
+    for s in $snaps; do
       log "deleting ${s} in ${r}"
-      ls_aws delete-instance-snapshot --region "$r" --instance-snapshot-name "$s" >/dev/null ||
+      ls_delete delete-instance-snapshot --region "$r" --instance-snapshot-name "$s" ||
         { echo "::warning::could not delete ${s} in ${r}" >&2; errors=$((errors + 1)); }
     done
-    local stale kind
     for kind in instance key-pair; do
       if ! stale=$(stale_builds "$r" "$kind" "$cutoff"); then
         echo "::warning::could not list ${kind}s in ${r}" >&2
@@ -238,11 +269,11 @@ prune() {
       fi
       for s in $stale; do
         log "deleting leftover build ${kind} ${s} in ${r}"
-        delete_build "$r" "$kind" "$s" >/dev/null ||
+        delete_build "$r" "$kind" "$s" ||
           { echo "::warning::could not delete ${kind} ${s} in ${r}" >&2; errors=$((errors + 1)); }
       done
     done
-  done < <(regions_list)
+  done
   [ "$errors" -eq 0 ] || die "prune hit ${errors} error(s)"
 }
 

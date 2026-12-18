@@ -238,7 +238,7 @@ jobs:
           fi
 
       - name: Prune old Lightsail snapshots
-        if: contains(needs.prepare.outputs.matrix, 'lightsail')
+        if: ${{ !cancelled() && contains(needs.prepare.outputs.matrix, 'lightsail') }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.LIGHTSAIL_AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.LIGHTSAIL_AWS_SECRET_ACCESS_KEY }}
@@ -247,7 +247,7 @@ jobs:
         run: bash deploy/packer/lightsail-publish.sh prune
 
       - name: Prune old gcore images
-        if: contains(needs.prepare.outputs.matrix, 'gcore')
+        if: ${{ !cancelled() && contains(needs.prepare.outputs.matrix, 'gcore') }}
         # For `-eo pipefail`: without it a failing jq lets `sort` report success and the
         # step prints "Nothing to prune" instead of admitting it could not read the list.
         shell: bash

@@ -1,0 +1,26 @@
+name: Packer script tests
+
+on:
+  pull_request:
+    paths:
+      - 'deploy/packer/*.sh'
+      - '.github/workflows/packer-scripts.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run the offline publish-script suites
+        run: |
+          rc=0
+          for t in deploy/packer/*.test.sh; do
+            echo "::group::$t"
+            bash "$t" || rc=1
+            echo "::endgroup::"
+          done
+          exit "$rc"

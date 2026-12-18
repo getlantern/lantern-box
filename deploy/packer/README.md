@@ -320,8 +320,8 @@ Lightsail can't import images and Packer has no Lightsail builder, so the image 
    cloud-init state, machine-id, SSH host keys and the build key go.
 3. Stop the instance, snapshot it as `lantern-box-<version>-<UTC timestamp>`, and copy
    the snapshot to every region in the workflow's `LIGHTSAIL_REGIONS`. The build
-   instance and its key pair are deleted when the script exits; `prune` removes
-   those a killed run leaves behind (after 6 hours).
+   instance and its key pair are deleted when the script exits, best effort; the next
+   `prune` run removes any older than 6 hours that a killed run or failed delete left.
 
 lantern-cloud's Lightsail provider launches from the newest available `lantern-box-*`
 snapshot in a region. `lightsail-publish.sh prune` keeps the newest three per region.
