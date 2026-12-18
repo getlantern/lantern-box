@@ -138,7 +138,7 @@ func testDialDoesNotWait(t *testing.T, mux string, mark func(context.Context) co
 	done, stop := context.WithCancel(context.Background())
 	stop()
 	if tunnelConn(outbound).WaitStart(done) == nil {
-		t.Fatal("a dial that times itself waited for the start schedule")
+		t.Fatal("a dial not marked untimed waited for the start schedule")
 	}
 }
 

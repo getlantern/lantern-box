@@ -221,10 +221,10 @@ func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogge
 }
 
 // scheduleProbeTimeout is twiddle2's probe timeout in schedule mode. A probe
-// that opens a new tunnel waits for the start schedule before its request
-// (dialTunnel), and the schedule's turns cost about four extra round trips
-// on top of the opening's: at 600ms, the slow end of the paths twiddle2 is
-// for, the dial alone can take several seconds. With less a route twiddle
+// on a new tunnel waits for the start schedule, in its dial when it leaves the
+// dial untimed and in its request otherwise, and the schedule's turns cost
+// about four extra round trips on top of the opening's: at 600ms, the slow end
+// of the paths twiddle2 is for, that can take several seconds. With less a route twiddle
 // passes would fail twiddle2, skewing the bandit's comparison.
 const scheduleProbeTimeout = 10 * time.Second
 
@@ -411,7 +411,9 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(context.Context, *tmS
 			if err != nil {
 				return nil, err
 			}
-			// After releasing negSem, so other dials need not wait for it.
+			// After releasing negSem, so other dials need not wait for it,
+			// and so after the open, unlike the other paths: the stream is
+			// opened at the egress before the schedule ends.
 			if err := waitStartForUntimedDial(ctx, conn); err != nil {
 				_ = c.Close()
 				return nil, err
