@@ -227,7 +227,12 @@ CLEAN
   wait_for "$SNAPSHOT_SECS" "snapshot ${name} in ${BUILD_REGION}" source_snapshot_ready "$BUILD_REGION" "$name"
 
   local r failed=() pending=() still deadline
+  deadline=$(phase_end "$COPY_SECS")
   for r in "${regions[@]:1}"; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      failed+=("$r")
+      continue
+    fi
     log "copying ${name} to ${r}"
     if ls_aws copy-snapshot --region "$r" --source-region "$BUILD_REGION" \
       --source-snapshot-name "$name" --target-snapshot-name "$name" >/dev/null; then
@@ -236,7 +241,6 @@ CLEAN
       failed+=("$r")
     fi
   done
-  deadline=$(phase_end "$COPY_SECS")
   while [ "${#pending[@]}" -gt 0 ]; do
     still=()
     for r in "${pending[@]}"; do

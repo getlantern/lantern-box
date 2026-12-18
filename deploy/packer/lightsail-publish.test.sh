@@ -23,7 +23,7 @@ trap cleanup EXIT
 # Knobs: FAKE_CREATE_FAIL=1 fails create-instances; FAKE_SSH_HANG=1 hangs the
 # provision.sh ssh call; FAKE_PROVISION_FAIL=1 fails the
 # provision.sh ssh call; FAKE_COPY_FAIL=<region> fails copy-snapshot there;
-# FAKE_NEVER_AVAILABLE=<region> keeps that region's snapshot pending and
+# FAKE_COPY_DELAY=<secs> slows each copy-snapshot; FAKE_NEVER_AVAILABLE=<region> keeps that region's snapshot pending and
 # FAKE_SNAP_ERROR=<region> fails it; FAKE_SNAPS_JSON, FAKE_INSTANCES_JSON and
 # FAKE_KEYPAIRS_JSON feed prune's listings in every region; deleting the
 # snapshot FAKE_GONE answers NotFoundException.
@@ -70,6 +70,7 @@ case "$cmd" in
       echo pending; touch "$d/polled-$region"
     else echo available; touch "$d/available-$region"; fi ;;
   copy-snapshot)
+    sleep "${FAKE_COPY_DELAY:-0}"
     [ "$region" = "${FAKE_COPY_FAIL:-}" ] && exit 1
     src=""; for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = --source-region ] && src="${args[$((i + 1))]}"; done
     [ -f "$d/available-$src" ] || { echo "InvalidInputException: source snapshot is not available" >&2; exit 254; } ;;
@@ -180,6 +181,14 @@ has "$OUT" "copying"; expect "the copy phase was reached" $? "$OUT"
 expect "the build deadline ends copy polling" "$([ "$took" -lt 55 ] && echo 0 || echo 1)" "took ${took}s"
 has "$SUMMARY" "ap-northeast-1: FAILED"; expect "and reports the copy" $? "$SUMMARY"
 has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after the copy deadline" $? "$CALLS"
+
+# 2a'''. Slow copy submissions stop at the build deadline: later regions are not
+#       submitted and are reported failed.
+run timeout 60 env FAKE_COPY_DELAY=6 BUILD_SECS=14 VERSION=1.2.3 \
+  REGIONS=eu-central-1,ap-northeast-1,ap-northeast-2,ap-southeast-1,eu-west-1 bash "$PUBLISH" build
+has "$CALLS" "copy-snapshot --region ap-northeast-1"; expect "submits copies before the deadline" $? "$CALLS"
+lacks "$CALLS" "copy-snapshot --region eu-west-1"; expect "submits no copy after the deadline" $? "$CALLS"
+has "$SUMMARY" "eu-west-1: FAILED"; expect "and reports it" $? "$SUMMARY"
 
 # 2b. A failed create deletes the imported key and no instance it did not create.
 run env FAKE_CREATE_FAIL=1 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
