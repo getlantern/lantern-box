@@ -20,7 +20,8 @@ trap cleanup EXIT
 # the instance is pending for one poll after create (and refuses SSH until a poll
 # has seen it running) and stopping for one after stop-instance, and every snapshot is pending for its first poll. The trust
 # upload fails unless prepare-trust.sh (`sudo sh -s`) ran first.
-# Knobs: FAKE_CREATE_FAIL=1 fails create-instances; FAKE_PROVISION_FAIL=1 fails the
+# Knobs: FAKE_CREATE_FAIL=1 fails create-instances; FAKE_SSH_HANG=1 hangs the
+# provision.sh ssh call; FAKE_PROVISION_FAIL=1 fails the
 # provision.sh ssh call; FAKE_COPY_FAIL=<region> fails copy-snapshot there;
 # FAKE_NEVER_AVAILABLE=<region> keeps that region's snapshot pending and
 # FAKE_SNAP_ERROR=<region> fails it; FAKE_SNAPS_JSON, FAKE_INSTANCES_JSON and
@@ -84,6 +85,7 @@ echo "ssh ${*: -1}" >>"$FAKE_DIR/calls"
 [ -f "$FAKE_DIR/booted" ] || exit 255
 { echo "### ${*: -1}"; cat; } >>"$FAKE_DIR/stdin"
 [ "${*: -1}" = "sudo sh -s" ] && touch "$FAKE_DIR/trust-prepared"
+[[ "$*" == *VERSION=* && -n "${FAKE_SSH_HANG:-}" ]] && exec sleep 600
 [[ "${*: -1}" == *"tar -C /tmp/lantern-trust"* && ! -f "$FAKE_DIR/trust-prepared" ]] && exit 2
 [[ "$*" == *VERSION=* && -n "${FAKE_PROVISION_FAIL:-}" ]] && exit 1
 exit 0
@@ -101,7 +103,7 @@ run() {
   RC=$?
   CALLS=$(cat "$dir/calls" 2>/dev/null)
   SUMMARY=$(cat "$dir/summary" 2>/dev/null)
-  SENT=$(LC_ALL=C tr -d '\000' <"$dir/stdin" 2>/dev/null)
+  SENT=$( [ -f "$dir/stdin" ] && LC_ALL=C tr -d '\000' <"$dir/stdin")
 }
 
 expect() { # expect <name> <condition-result> <detail>
@@ -160,6 +162,22 @@ took=$(($(date +%s) - start))
 expect "within the build deadline, not the phase budget" "$([ "$took" -lt 35 ] && echo 0 || echo 1)" "took ${took}s"
 has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after the deadline" $? "$CALLS"
 lacks "$CALLS" "lightsail --output json get-instance-snapshot"; expect "every AWS call has a read timeout" $? "$CALLS"
+
+# 2a'. A hung SSH command is killed at the build deadline, and the run cleans up.
+start=$(date +%s)
+run timeout 40 env FAKE_SSH_HANG=1 BUILD_SECS=10 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
+took=$(($(date +%s) - start))
+expect "a hung ssh fails the build" "$(failed)" "rc=$RC"
+expect "within the build deadline" "$([ "$took" -lt 35 ] && echo 0 || echo 1)" "took ${took}s"
+has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after a hung ssh" $? "$CALLS"
+
+# 2a''. The copy phase stops at the build deadline, not its own budget.
+start=$(date +%s)
+run timeout 40 env FAKE_NEVER_AVAILABLE=ap-northeast-1 COPY_SECS=600 BUILD_SECS=10 VERSION=1.2.3 \
+  REGIONS=eu-central-1,ap-northeast-1 bash "$PUBLISH" build
+took=$(($(date +%s) - start))
+expect "the build deadline ends copy polling" "$([ "$took" -lt 35 ] && echo 0 || echo 1)" "took ${took}s"
+has "$SUMMARY" "ap-northeast-1: FAILED"; expect "and reports the copy" $? "$SUMMARY"
 
 # 2b. A failed create deletes the imported key and no instance it did not create.
 run env FAKE_CREATE_FAIL=1 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build

@@ -13,7 +13,7 @@
 # prune: in each region, keeps the newest KEEP (default 3) lantern-box snapshots and
 #        deletes build instances and key pairs a killed run left (older than 6 hours).
 #
-# Needs aws, jq, ssh and ssh-keygen; the IAM policy is in README.md.
+# Needs aws, jq, ssh, ssh-keygen and GNU timeout; the IAM policy is in README.md.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -112,7 +112,7 @@ ssh_opts() {
 # remote runs a command on the build instance, killed when the build's time is up.
 remote() {
   # shellcheck disable=SC2046
-  timeout "$(remaining)" ssh $(ssh_opts) "${SSH_USER}@${IP}" "$@"
+  timeout --foreground "$(remaining)" ssh $(ssh_opts) "${SSH_USER}@${IP}" "$@"
 }
 
 BUILD_REGION=""
@@ -156,6 +156,7 @@ source_snapshot_ready() {
 
 build() {
   : "${VERSION:?VERSION is required (image label, e.g. 1.2.3)}"
+  timeout --version >/dev/null 2>&1 || die "needs GNU timeout (coreutils)"
   parse_regions
   local regions=("${REGION_LIST[@]}")
   BUILD_REGION="${regions[0]}"
