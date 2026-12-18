@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -96,9 +97,15 @@ func splitRaw(p string) (dir, base string) {
 	return p[:k], p[k+1:]
 }
 
+// errDotDotUnresolved: a ".." lies below the nearest existing ancestor,
+// where no symlink before it can be resolved yet, so the directory the
+// path will name once those exist can't be known.
+var errDotDotUnresolved = errors.New(`".." below a directory that doesn't exist yet`)
+
 // resolveDir resolves the symlinks in the absolute, uncleaned path raw,
 // through the nearest existing ancestor of a path not made yet, following
-// a link whose target doesn't exist.
+// a link whose target doesn't exist. A ".." below that ancestor leaves the
+// path unresolved.
 func resolveDir(raw string, depth int) (string, error) {
 	if depth > 40 {
 		return "", errors.New("too many links")
@@ -107,6 +114,9 @@ func resolveDir(raw string, depth int) (string, error) {
 	for cur := tidySeps(raw); ; {
 		r, err := filepath.EvalSymlinks(cur)
 		if err == nil {
+			if slices.Contains(rest, "..") {
+				return "", errDotDotUnresolved
+			}
 			return filepath.Join(append([]string{r}, rest...)...), nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -124,6 +134,9 @@ func resolveDir(raw string, depth int) (string, error) {
 			return resolveDir(strings.Join(append([]string{target}, rest...), string(filepath.Separator)), depth+1)
 		}
 		if parent == "" || parent == cur {
+			if slices.Contains(rest, "..") {
+				return "", errDotDotUnresolved
+			}
 			return filepath.Clean(raw), nil
 		}
 		rest = append([]string{base}, rest...)

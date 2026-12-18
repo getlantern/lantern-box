@@ -60,3 +60,23 @@ func TestStateDirID(t *testing.T) {
 		require.Equal(t, want, stateDirID(in), in)
 	}
 }
+
+// A ".." below the nearest existing ancestor stays unresolved, since the
+// links before it can't be resolved yet, until that part exists.
+func TestStateDirDotDotUnresolved(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	real := filepath.Join(base, "real")
+	require.NoError(t, os.MkdirAll(filepath.Join(real, "v1"), 0o700))
+	require.NoError(t, os.Symlink(filepath.Join(real, "v1"), filepath.Join(base, "current")))
+	p := base + "/new/../current/../cache"
+	require.Equal(t, "", stateDirID(p), "resolved past a missing directory")
+	id := newServerID([]byte("k"), p)
+	require.False(t, id.resolved())
+	require.Equal(t, unresolvedPrefix+p, id.dir)
+
+	require.NoError(t, os.Mkdir(filepath.Join(base, "new"), 0o700))
+	require.Equal(t, filepath.Join(real, "cache"), stateDirID(p))
+	require.True(t, id.resolve())
+	require.Equal(t, filepath.Join(real, "cache"), id.dir)
+}
