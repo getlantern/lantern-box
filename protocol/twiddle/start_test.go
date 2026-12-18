@@ -66,9 +66,9 @@ func TestStartPlanIsPinned(t *testing.T) {
 	}
 }
 
-// A probe's dial on a new schedule-mode tunnel returns only once the start
-// schedule has ended, so the probe's request does not wait for its turns, and
-// its timing counts none of them. A dial that is not a probe does not wait.
+// A dial for a probe that leaves the dial out of its timing returns, on a new
+// schedule-mode tunnel, only once the start schedule has ended, so the timed
+// request does not wait for its turns. Any other dial does not wait.
 //
 // The server holds the schedule open: once it has written the record carrying
 // the credential, which is all the client's dial needs, its writes wait until
@@ -87,7 +87,7 @@ func testProbeDialWaits(t *testing.T, mux string) {
 		defer cancel()
 		dialed := make(chan error, 1)
 		go func() {
-			stream, err := outbound.DialContext(lAdapter.ContextWithProbe(ctx), "tcp", M.ParseSocksaddr("example.com:443"))
+			stream, err := outbound.DialContext(lAdapter.ContextWithUntimedDial(ctx), "tcp", M.ParseSocksaddr("example.com:443"))
 			if err == nil {
 				t.Cleanup(func() { stream.Close() })
 			}
@@ -115,22 +115,31 @@ func testProbeDialWaits(t *testing.T, mux string) {
 			t.Fatal("a probe's dial returned during the start schedule")
 		}
 	})
-	t.Run("traffic", func(t *testing.T) {
-		hold := newHeldWrites(t)
-		outbound := scheduleOutbound(t, heldModel, hold, mux)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		stream, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer stream.Close()
-		done, stop := context.WithCancel(context.Background())
-		stop()
-		if tunnelConn(outbound).WaitStart(done) == nil {
-			t.Fatal("a dial that is not a probe waited for the start schedule")
-		}
-	})
+	// A probe that times its dial, as url-test does, gains nothing from the
+	// wait: the schedule is timed either way, and its request can ride it.
+	for name, mark := range map[string]func(context.Context) context.Context{
+		"traffic":     func(ctx context.Context) context.Context { return ctx },
+		"timed probe": lAdapter.ContextWithProbe,
+	} {
+		t.Run(name, func(t *testing.T) { testDialDoesNotWait(t, mux, mark) })
+	}
+}
+
+func testDialDoesNotWait(t *testing.T, mux string, mark func(context.Context) context.Context) {
+	hold := newHeldWrites(t)
+	outbound := scheduleOutbound(t, heldModel, hold, mux)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := outbound.DialContext(mark(ctx), "tcp", M.ParseSocksaddr("example.com:443"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	done, stop := context.WithCancel(context.Background())
+	stop()
+	if tunnelConn(outbound).WaitStart(done) == nil {
+		t.Fatal("a dial that times itself waited for the start schedule")
+	}
 }
 
 // tunnelConn is the twiddle conn under the outbound's tunnel, whichever mux

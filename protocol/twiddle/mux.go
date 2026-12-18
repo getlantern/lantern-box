@@ -51,15 +51,11 @@ const serverIdleTimeout = 90 * time.Second
 var closeGrace = 5 * time.Second
 
 // socketCloseGrace bounds how long closing a session may wait in twiddle's
-// Close: past it the socket under the twiddle conn is closed. Twiddle2's Close
-// waits for what a start schedule left queued, which the write deadline does
-// not reach, and twiddle gives up on that flush only once it stalls for half a
-// minute or more, so a peer that reads slowly or not at all could otherwise
-// hold the close for minutes. Twiddle's other waits in Close are at most 5s
-// for the schedule to end and 5s for its close_notify, so a close that does no
-// flush is never cut. One that does may be: then the socket can close during
-// the flush or the close_notify, leaving a peer a truncated record, which is
-// the price of a bounded close. A var so tests can shorten it.
+// Close, which for twiddle2 includes flushing what the start schedule left
+// queued to a peer that may have stopped reading: past it the socket under the
+// twiddle conn is closed. It outlasts twiddle's own bounded waits in Close
+// (5s for the schedule, 5s for close_notify), so only a close that flushes can
+// be cut. A var so tests can shorten it.
 var socketCloseGrace = 15 * time.Second
 
 // idleSlack is the fraction of the idle timeout by which the read deadline

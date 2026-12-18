@@ -285,7 +285,7 @@ func (o *Outbound) dialTunnel(ctx context.Context, destination M.Socksaddr) (net
 		if err != nil {
 			return nil, err
 		}
-		if err := waitStartForProbe(ctx, conn); err != nil {
+		if err := waitStartForUntimedDial(ctx, conn); err != nil {
 			return nil, err
 		}
 		stream, err := sess.Open()
@@ -341,14 +341,11 @@ func (o *Outbound) ensureSession(ctx context.Context) (*yamux.Session, *tw.Conn,
 	return sess, conn, nil
 }
 
-// waitStartForProbe waits, for a probe's dial only, until conn's start
-// schedule has ended. A probe times its request, which during twiddle2's
-// start schedule waits for the schedule's turns: on a new tunnel it would
-// count several round trips twiddle's never does. It waits for the schedule
-// in its dial instead, which the probe does not time. Any other dial goes on
-// at once, so its first request rides the schedule.
-func waitStartForProbe(ctx context.Context, conn *tw.Conn) error {
-	if !lAdapter.IsProbe(ctx) {
+// waitStartForUntimedDial waits until conn's start schedule has ended, for a
+// probe that leaves its dial out of its timing, so its timed request does not
+// wait for the schedule's turns. Any other dial returns at once.
+func waitStartForUntimedDial(ctx context.Context, conn *tw.Conn) error {
+	if !lAdapter.IsUntimedDial(ctx) {
 		return nil
 	}
 	if err := conn.WaitStart(ctx); err != nil {
@@ -409,8 +406,17 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(context.Context, *tmS
 		}
 		switch o.muxState.Load() {
 		case muxUnknown:
-			defer func() { <-o.negSem }()
-			return o.negotiateTmux(ctx, open)
+			c, conn, err := o.negotiateTmux(ctx, open)
+			<-o.negSem
+			if err != nil {
+				return nil, err
+			}
+			// After releasing negSem, so other dials need not wait for it.
+			if err := waitStartForUntimedDial(ctx, conn); err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+			return c, nil
 		case muxYamux:
 			<-o.negSem
 			return nil, errTmuxFallback
@@ -426,7 +432,7 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(context.Context, *tmS
 		if err != nil {
 			return nil, err
 		}
-		if err := waitStartForProbe(ctx, conn); err != nil {
+		if err := waitStartForUntimedDial(ctx, conn); err != nil {
 			return nil, err
 		}
 		c, err := open(ctx, s)
@@ -452,17 +458,14 @@ func (o *Outbound) dialTmux(ctx context.Context, open func(context.Context, *tmS
 // negotiateTmux is a dial on an outbound whose egress has not answered yet:
 // it opens a tunnel, opens with open on it, and waits for the egress's
 // preface or the tunnel's end. Call holding negSem.
-func (o *Outbound) negotiateTmux(ctx context.Context, open func(context.Context, *tmSession) (net.Conn, error)) (net.Conn, error) {
+func (o *Outbound) negotiateTmux(ctx context.Context, open func(context.Context, *tmSession) (net.Conn, error)) (net.Conn, *tw.Conn, error) {
 	s, conn, err := o.ensureTmSession(ctx)
 	if err != nil {
-		return nil, err
-	}
-	if err := waitStartForProbe(ctx, conn); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c, openErr := open(ctx, s)
 	if errors.Is(openErr, errTmBadDestination) {
-		return nil, openErr
+		return nil, nil, openErr
 	}
 	// An open that failed to write has closed the tunnel, with the error an
 	// egress that rejected the preface causes: awaitTmux classifies it.
@@ -470,13 +473,13 @@ func (o *Outbound) negotiateTmux(ctx context.Context, open func(context.Context,
 		if c != nil {
 			_ = c.Close()
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	if openErr != nil {
 		o.retireTmSession(s, true)
-		return nil, openErr
+		return nil, nil, openErr
 	}
-	return c, nil
+	return c, conn, nil
 }
 
 // awaitTmux waits for the egress's answer on a tunnel of an outbound that has
