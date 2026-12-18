@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/log"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 
 	"github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
@@ -66,7 +67,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	i.cfg = glamour.StreamServerConfig{
 		Env:        glamour.Env{Key: key},
 		Masquerade: masq,
-		StateDir:   options.StateDir,
+		// The registry and the lock must name the directory alike.
+		StateDir: i.id.dir,
 		Logf: func(format string, args ...any) {
 			logger.Warn("glamour inbound ", tag, ": ", fmt.Sprintf(format, args...))
 		},
@@ -149,6 +151,11 @@ func (i *Inbound) Start(stage adapter.StartStage) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	if m := service.FromContext[adapter.InboundManager](i.ctx); m != nil {
+		if err := i.checkDetour(m); err != nil {
+			return err
+		}
+	}
 	shared, err := acquireServer(i.id, i.Tag(), i.prog, i.cfg, i.logger)
 	if err != nil {
 		return err
@@ -156,17 +163,58 @@ func (i *Inbound) Start(stage adapter.StartStage) error {
 	i.mu.Lock()
 	i.shared = shared
 	i.mu.Unlock()
-	return i.listener.Start()
+	if err := i.listener.Start(); err != nil {
+		// sing-box may drop an inbound whose Start fails without closing it.
+		i.mu.Lock()
+		i.shared = nil
+		i.mu.Unlock()
+		return errors.Join(err, shared.release())
+	}
+	return nil
 }
 
-func (i *Inbound) server() *glamour.StreamServer {
+// checkDetour checks that the inbound's detour names an inbound in m that
+// takes injected TCP connections. sing-box's router checks only as it
+// routes a connection, which here is after the handshake.
+func (i *Inbound) checkDetour(m adapter.InboundManager) error {
+	detour := i.listener.ListenOptions().Detour //nolint:staticcheck
+	target, ok := m.Get(detour)
+	switch {
+	case !ok:
+		return fmt.Errorf("glamour inbound %s: detour %q: no such inbound", i.Tag(), detour)
+	case detour == i.Tag():
+		return fmt.Errorf("glamour inbound %s: detour names itself", i.Tag())
+	}
+	if _, ok := target.(adapter.TCPInjectableInbound); !ok {
+		return fmt.Errorf("glamour inbound %s: detour %q: a %s inbound takes no injected TCP connections", i.Tag(), detour, target.Type())
+	}
+	return nil
+}
+
+// CheckDetours checks every glamour inbound's detour in m, as Start does,
+// for a config check, which builds a box but doesn't start it.
+func CheckDetours(m adapter.InboundManager) error {
+	for _, ib := range m.Inbounds() {
+		if g, ok := ib.(*Inbound); ok {
+			if err := g.checkDetour(m); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// state returns the stream server, nil until it starts, and where to
+// splice: the shared server's masquerade, so every inbound on its
+// directory sends a peer to the same upstream, with the server or without.
+func (i *Inbound) state() (*glamour.StreamServer, glamour.StreamMasquerade) {
 	i.mu.Lock()
 	shared := i.shared
 	i.mu.Unlock()
 	if shared == nil {
-		return nil
+		return nil, i.masq
 	}
-	return shared.server()
+	return shared.server(), shared.masquerade()
 }
 
 // Close stops the listener, then lets go of the stream server, which the
@@ -188,9 +236,9 @@ func (i *Inbound) Close() error {
 // goes to the router once its handshake is done, as a connection of this
 // inbound with the listener's detour, which hands it to that inbound.
 func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	srv := i.server()
+	srv, masq := i.state()
 	if srv == nil {
-		err := i.masq.Splice(conn, nil)
+		err := masq.Splice(conn, nil)
 		conn.Close()
 		i.logger.DebugContext(ctx, "glamour inbound: spliced ", metadata.Source, " with no stream server: ", err)
 		closeWith(onClose, err)

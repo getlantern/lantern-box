@@ -19,6 +19,7 @@ import (
 
 	"github.com/getlantern/glamour"
 	sbox "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
@@ -141,8 +142,10 @@ func seedState(t *testing.T, dir string) {
 }
 
 type glamourInbound struct {
-	tag, dir, upstream, key string
-	port                    uint16
+	tag, dir, upstream, key, detour string
+	port                            uint16
+	// upstreams, if set, replace upstream, with no seed.
+	upstreams []string
 }
 
 func (g glamourInbound) json() string {
@@ -150,10 +153,18 @@ func (g glamourInbound) json() string {
 	if key == "" {
 		key = lglamour.TestKey
 	}
+	detour := g.detour
+	if detour == "" {
+		detour = "proxy-in"
+	}
+	masq := fmt.Sprintf(`{"upstreams": [%q], "seed": "c2VlZA=="}`, g.upstream)
+	if g.upstreams != nil {
+		ups, _ := json.Marshal(g.upstreams)
+		masq = fmt.Sprintf(`{"upstreams": %s}`, ups)
+	}
 	return fmt.Sprintf(`{"type": "glamour", "tag": %q, "listen": "127.0.0.1", "listen_port": %d,
-		"detour": "proxy-in", "spec": %q, "key": %q, "state_dir": %q,
-		"masquerade": {"upstreams": [%q], "seed": "c2VlZA=="}}`,
-		g.tag, g.port, lglamour.TestStreamSpec, key, g.dir, g.upstream)
+		"detour": %q, "spec": %q, "key": %q, "state_dir": %q, "masquerade": %s}`,
+		g.tag, g.port, detour, lglamour.TestStreamSpec, key, g.dir, masq)
 }
 
 // serverConfig is a box whose glamour inbounds hand served streams to an
@@ -368,4 +379,77 @@ func TestOutboundHandshakesAtDial(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ok", body)
 	n.none(t)
+}
+
+// A detour that names no inbound fails Start, before the listener opens.
+func TestDetourChecked(t *testing.T) {
+	in := glamourInbound{tag: "a", dir: t.TempDir(), upstream: "127.0.0.1:1", detour: "nope", port: freePort(t)}
+	_, err := startBox(t, serverConfig(t, in))
+	require.ErrorContains(t, err, `detour "nope": no such inbound`)
+	in.detour = "a"
+	_, err = startBox(t, serverConfig(t, in))
+	require.ErrorContains(t, err, "detour names itself")
+}
+
+// An inbound added to a running box whose listener fails to bind lets go
+// of its stream server: its key is free for another state_dir.
+func TestFailedStartReleases(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer busy.Close()
+	late := glamourInbound{tag: "late", dir: t.TempDir(), upstream: "127.0.0.1:1", port: uint16(busy.Addr().(*net.TCPAddr).Port)}
+	opts := parseOptions(t, serverConfig(t, late)).Inbounds[0].Options
+
+	b, err := startBox(t, fmt.Sprintf(`{"log": {"level": "error"},
+		"inbounds": [{"type": "mixed", "tag": "proxy-in", "listen": "127.0.0.1", "listen_port": %d}]}`, freePort(t)))
+	require.NoError(t, err)
+	err = b.Inbound().Create(box.BaseContext(), b.Router(), log.NewNOPFactory().NewLogger("late"), "late", "glamour", opts)
+	require.Error(t, err, "the port is taken")
+
+	n := startNode(t)
+	dir := t.TempDir()
+	seedState(t, dir)
+	in := glamourInbound{tag: "a", dir: dir, upstream: n.addr, port: freePort(t)}
+	startServer(t, in)
+	body, _, err := getVia(t, in.port, startOrigin(t))
+	require.NoError(t, err)
+	require.Equal(t, "ok", body)
+}
+
+// A state_dir named through a symlink is the directory it points to: the
+// inbounds share one stream server, and the key one directory.
+func TestStateDirSymlink(t *testing.T) {
+	target := startOrigin(t)
+	n := startNode(t)
+	dir := t.TempDir()
+	seedState(t, dir)
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(dir, link))
+	a := glamourInbound{tag: "a", dir: dir, upstream: n.addr, port: freePort(t)}
+	b := glamourInbound{tag: "b", dir: link, upstream: n.addr, port: freePort(t)}
+	raw := serverConfig(t, a, b)
+	require.NoError(t, lglamour.CheckOptions(parseOptions(t, raw)))
+	_, err := startBox(t, raw)
+	require.NoError(t, err)
+	for _, port := range []uint16{a.port, b.port} {
+		body, _, err := getVia(t, port, target)
+		require.NoError(t, err)
+		require.Equal(t, "ok", body)
+	}
+	n.none(t)
+}
+
+// Inbounds on one state_dir splice through one masquerade, with the
+// stream server or without, so a peer meets one upstream however its
+// seed was drawn.
+func TestSharedMasquerade(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	ups := []string{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"}
+	a := glamourInbound{tag: "a", dir: dir, upstreams: ups, port: freePort(t)}
+	b := glamourInbound{tag: "b", dir: dir, upstreams: ups, port: freePort(t)}
+	bx, err := startBox(t, serverConfig(t, a, b))
+	require.NoError(t, err)
+	ia, _ := bx.Inbound().Get("a")
+	ib, _ := bx.Inbound().Get("b")
+	require.Same(t, lglamour.InboundMasquerade(ia), lglamour.InboundMasquerade(ib))
 }

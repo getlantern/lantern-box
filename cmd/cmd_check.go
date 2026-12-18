@@ -47,6 +47,9 @@ func check(configPath string) error {
 		Options: options,
 	})
 	if err == nil {
+		// A glamour inbound's detour is checked at Start, which a check
+		// doesn't run.
+		err = glamour.CheckDetours(instance.Inbound())
 		instance.Close()
 	}
 	cancel()

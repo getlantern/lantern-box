@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sync"
 	"time"
@@ -25,15 +27,41 @@ var serverRetry = 30 * time.Second
 // directory share its server, and must agree on what it serves, and a key
 // is served from one state directory only.
 type serverID struct {
-	dir string // absolute and clean
+	dir string // absolute, clean, with symlinks resolved: see resolveDir
 	// config hashes the spec, the key and the masquerade options.
 	config string
 	// key hashes the key alone, so neither is ever kept or logged.
 	key string
 }
 
+// resolveDir makes p absolute and resolves its symlinks, so every alias of
+// a directory names it alike, as the lock on it does. A directory that
+// doesn't exist yet resolves through its nearest existing ancestor.
+func resolveDir(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	var rest []string
+	for cur := abs; ; {
+		r, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			return filepath.Join(append([]string{r}, rest...)...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		rest = append([]string{filepath.Base(cur)}, rest...)
+		cur = parent
+	}
+}
+
 func newServerID(prog *glamour.Program, key []byte, options option.GlamourInboundOptions) (serverID, error) {
-	dir, err := filepath.Abs(options.StateDir)
+	dir, err := resolveDir(options.StateDir)
 	if err != nil {
 		return serverID{}, fmt.Errorf("state_dir: %w", err)
 	}
@@ -79,11 +107,26 @@ type sharedServer struct {
 	cfg   glamour.StreamServerConfig
 	log   log.ContextLogger
 
+	// closing is set, under servers' lock, once the last user has let go;
+	// done closes once the server is closed and the entry gone, so the
+	// next on the directory can take its lock.
+	closing bool
+	done    chan struct{}
+
 	mu     sync.Mutex
 	srv    *glamour.StreamServer // nil until NewStreamServer succeeds
 	closed bool
 	stop   chan struct{}
 }
+
+// masquerade is where the server's inbounds splice, with the server or
+// without one: the first inbound's, which every other on the directory
+// matches.
+func (s *sharedServer) masquerade() glamour.StreamMasquerade { return s.cfg.Masquerade }
+
+// testReleaseHook, if set, runs as the last user lets go of a server,
+// before it is closed.
+var testReleaseHook func()
 
 var servers struct {
 	sync.Mutex
@@ -91,10 +134,20 @@ var servers struct {
 }
 
 // acquireServer returns the stream server for id, made from prog and cfg
-// if no inbound holds one yet, and counts tag among its users.
+// if no inbound holds one yet, and counts tag among its users. A server
+// still closing is waited for, so its replacement can take the lock.
 func acquireServer(id serverID, tag string, prog *glamour.Program, cfg glamour.StreamServerConfig, logger log.ContextLogger) (*sharedServer, error) {
 	servers.Lock()
 	defer servers.Unlock()
+	for {
+		s, ok := servers.byDir[id.dir]
+		if !ok || !s.closing {
+			break
+		}
+		servers.Unlock()
+		<-s.done
+		servers.Lock()
+	}
 	if s, ok := servers.byDir[id.dir]; ok {
 		if s.id.config != id.config {
 			return nil, fmt.Errorf("glamour inbound %s: state_dir %s is in use by glamour inbound %s with a different spec, key or masquerade", tag, id.dir, s.owner)
@@ -107,7 +160,7 @@ func acquireServer(id serverID, tag string, prog *glamour.Program, cfg glamour.S
 			return nil, fmt.Errorf("glamour inbound %s: has the same key as glamour inbound %s on state_dir %s; one key needs one state_dir, so one replay cache", tag, s.owner, s.id.dir)
 		}
 	}
-	s := &sharedServer{id: id, owner: tag, refs: 1, prog: prog, cfg: cfg, log: logger, stop: make(chan struct{})}
+	s := &sharedServer{id: id, owner: tag, refs: 1, prog: prog, cfg: cfg, log: logger, stop: make(chan struct{}), done: make(chan struct{})}
 	if !s.start() {
 		go s.retry()
 	}
@@ -119,26 +172,36 @@ func acquireServer(id serverID, tag string, prog *glamour.Program, cfg glamour.S
 }
 
 // release drops one user, and closes the server with the last, releasing
-// its state directory.
+// its state directory. The entry stays, closing, until then.
 func (s *sharedServer) release() error {
 	servers.Lock()
 	s.refs--
 	last := s.refs == 0
 	if last {
-		delete(servers.byDir, s.id.dir)
+		s.closing = true
 	}
 	servers.Unlock()
 	if !last {
 		return nil
 	}
+	if testReleaseHook != nil {
+		testReleaseHook()
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
 	close(s.stop)
+	var err error
 	if s.srv != nil {
-		return s.srv.Close()
+		err = s.srv.Close()
 	}
-	return nil
+	s.mu.Unlock()
+	servers.Lock()
+	if servers.byDir[s.id.dir] == s {
+		delete(servers.byDir, s.id.dir)
+	}
+	close(s.done)
+	servers.Unlock()
+	return err
 }
 
 // start tries to make the stream server and reports whether one is
