@@ -48,7 +48,7 @@ packer build \
   -only="linode.lantern-box" \
   .
 
-# Build for all providers
+# Build every Packer source (Lightsail has none; see "Lightsail" below)
 packer build \
   -var "lantern_box_version=0.5.0" \
   .
@@ -306,3 +306,45 @@ That's it — the storage instance, the per-run stage bucket, and the (ephemeral
 access keys are created and torn down by the workflow itself
 (`gcore-storage.sh`), so there's no bucket to pre-create and no cloud IAM to
 configure.
+
+## Lightsail
+
+Lightsail can't import images and Packer has no Lightsail builder, so the image is an
+**instance snapshot**, built by `lightsail-publish.sh build`:
+
+1. Launch a build instance from the stock `ubuntu_24_04` blueprint on the smallest
+   dual-stack bundle (`nano_3_0`); a snapshot only launches into a bundle of the same
+   size or larger.
+2. Over SSH, run the same steps as the Packer builds (`prepare-trust.sh`, the trust
+   bundle, `otelcol.yaml`, `provision.sh`, the cleanup), then generalize the disk:
+   cloud-init state, machine-id, SSH host keys and the build key go.
+3. Stop the instance, snapshot it as `lantern-box-<version>-<UTC timestamp>-<random>`
+   (periods in the version become `-`), and copy
+   the snapshot to every region in the workflow's `LIGHTSAIL_REGIONS`. The build
+   instance and its key pair are deleted when the script exits, best effort; the next
+   `prune` run removes any older than 6 hours that a killed run or failed delete left.
+
+lantern-cloud's Lightsail provider launches from the newest available `lantern-box-*`
+snapshot in a region. `lightsail-publish.sh prune` keeps the newest three available per region and deletes failed ones.
+
+CI reads `LIGHTSAIL_AWS_ACCESS_KEY_ID` and `LIGHTSAIL_AWS_SECRET_ACCESS_KEY`. The key needs:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": [
+      "lightsail:ImportKeyPair", "lightsail:GetKeyPairs", "lightsail:DeleteKeyPair",
+      "lightsail:CreateInstances", "lightsail:GetInstance", "lightsail:GetInstances",
+      "lightsail:StopInstance", "lightsail:DeleteInstance",
+      "lightsail:CreateInstanceSnapshot", "lightsail:GetInstanceSnapshot",
+      "lightsail:GetInstanceSnapshots", "lightsail:DeleteInstanceSnapshot",
+      "lightsail:CopySnapshot", "lightsail:TagResource"
+    ],
+    "Resource": "*"
+  }]
+}
+```
+
+Tests: `bash deploy/packer/lightsail-publish.test.sh` (fake `aws` and `ssh`, no network).
