@@ -216,6 +216,14 @@ func (c heldConn) Write(b []byte) (int, error) {
 // waits for the egress's preface, which a held schedule holds back.
 func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux string) *Outbound {
 	t.Helper()
+	return stalledOutbound(t, model, hold, mux, nil)
+}
+
+// stalledOutbound is scheduleOutbound whose server, accepting only one
+// connection, starts the opening only once stall is closed. A nil stall
+// starts it at once.
+func stalledOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux string, stall <-chan struct{}) *Outbound {
+	t.Helper()
 	cover, err := tw.CoverFor("www.cloudflare.com")
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +245,9 @@ func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux s
 		raw, err := listener.Accept()
 		if err != nil {
 			return
+		}
+		if stall != nil {
+			<-stall
 		}
 		if hold != nil {
 			raw = heldConn{raw, hold}
