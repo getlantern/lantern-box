@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -119,9 +120,14 @@ func (n *node) none(t *testing.T) {
 
 func streamProg(t *testing.T) (*glamour.Program, []byte) {
 	t.Helper()
+	return streamProgKey(t, lglamour.TestKey)
+}
+
+func streamProgKey(t *testing.T, b64 string) (*glamour.Program, []byte) {
+	t.Helper()
 	prog, err := glamour.CompileJSON([]byte(lglamour.TestStreamSpec), glamour.CompileOptions{})
 	require.NoError(t, err)
-	key, err := base64.StdEncoding.DecodeString(lglamour.TestKey)
+	key, err := base64.StdEncoding.DecodeString(b64)
 	require.NoError(t, err)
 	return prog, key
 }
@@ -130,7 +136,12 @@ func streamProg(t *testing.T) (*glamour.Program, []byte) {
 // server on it serves at once rather than holding for three epochs.
 func seedState(t *testing.T, dir string) {
 	t.Helper()
-	prog, key := streamProg(t)
+	seedStateKey(t, dir, lglamour.TestKey)
+}
+
+func seedStateKey(t *testing.T, dir, b64 string) {
+	t.Helper()
+	prog, key := streamProgKey(t, b64)
 	masq, err := glamour.NewDialMasquerade(glamour.DialMasqueradeConfig{Upstreams: []string{"127.0.0.1:1"}})
 	require.NoError(t, err)
 	past := time.Now().Add(-5 * time.Minute).UnixNano()
@@ -230,7 +241,12 @@ func (r *recorder) written() []byte {
 // target through it, returning what the client wrote.
 func getVia(t *testing.T, port uint16, target string) (string, []byte, error) {
 	t.Helper()
-	prog, key := streamProg(t)
+	return getViaKey(t, port, target, lglamour.TestKey)
+}
+
+func getViaKey(t *testing.T, port uint16, target, b64 string) (string, []byte, error) {
+	t.Helper()
+	prog, key := streamProgKey(t, b64)
 	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	require.NoError(t, err)
 	defer c.Close()
@@ -422,10 +438,19 @@ func TestLiveCreate(t *testing.T) {
 	require.Equal(t, "ok", body)
 	n.none(t)
 
+	// The bad inbound could serve its key but for the detour.
+	checked := make(chan error, 1)
+	t.Cleanup(lglamour.SetDetourChecked(func(err error) { checked <- err }))
 	bad := glamourInbound{tag: "bad", dir: t.TempDir(), upstream: n.addr, key: otherKey, detour: "nope", port: freePort(t)}
+	seedStateKey(t, bad.dir, otherKey)
 	create(bad)
-	time.Sleep(200 * time.Millisecond) // the check ends once creation has
-	_, sent, err := getVia(t, bad.port, target)
+	select {
+	case err := <-checked:
+		require.ErrorContains(t, err, "no such inbound")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the late detour check never ended")
+	}
+	_, sent, err := getViaKey(t, bad.port, target, otherKey)
 	require.Error(t, err)
 	require.Equal(t, sent, n.wait(t), "spliced from the first byte")
 }
@@ -472,4 +497,118 @@ func servedEventually(t *testing.T, port uint16, target string) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// A served stream injected into the glamour inbound by another inbound
+// keeps the glamour inbound's detour, which the router cleared.
+func TestDetourChain(t *testing.T) {
+	target := startOrigin(t)
+	n := startNode(t)
+	dir := t.TempDir()
+	seedState(t, dir)
+	in := glamourInbound{tag: "a", dir: dir, upstream: n.addr, port: freePort(t)}
+	front := freePort(t)
+	_, err := startBox(t, fmt.Sprintf(`{"log": {"level": "error"},
+		"inbounds": [{"type": "direct", "tag": "front", "listen": "127.0.0.1", "listen_port": %d, "network": "tcp", "detour": "a"},
+			%s,
+			{"type": "mixed", "tag": "proxy-in", "listen": "127.0.0.1", "listen_port": %d}],
+		"outbounds": [{"type": "direct", "tag": "direct"}]}`, front, in.json(), freePort(t)))
+	require.NoError(t, err)
+	body, _, err := getVia(t, front, target)
+	require.NoError(t, err)
+	require.Equal(t, "ok", body)
+	n.none(t)
+}
+
+// Connections are spliced while a stream server is being made, as on a
+// stalled volume: handlers never wait on its construction.
+func TestHandlersDontWaitOnConstruction(t *testing.T) {
+	t.Cleanup(lglamour.SetServerRetry(50 * time.Millisecond))
+	release, building := make(chan struct{}), make(chan struct{}, 1)
+	calls := 0
+	t.Cleanup(lglamour.SetNewStreamServer(func(*glamour.Program, glamour.StreamServerConfig) (*glamour.StreamServer, error) {
+		calls++
+		if calls > 1 {
+			select {
+			case building <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return nil, errors.New("no server")
+	}))
+	n := startNode(t)
+	in := glamourInbound{tag: "a", dir: t.TempDir(), upstream: n.addr, port: freePort(t)}
+	startServer(t, in)
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock) // before the box closes, which waits for the retry
+	select {
+	case <-building:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the retry never started building")
+	}
+
+	c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", in.port))
+	require.NoError(t, err)
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	hello := make([]byte, len(nodeHello))
+	_, err = io.ReadFull(c, hello)
+	require.NoError(t, err, "spliced while the server is built")
+	require.Equal(t, nodeHello, string(hello))
+	unblock()
+}
+
+// Close ends the splices the inbound holds, closing the peer and the
+// upstream, though both would stay open.
+func TestCloseEndsSplices(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	ups := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			ups <- c
+		}
+	}()
+	in := glamourInbound{tag: "a", dir: t.TempDir(), upstream: ln.Addr().String(), port: freePort(t)}
+	b, err := startBox(t, serverConfig(t, in))
+	require.NoError(t, err)
+
+	peer, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", in.port))
+	require.NoError(t, err)
+	defer peer.Close()
+	_, err = peer.Write(bytes.Repeat([]byte("probe!"), 50))
+	require.NoError(t, err)
+	var up net.Conn
+	select {
+	case up = <-ups:
+	case <-time.After(10 * time.Second):
+		t.Fatal("never spliced")
+	}
+	defer up.Close()
+	require.NoError(t, b.Close())
+
+	for name, c := range map[string]net.Conn{"peer": peer, "upstream": up} {
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, err := io.ReadAll(c)
+		require.NoError(t, err, "%s is still open after Close", name)
+	}
+}
+
+// Two spellings of one directory on a case-insensitive volume are one
+// state_dir.
+func TestDuplicateDirCase(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "State")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	other := filepath.Join(base, "STATE")
+	if _, err := os.Stat(other); err != nil {
+		t.Skip("the volume is case-sensitive")
+	}
+	a := glamourInbound{tag: "a", dir: dir, upstream: "127.0.0.1:1", port: freePort(t)}
+	b := glamourInbound{tag: "b", dir: other, upstream: "127.0.0.1:1", key: otherKey, port: freePort(t)}
+	startRefused(t, serverConfig(t, a, b), "same state_dir", "belongs to glamour inbound a")
 }

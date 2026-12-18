@@ -20,6 +20,21 @@ func TestStateDirID(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(real, "later"), dangling))
 	relative := filepath.Join(links, "relative")
 	require.NoError(t, os.Symlink("link/rel", relative))
+	// "current/.." is the parent of the link's target, not of the link:
+	// literal strings, which filepath.Join would clean.
+	srv := filepath.Join(real, "srv")
+	v1 := filepath.Join(real, "mnt", "data", "v1")
+	require.NoError(t, os.MkdirAll(srv, 0o700))
+	require.NoError(t, os.MkdirAll(v1, 0o700))
+	require.NoError(t, os.Mkdir(filepath.Join(real, "mnt", "data", "cache"), 0o700))
+	require.NoError(t, os.Symlink(v1, filepath.Join(srv, "current")))
+	for in, want := range map[string]string{
+		srv + "/current/../cache":       filepath.Join(real, "mnt", "data", "cache"),
+		srv + "/current/../cache/state": filepath.Join(real, "mnt", "data", "cache", "state"),
+		srv + "/current/../new/state":   filepath.Join(real, "mnt", "data", "new", "state"),
+	} {
+		require.Equal(t, want, stateDirID(in), in)
+	}
 	for in, want := range map[string]string{
 		link:                                real,
 		filepath.Join(link, "a", "b"):       filepath.Join(real, "a", "b"),

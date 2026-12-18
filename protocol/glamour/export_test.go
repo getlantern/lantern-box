@@ -1,6 +1,10 @@
 package glamour
 
-import "time"
+import (
+	"time"
+
+	"github.com/getlantern/glamour"
+)
 
 const (
 	TestStreamSpec = testStreamSpec
@@ -13,4 +17,19 @@ func SetServerRetry(d time.Duration) func() {
 	old := serverRetry
 	serverRetry = d
 	return func() { serverRetry = old }
+}
+
+// SetNewStreamServer replaces how stream servers are made, and returns a
+// func that puts it back.
+func SetNewStreamServer(f func(*glamour.Program, glamour.StreamServerConfig) (*glamour.StreamServer, error)) func() {
+	old := newStreamServer
+	newStreamServer = f
+	return func() { newStreamServer = old }
+}
+
+// SetDetourChecked sets a func that gets the result of each late detour
+// check, and returns a func that clears it.
+func SetDetourChecked(f func(error)) func() {
+	testDetourChecked = f
+	return func() { testDetourChecked = nil }
 }
