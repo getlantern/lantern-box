@@ -25,6 +25,11 @@ type GlamourOutboundOptions struct {
 // splices one that isn't a client's to the masquerade, and hands the inner
 // stream of one that is to the inbound named in `detour`, which must accept
 // injected TCP connections (shadowsocks, vless, trojan and the like).
+//
+// Each key, and each state directory, belongs to one glamour inbound: its
+// replay cache must see every opening the key's clients send. One inbound
+// listening on "::" serves IPv4 and IPv6 alike; serving more ports with
+// one key is left for later.
 type GlamourInboundOptions struct {
 	option.ListenOptions
 	// Spec is a glamour spec with a stream section, as a JSON string.
@@ -34,8 +39,8 @@ type GlamourInboundOptions struct {
 	Key string `json:"key"`
 	// StateDir holds the stream server's replay cache, so it survives a
 	// restart. It must be durable: on a volume that outlives the process
-	// and the container. One inbound serves all of a host's listeners for
-	// a spec, since two servers can't share a state directory.
+	// and the container, and no other glamour inbound's, through any
+	// symlink.
 	StateDir string `json:"state_dir"`
 	// Masquerade takes every connection the inbound doesn't serve.
 	Masquerade GlamourMasqueradeOptions `json:"masquerade"`

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/glamour"
@@ -26,10 +27,20 @@ func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.GlamourInboundOptions](registry, constant.TypeGlamour, NewInbound)
 }
 
+// serverRetry is how often an inbound whose stream server failed to start
+// tries again, splicing every connection meanwhile.
+var serverRetry = 30 * time.Second
+
+// detourWait bounds how long post-start waits on the inbound manager to
+// check the detour. It answers at once during a box's start; an inbound
+// created into a running box starts under the manager's lock, so there the
+// check finishes once creation does.
+var detourWait = 500 * time.Millisecond
+
 // Inbound is the server side of a spec's stream section (glamour DESIGN
-// §18.6). Its glamour StreamServer, shared by all of its listeners and by
-// every other glamour inbound on its state directory, is taken in Start
-// and let go in Close.
+// §18.6). It owns one glamour StreamServer, serving all of its listeners,
+// and claims its key and state directory for as long as it runs: no other
+// glamour inbound in the process may hold either.
 type Inbound struct {
 	inbound.Adapter
 	ctx      context.Context
@@ -40,9 +51,17 @@ type Inbound struct {
 	masq     glamour.StreamMasquerade
 	cfg      glamour.StreamServerConfig
 	id       serverID
+	// detourBad is set when the detour check, run after creation, fails:
+	// every connection is then spliced.
+	detourBad atomic.Bool
 
-	mu     sync.Mutex
-	shared *sharedServer // nil until Start, and after Close
+	// mu is held across Start and Close, so Close waits for a Start in
+	// flight, and whichever holds the claim releases it exactly once.
+	mu      sync.Mutex
+	claimed bool
+	closed  bool
+	srv     *glamour.StreamServer // nil until NewStreamServer succeeds
+	stop    chan struct{}         // stops the retry; set with the claim
 }
 
 // NewInbound creates a glamour inbound. It checks the options and builds
@@ -60,14 +79,12 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:  router,
 		prog:    prog,
 		masq:    masq,
-	}
-	if i.id, err = newServerID(prog, key, options); err != nil {
-		return nil, fmt.Errorf("glamour inbound %s: %w", tag, err)
+		id:      newServerID(key, options.StateDir),
 	}
 	i.cfg = glamour.StreamServerConfig{
 		Env:        glamour.Env{Key: key},
 		Masquerade: masq,
-		// The registry and the lock must name the directory alike.
+		// The claim and the lock name the directory alike.
 		StateDir: i.id.dir,
 		Logf: func(format string, args ...any) {
 			logger.Warn("glamour inbound ", tag, ": ", fmt.Sprintf(format, args...))
@@ -141,35 +158,113 @@ func newMasquerade(o option.GlamourMasqueradeOptions) (glamour.StreamMasquerade,
 	}
 }
 
-// Start takes the stream server for the inbound's state directory, made
-// by the first inbound on it, then starts the listener. It fails when
-// another inbound on the directory differs in spec, key or masquerade, or
-// another directory serves the same key. A stream server that fails to
-// start leaves the listener up, splicing every connection to the
-// masquerade, and is retried every serverRetry.
+// Start claims the inbound's key and state directory, makes its stream
+// server, and starts the listener. It fails when another glamour inbound
+// holds the key or the directory. A stream server that fails to start
+// leaves the listener up, splicing every connection to the masquerade, and
+// is retried every serverRetry. Post-start checks the detour.
 func (i *Inbound) Start(stage adapter.StartStage) error {
-	if stage != adapter.StartStateStart {
-		return nil
+	switch stage {
+	case adapter.StartStateStart:
+		return i.start()
+	case adapter.StartStatePostStart:
+		return i.postStart()
 	}
-	if m := service.FromContext[adapter.InboundManager](i.ctx); m != nil {
-		if err := i.checkDetour(m); err != nil {
-			return err
-		}
+	return nil
+}
+
+func (i *Inbound) start() error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.closed {
+		return fmt.Errorf("glamour inbound %s: closed", i.Tag())
 	}
-	shared, err := acquireServer(i.id, i.Tag(), i.prog, i.cfg, i.logger)
-	if err != nil {
+	if err := claim(i.id, i); err != nil {
 		return err
 	}
-	i.mu.Lock()
-	i.shared = shared
-	i.mu.Unlock()
+	i.claimed = true
+	i.stop = make(chan struct{})
+	if !i.startServerLocked() {
+		go i.retryServer(i.stop)
+	}
 	if err := i.listener.Start(); err != nil {
 		// sing-box may drop an inbound whose Start fails without closing it.
-		i.mu.Lock()
-		i.shared = nil
-		i.mu.Unlock()
-		return errors.Join(err, shared.release())
+		return errors.Join(err, i.releaseLocked())
 	}
+	return nil
+}
+
+// startServerLocked tries to make the stream server and reports whether
+// one is running.
+func (i *Inbound) startServerLocked() bool {
+	srv, err := i.prog.NewStreamServer(i.cfg)
+	if err != nil {
+		i.logger.Error("glamour inbound ", i.Tag(), ": the stream server failed to start, so every connection goes to the masquerade: ", err)
+		return false
+	}
+	i.srv = srv
+	return true
+}
+
+func (i *Inbound) retryServer(stop chan struct{}) {
+	t := time.NewTicker(serverRetry)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		i.mu.Lock()
+		done := !i.claimed || i.srv != nil || i.startServerLocked()
+		i.mu.Unlock()
+		if done {
+			return
+		}
+	}
+}
+
+// releaseLocked stops the retry and closes the stream server, releasing
+// the directory's lock, then gives up the claim, so the next inbound on
+// the directory, as after a reload, can take both at once.
+func (i *Inbound) releaseLocked() error {
+	if !i.claimed {
+		return nil
+	}
+	i.claimed = false
+	close(i.stop)
+	var err error
+	if i.srv != nil {
+		err = i.srv.Close()
+		i.srv = nil
+	}
+	unclaim(i.id, i)
+	return err
+}
+
+// postStart checks the detour. During a box's start, the inbound manager
+// answers at once, and a bad detour fails the start. An inbound created
+// into a running box starts under the manager's lock, so the check can
+// only finish after: then a bad detour is logged, and every connection
+// spliced.
+func (i *Inbound) postStart() error {
+	m := service.FromContext[adapter.InboundManager](i.ctx)
+	if m == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- i.checkDetour(m) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(detourWait):
+	}
+	go func() {
+		if err := <-done; err != nil {
+			i.detourBad.Store(true)
+			i.logger.Error(err, "; every connection goes to the masquerade")
+		}
+	}()
 	return nil
 }
 
@@ -191,8 +286,8 @@ func (i *Inbound) checkDetour(m adapter.InboundManager) error {
 	return nil
 }
 
-// CheckDetours checks every glamour inbound's detour in m, as Start does,
-// for a config check, which builds a box but doesn't start it.
+// CheckDetours checks every glamour inbound's detour in m, as post-start
+// does, for a config check, which builds a box but doesn't start it.
 func CheckDetours(m adapter.InboundManager) error {
 	for _, ib := range m.Inbounds() {
 		if g, ok := ib.(*Inbound); ok {
@@ -204,41 +299,24 @@ func CheckDetours(m adapter.InboundManager) error {
 	return nil
 }
 
-// state returns the stream server, nil until it starts, and where to
-// splice: the shared server's masquerade, so every inbound on its
-// directory sends a peer to the same upstream, with the server or without.
-func (i *Inbound) state() (*glamour.StreamServer, glamour.StreamMasquerade) {
-	i.mu.Lock()
-	shared := i.shared
-	i.mu.Unlock()
-	if shared == nil {
-		return nil, i.masq
-	}
-	return shared.server(), shared.masquerade()
-}
-
-// Close stops the listener, then lets go of the stream server, which the
-// last inbound on its state directory closes, releasing the directory for
-// the next.
+// Close stops the listener and the retry, closes the stream server, and
+// gives up the claim, waiting for a Start in flight.
 func (i *Inbound) Close() error {
-	err := i.listener.Close()
 	i.mu.Lock()
-	shared := i.shared
-	i.shared = nil
-	i.mu.Unlock()
-	if shared != nil {
-		err = errors.Join(err, shared.release())
-	}
-	return err
+	defer i.mu.Unlock()
+	i.closed = true
+	return errors.Join(i.listener.Close(), i.releaseLocked())
 }
 
 // NewConnection classifies conn and splices or serves it. A served stream
 // goes to the router once its handshake is done, as a connection of this
 // inbound with the listener's detour, which hands it to that inbound.
 func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	srv, masq := i.state()
-	if srv == nil {
-		err := masq.Splice(conn, nil)
+	i.mu.Lock()
+	srv := i.srv
+	i.mu.Unlock()
+	if srv == nil || i.detourBad.Load() {
+		err := i.masq.Splice(conn, nil)
 		conn.Close()
 		i.logger.DebugContext(ctx, "glamour inbound: spliced ", metadata.Source, " with no stream server: ", err)
 		closeWith(onClose, err)

@@ -138,9 +138,8 @@ func decodeKey(s string) ([]byte, error) {
 // CheckOptions validates every glamour outbound and inbound in options and
 // returns the first that fails. A box still starts with a bad outbound,
 // with that outbound disabled; a config check uses this to refuse it
-// instead. It also refuses glamour inbounds that would fail together at
-// Start: on one state_dir with different specs, keys or masquerades, or
-// with one key on two state_dirs.
+// instead. It also refuses two glamour inbounds with one key or one
+// state_dir, as their Start would.
 func CheckOptions(options sbOption.Options) error {
 	var (
 		ids   []serverID
@@ -154,15 +153,11 @@ func CheckOptions(options sbOption.Options) error {
 		if !ok {
 			continue
 		}
-		prog, key, _, err := validateInbound(*o)
+		_, key, _, err := validateInbound(*o)
 		if err != nil {
 			return fmt.Errorf("inbound %s: %w", ib.Tag, err)
 		}
-		id, err := newServerID(prog, key, *o)
-		if err != nil {
-			return fmt.Errorf("inbound %s: %w", ib.Tag, err)
-		}
-		ids = append(ids, id)
+		ids = append(ids, newServerID(key, o.StateDir))
 		names = append(names, "inbound "+ib.Tag)
 	}
 	if err := checkServerIDs(ids, names); err != nil {

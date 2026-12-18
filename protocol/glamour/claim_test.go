@@ -1,0 +1,33 @@
+package glamour
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// stateDirID resolves symlinks, through the nearest existing ancestor of
+// a directory not made yet, and through a link whose target doesn't exist.
+func TestStateDirID(t *testing.T) {
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	links := t.TempDir()
+	link := filepath.Join(links, "link")
+	require.NoError(t, os.Symlink(real, link))
+	dangling := filepath.Join(links, "dangling")
+	require.NoError(t, os.Symlink(filepath.Join(real, "later"), dangling))
+	relative := filepath.Join(links, "relative")
+	require.NoError(t, os.Symlink("link/rel", relative))
+	for in, want := range map[string]string{
+		link:                                real,
+		filepath.Join(link, "a", "b"):       filepath.Join(real, "a", "b"),
+		filepath.Join(link, "a", "..", "c"): filepath.Join(real, "c"),
+		dangling:                            filepath.Join(real, "later"),
+		filepath.Join(dangling, "x"):        filepath.Join(real, "later", "x"),
+		relative:                            filepath.Join(real, "rel"),
+	} {
+		require.Equal(t, want, stateDirID(in), in)
+	}
+}

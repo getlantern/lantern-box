@@ -769,6 +769,49 @@ Don't combine it with sing-box's own `tls.fragment` or `tls.record_fragment`, or
 }
 ```
 
+#### Stream framing
+
+With a spec that has a `stream` section, such as a BIP324 lookalike, the glamour outbound frames the whole stream of the outbound dialing through it instead, and the server is a glamour inbound. The cover goes under an inner protocol that encrypts and authenticates on its own: Shadowsocks 2022, or vless or trojan with TLS. The outbound then also takes `key`, the spec's key in base64, and runs the stream's handshake as it dials.
+
+The glamour inbound classifies each connection from its opening. One that isn't a client's, such as a prober's, goes to the masquerade, a real service relayed byte for byte. A client's inner stream goes to the inbound named in `detour`, which must accept injected TCP connections (shadowsocks, vless, trojan, mixed and the like).
+
+| Option | Effect |
+|---|---|
+| `spec` | A glamour spec with a `stream` section, as a JSON string. |
+| `key` | The spec's key, base64, as the clients' outbound holds it. |
+| `detour` | The inbound served streams go to. `lantern-box check` and the box's start refuse one that names no such inbound. |
+| `state_dir` | The replay cache, kept across restarts. It must be durable, on a volume that outlives the container. A new directory, or a start after a crash, splices everything for about three of the spec's epochs. |
+| `masquerade` | `{"upstreams": ["host:port", ...], "seed": "<base64>"}` relays each peer to one upstream, chosen by its IPv4 address or IPv6 /64 under the seed; set the seed to keep that choice across restarts. On Linux with `CAP_NET_ADMIN`, `{"mode": "transparent", "upstream": "host:port", "mark": 51}` dials the upstream from the peer's own address and port. |
+
+Each key, and each `state_dir` (symlinks resolved), belongs to one glamour inbound: its replay cache has to see every opening sent with the key. `lantern-box check` and the box's start refuse a duplicate. One inbound listening on `"::"` serves IPv4 and IPv6 alike; serving one key on more ports is left for later. If the stream server can't start, for instance because `state_dir` can't be written, the listener stays up, every connection goes to the masquerade, and the server is retried every 30 seconds.
+
+```json
+{
+  "inbounds": [
+    {
+      "type": "glamour",
+      "tag": "bitcoin",
+      "listen": "::",
+      "listen_port": 8333,
+      "detour": "ss-in",
+      "spec": "<stream spec as a JSON string>",
+      "key": "<base64>",
+      "state_dir": "/var/lib/lantern-box/glamour",
+      "masquerade": { "upstreams": ["203.0.113.5:8333"], "seed": "<base64>" }
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "ss-in",
+      "listen": "127.0.0.1",
+      "listen_port": 8388,
+      "network": "tcp",
+      "method": "2022-blake3-chacha20-poly1305",
+      "password": "YOUR_PASSWORD"
+    }
+  ]
+}
+```
+
 ---
 
 ## Running Multiple Protocols
