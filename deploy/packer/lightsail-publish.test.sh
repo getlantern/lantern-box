@@ -153,10 +153,11 @@ has "$CALLS" "delete-key-pair --region eu-central-1"; expect "deletes the key af
 # 2a. The build's overall deadline cuts a longer phase budget short, and the
 #     run still cleans up; every AWS call carries a read timeout.
 start=$(date +%s)
-run env FAKE_NEVER_AVAILABLE=eu-central-1 SNAPSHOT_SECS=600 BUILD_SECS=2 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
+run timeout 40 env FAKE_NEVER_AVAILABLE=eu-central-1 SNAPSHOT_SECS=600 BUILD_SECS=10 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
 expect "the build deadline fails a stuck snapshot" "$(failed)" "rc=$RC"
+has "$OUT" "timed out waiting for snapshot"; expect "it was the snapshot wait that timed out" $? "$OUT"
 took=$(($(date +%s) - start))
-expect "within the build deadline, not the phase budget" "$([ "$took" -lt 30 ] && echo 0 || echo 1)" "took ${took}s"
+expect "within the build deadline, not the phase budget" "$([ "$took" -lt 35 ] && echo 0 || echo 1)" "took ${took}s"
 has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after the deadline" $? "$CALLS"
 lacks "$CALLS" "lightsail --output json get-instance-snapshot"; expect "every AWS call has a read timeout" $? "$CALLS"
 
