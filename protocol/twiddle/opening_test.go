@@ -3,6 +3,7 @@ package twiddle
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ import (
 func TestADialThatGivesUpLeavesTheOpening(t *testing.T) {
 	for _, mux := range []string{"yamux", "tmux"} {
 		t.Run(mux, func(t *testing.T) {
-			stall := make(chan struct{})
+			stall, release := stallFor(t)
 			outbound := stalledOutbound(t, heldModel, nil, mux, stall)
 			for range 2 {
 				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -27,7 +28,7 @@ func TestADialThatGivesUpLeavesTheOpening(t *testing.T) {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.Less(t, time.Since(start), 2*time.Second, "the dial waited past its context for the opening")
 			}
-			close(stall)
+			release()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			stream, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
@@ -68,4 +69,52 @@ func TestRetiringASessionDoesNotWaitForItsClose(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stallFor is a stall for stalledOutbound, and its release, which cleanup
+// also runs, so a failed assertion leaves no egress parked on it.
+func stallFor(t *testing.T) (<-chan struct{}, func()) {
+	stall := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(stall) }) }
+	t.Cleanup(release)
+	return stall, release
+}
+
+// Close wakes a dial waiting for a tunnel opening, rather than leaving it to
+// wait for the opening, or its own context, to end.
+func TestCloseWakesADialWaitingForAnOpening(t *testing.T) {
+	stall, _ := stallFor(t)
+	outbound := stalledOutbound(t, heldModel, nil, "yamux", stall)
+	dialed := make(chan error, 1)
+	go func() {
+		_, err := outbound.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.com:443"))
+		dialed <- err
+	}()
+	require.Eventually(t, func() bool {
+		outbound.sessMu.Lock()
+		defer outbound.sessMu.Unlock()
+		return outbound.opening != nil
+	}, 5*time.Second, 10*time.Millisecond, "the dial never started an opening")
+	require.NoError(t, outbound.Close())
+	select {
+	case err := <-dialed:
+		require.ErrorIs(t, err, net.ErrClosed)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the dial kept waiting for the opening after Close")
+	}
+}
+
+// A dial whose context has already ended starts no opening, which would
+// spend a ticket on a tunnel nobody is waiting for.
+func TestADeadDialStartsNoOpening(t *testing.T) {
+	stall, _ := stallFor(t)
+	outbound := stalledOutbound(t, heldModel, nil, "yamux", stall)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
+	require.ErrorIs(t, err, context.Canceled)
+	outbound.sessMu.Lock()
+	defer outbound.sessMu.Unlock()
+	require.Nil(t, outbound.opening, "a dead dial started an opening")
 }
