@@ -239,8 +239,8 @@ func tryEachOutbound[T any](
 	for n := range maxOutboundAttempts {
 		outbound, err := s.selectOutbound(network, tried)
 		if err != nil {
-			if !errors.Is(err, errNetworkNotSupported) && lastErr != nil {
-				err = fmt.Errorf("%w: %w", ErrAllOutboundsFailed, lastErr)
+			if lastErr != nil && !errors.Is(err, errNetworkNotSupported) {
+				break
 			}
 			recordError(span, err)
 			return zero, "", err
@@ -252,6 +252,13 @@ func tryEachOutbound[T any](
 			// nested group's current selection rather than the stale pre-dial
 			// snapshot.
 			return conn, realTag(outbound), nil
+		}
+		tried[triedTag] = true
+		if errors.Is(err, adapter.ErrProbeSkipped) {
+			if lastErr == nil {
+				return zero, "", adapter.ErrProbeSkipped
+			}
+			continue
 		}
 		s.logger.DebugContext(ctx, "outbound attempt failed",
 			"outbound", triedTag, "attempt", n+1, "error", err)
@@ -266,7 +273,6 @@ func tryEachOutbound[T any](
 			recordError(span, ctx.Err())
 			return zero, "", ctx.Err()
 		}
-		tried[triedTag] = true
 	}
 	err := fmt.Errorf("%w: %w", ErrAllOutboundsFailed, lastErr)
 	recordError(span, err)
@@ -747,7 +753,9 @@ func (g *urlTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 				return nil, nil
 			}
 			if err != nil {
-				g.logger.Debug("outbound unavailable", "tag", realTag, "error", err)
+				if !errors.Is(err, adapter.ErrProbeSkipped) {
+					g.logger.Debug("outbound unavailable", "tag", realTag, "error", err)
+				}
 				g.history.DeleteURLTestHistory(realTag)
 				return nil, nil
 			}
@@ -794,12 +802,14 @@ func (g *urlTestGroup) probeReplacement(tag string, member A.Outbound, testURL s
 		return
 	}
 	g.awaitingProbe.CompareAndDelete(tag, member)
-	if err != nil {
-		g.logger.Debug("replaced outbound unavailable", "tag", tag, "error", err)
-		g.history.DeleteURLTestHistory(tag)
-	} else {
+	if err == nil {
 		g.logger.Debug("replaced outbound available", "tag", tag, "delay_ms", t)
 		g.history.StoreURLTestHistory(tag, &A.URLTestHistory{Time: time.Now(), Delay: t})
+	} else {
+		if !errors.Is(err, adapter.ErrProbeSkipped) {
+			g.logger.Debug("replaced outbound unavailable", "tag", tag, "error", err)
+		}
+		g.history.DeleteURLTestHistory(tag)
 	}
 	g.selection.Unlock()
 	g.updateSelected()

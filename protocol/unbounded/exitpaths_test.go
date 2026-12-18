@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	UBClientcore "github.com/getlantern/broflake/clientcore"
@@ -303,7 +304,7 @@ func testAllowlist(t *testing.T, raw string) *poolAllowlist {
 // newTestExitPaths takes paths as pool ones, under testAllowlistJSON.
 func newTestExitPaths(t *testing.T) *exitPaths {
 	t.Helper()
-	p := newExitPaths(context.Background(), testLogger(), "www.example.com", testAllowlist(t, testAllowlistJSON))
+	p := newExitPaths(context.Background(), testLogger(), "www.example.com", testAllowlist(t, testAllowlistJSON), &exitPathState{})
 	require.NotNil(t, p)
 	t.Cleanup(p.close)
 	return p
@@ -461,7 +462,7 @@ func TestExitPathsPoolPathTakesOnlyTheAllowlist(t *testing.T) {
 // With no allowlist configured a pool path carries nothing.
 func TestExitPathsPoolPathWithoutAnAllowlistTakesNothing(t *testing.T) {
 	v := newVolunteerExit(t)
-	p := newExitPaths(context.Background(), testLogger(), "www.example.com", nil)
+	p := newExitPaths(context.Background(), testLogger(), "www.example.com", nil, &exitPathState{})
 	t.Cleanup(p.close)
 	p.onExitPath(v.path(t))
 	_, err := p.dial(dialTimeout(t), "tcp", M.ParseSocksaddr("example.com:80"))
@@ -475,7 +476,7 @@ func TestExitPathsPoolPathWithoutAnAllowlistTakesNothing(t *testing.T) {
 // A personal path, under its volunteer's personal policy, carries anything, QUIC to an IP too.
 func TestExitPathsPersonalPathTakesAnything(t *testing.T) {
 	v := newVolunteerExit(t)
-	p := newExitPaths(context.Background(), testLogger(), "www.example.com", nil)
+	p := newExitPaths(context.Background(), testLogger(), "www.example.com", nil, &exitPathState{})
 	t.Cleanup(p.close)
 	ep := v.path(t)
 	ep.Personal = true
@@ -747,7 +748,7 @@ func TestExitPathsSweepEveryDeadPath(t *testing.T) {
 
 func TestExitPathsCloseClosesEveryPath(t *testing.T) {
 	v := newVolunteerExit(t)
-	p := newExitPaths(context.Background(), testLogger(), "www.example.com", testAllowlist(t, testAllowlistJSON))
+	p := newExitPaths(context.Background(), testLogger(), "www.example.com", testAllowlist(t, testAllowlistJSON), &exitPathState{})
 	a, b := v.session(t), v.session(t)
 	p.onExitPath(a.ep)
 	p.onExitPath(b.ep)
@@ -793,7 +794,7 @@ func TestExitPathsNeverLogSecrets(t *testing.T) {
 	t.Cleanup(func() { _ = factory.Close() })
 
 	v := newVolunteerExit(t)
-	p := newExitPaths(context.Background(), factory.Logger(), "www.example.com", testAllowlist(t, testAllowlistJSON))
+	p := newExitPaths(context.Background(), factory.Logger(), "www.example.com", testAllowlist(t, testAllowlistJSON), &exitPathState{})
 	t.Cleanup(p.close)
 	// The bad path alone first, so its handshake fails rather than sitting under a newer path.
 	bad := v.badPinSession(t)
@@ -834,35 +835,63 @@ func TestOutboundTakesExitsOnlyWhenConfigured(t *testing.T) {
 		out, err := NewOutbound(context.Background(), nil, sblog.NewNOPFactory().Logger(), "unbounded-test", opts)
 		require.NoError(t, err)
 		o := out.(*Outbound)
+		o.current = o.newConsumer()
+		o.ready = true
 		t.Cleanup(func() { _ = o.Close() })
 		return o
 	}
 	o := newOut(option.UnboundedOutboundOptions{})
-	assert.Nil(t, o.rtcOpt.OnExitPath)
-	assert.Nil(t, o.rtcOpt.TakeExit)
-	assert.Nil(t, o.exits)
+	assert.Nil(t, o.current.rtc.OnExitPath)
+	assert.Nil(t, o.current.rtc.TakeExit)
+	assert.Nil(t, o.current.exits)
 
 	o = newOut(option.UnboundedOutboundOptions{DirectExit: &option.UnboundedDirectExitOptions{}})
-	assert.Nil(t, o.rtcOpt.OnExitPath, "no server name")
-	assert.Nil(t, o.rtcOpt.TakeExit)
+	assert.Nil(t, o.current.rtc.OnExitPath, "no server name")
+	assert.Nil(t, o.current.rtc.TakeExit)
 
 	o = newOut(option.UnboundedOutboundOptions{DirectExit: &option.UnboundedDirectExitOptions{ServerName: "x"}})
-	assert.NotNil(t, o.rtcOpt.OnExitPath)
-	assert.NotNil(t, o.rtcOpt.TakeExit)
-	require.NotNil(t, o.exits)
-	assert.Nil(t, o.exits.allowlist, "no allowlist: a pool path carries nothing")
+	assert.NotNil(t, o.current.rtc.OnExitPath)
+	assert.NotNil(t, o.current.rtc.TakeExit)
+	require.NotNil(t, o.current.exits)
+	assert.Nil(t, o.current.exits.allowlist, "no allowlist: a pool path carries nothing")
 
 	o = newOut(option.UnboundedOutboundOptions{DirectExit: &option.UnboundedDirectExitOptions{ServerName: "x",
 		PoolAllowlist: testRuleSet(t, testAllowlistJSON)}})
-	require.NotNil(t, o.exits)
-	assert.True(t, o.exits.allowlist.admits("tcp", M.ParseSocksaddr("example.com:443")))
+	require.NotNil(t, o.current.exits)
+	assert.True(t, o.current.exits.allowlist.admits("tcp", M.ParseSocksaddr("example.com:443")))
 
 	// An allowlist that isn't inline is dropped, which leaves pool paths carrying nothing,
 	// rather than failing the outbound.
 	o = newOut(option.UnboundedOutboundOptions{DirectExit: &option.UnboundedDirectExitOptions{ServerName: "x",
 		PoolAllowlist: &sbOption.RuleSet{Type: "local", LocalOptions: sbOption.LocalRuleSet{Path: "/nonexistent"}}}})
-	require.NotNil(t, o.exits)
-	assert.Nil(t, o.exits.allowlist)
+	require.NotNil(t, o.current.exits)
+	assert.Nil(t, o.current.exits.allowlist)
+}
+
+func TestPoolConsumerPreservesExitBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		out, err := NewOutbound(t.Context(), nil, testLogger(), "unbounded-test", option.UnboundedOutboundOptions{
+			DirectExit: &option.UnboundedDirectExitOptions{ServerName: "www.example.com"},
+		})
+		require.NoError(t, err)
+		o := out.(*Outbound)
+		t.Cleanup(func() { assert.NoError(t, o.Close()) })
+		o.ready = true
+		o.current = o.newConsumer()
+		for range exitFailureLimit {
+			o.current.exits.fail()
+		}
+		require.False(t, o.current.rtc.TakeExit())
+		o.WarmUp()
+		time.Sleep(o.retention)
+		synctest.Wait()
+		require.Nil(t, o.current)
+
+		o.current = o.newConsumer()
+		require.False(t, o.current.rtc.TakeExit())
+		time.Sleep(exitBackoff - o.retention)
+		require.True(t, o.current.rtc.TakeExit())
+	})
 }
 
 func TestOutboundDialsThroughADirectExit(t *testing.T) {
@@ -871,6 +900,8 @@ func TestOutboundDialsThroughADirectExit(t *testing.T) {
 	})
 	require.NoError(t, err)
 	o := out.(*Outbound)
+	o.current = o.newConsumer()
+	o.ready = true
 	t.Cleanup(func() { _ = o.Close() })
 
 	// No path, not started: today's path, which isn't up.
@@ -879,7 +910,7 @@ func TestOutboundDialsThroughADirectExit(t *testing.T) {
 
 	v := newVolunteerExit(t)
 	s := v.session(t)
-	o.rtcOpt.OnExitPath(s.ep)
+	o.current.rtc.OnExitPath(s.ep)
 	conn, err := o.DialContext(dialTimeout(t), "tcp", M.ParseSocksaddr("example.com:80"))
 	require.NoError(t, err)
 	echoes(t, conn)
@@ -914,16 +945,18 @@ func TestOutboundDirectExitLogsNoDestination(t *testing.T) {
 	})
 	require.NoError(t, err)
 	o := out.(*Outbound)
+	o.current = o.newConsumer()
+	o.ready = true
 	t.Cleanup(func() { _ = o.Close() })
 	v := newVolunteerExit(t)
 
-	o.rtcOpt.OnExitPath(v.path(t))
+	o.current.rtc.OnExitPath(v.path(t))
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = o.DialContext(canceled, "tcp", M.ParseSocksaddr("failed-dest.example:80"))
+	_, _, err = o.dialExit(canceled, o.current.exits, "tcp", M.ParseSocksaddr("failed-dest.example:80"))
 	require.Error(t, err)
 
-	o.rtcOpt.OnExitPath(v.path(t))
+	o.current.rtc.OnExitPath(v.path(t))
 	conn, err := o.DialContext(dialTimeout(t), "tcp", M.ParseSocksaddr("tcp-dest.example:80"))
 	require.NoError(t, err)
 	echoes(t, conn)

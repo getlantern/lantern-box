@@ -80,12 +80,18 @@ type exitPaths struct {
 	now         func() time.Time
 	metrics     *exitPathMetrics
 
-	mu    sync.Mutex
-	paths []*exitPath // oldest first
+	*exitPathState
+	paths  []*exitPath // oldest first
+	closed bool
+}
+
+// exitPathState keeps the direct-exit backoff across consumer restarts.
+type exitPathState struct {
+	// mu also protects each consumer's paths and closed flag.
+	mu sync.Mutex
 	// failures counts path failures since the last success or back-off.
 	failures     int
 	backoffUntil time.Time
-	closed       bool
 }
 
 type exitPath struct {
@@ -114,16 +120,17 @@ func (p *exitPath) close() {
 	})
 }
 
-func newExitPaths(ctx context.Context, lg logger.ContextLogger, serverName string, allowlist *poolAllowlist) *exitPaths {
+func newExitPaths(ctx context.Context, lg logger.ContextLogger, serverName string, allowlist *poolAllowlist, state *exitPathState) *exitPaths {
 	ctx, cancel := context.WithCancel(ctx)
 	return &exitPaths{
-		ctx:        ctx,
-		cancel:     cancel,
-		logger:     lg,
-		serverName: serverName,
-		allowlist:  allowlist,
-		now:        time.Now,
-		metrics:    &exitPathMetrics{},
+		exitPathState: state,
+		ctx:           ctx,
+		cancel:        cancel,
+		logger:        lg,
+		serverName:    serverName,
+		allowlist:     allowlist,
+		now:           time.Now,
+		metrics:       &exitPathMetrics{},
 	}
 }
 
@@ -342,13 +349,18 @@ func (p *exitPaths) drop(path *exitPath) {
 func (p *exitPaths) succeed(path *exitPath) {
 	path.succeeded.Store(true)
 	p.mu.Lock()
-	p.failures = 0
+	if !p.closed {
+		p.failures = 0
+	}
 	p.mu.Unlock()
 }
 
 func (p *exitPaths) fail() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
 	p.failures++
 	if p.failures >= exitFailureLimit {
 		p.failures = 0

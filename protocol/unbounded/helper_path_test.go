@@ -146,7 +146,10 @@ func TestHelperOutbound_NoConnectedPathIsHelperUnavailable(t *testing.T) {
 	o.consumerSlots = func() []UBClientcore.ConsumerSlot {
 		return []UBClientcore.ConsumerSlot{{WorkerIdx: 0, Connected: true}}
 	}
-	o.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	o.current = o.newConsumer()
+	o.ready = true
+	t.Cleanup(func() { _ = o.Close() })
+	o.current.dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return nil, UBClientcore.ErrNoConnectedPath
 	}
 	dest := M.ParseSocksaddr("example.com:443")

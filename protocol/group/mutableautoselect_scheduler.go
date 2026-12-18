@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 
+	"github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/internal/probe"
 )
 
@@ -340,6 +341,21 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 		return
 	}
 	state := s.members[attempt.tag]
+	confirmation := state.confirmationPending && attempt.sequence > state.confirmSequence
+	if !state.confirmationPending || confirmation {
+		state.need = probeNotNeeded
+	}
+	replacement := state.replacement
+	if confirmation {
+		state.confirmationPending = false
+		state.replacement = ""
+	}
+	if errors.Is(err, adapter.ErrProbeSkipped) {
+		s.probeSequence++
+		state.skipSequence = s.probeSequence
+		s.reselectUDPLocked()
+		return
+	}
 	success := err == nil
 	if success {
 		s.logger.Debug("probe: tag=" + attempt.tag + " ok=true delay=" + delayText(delayMs))
@@ -367,14 +383,7 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 			}
 		}
 	}
-	confirmation := state.confirmationPending && attempt.sequence > state.confirmSequence
-	if !state.confirmationPending || confirmation {
-		state.need = probeNotNeeded
-	}
 	if confirmation {
-		replacement := state.replacement
-		state.confirmationPending = false
-		state.replacement = ""
 		state.confirmedAt = outcome.completed
 		first := state.firstConfirmFailedAt
 		switch {
@@ -424,6 +433,7 @@ func (s *MutableAutoSelect) recordProbeOutcomeLocked(tag string, outcome *probeO
 	s.probeSequence++
 	outcome.sequence = s.probeSequence
 	outcome.completed = time.Now()
+	s.members[tag].skipSequence = 0
 	s.members[tag].outcome = outcome
 	forgiven := !outcome.success && s.startedInOutageLocked(outcome.started)
 	s.mutateHistoryLocked(tag, func(h *localHistory, now time.Time) bool {
@@ -510,6 +520,9 @@ func (s *MutableAutoSelect) waiterFinishedLocked(waiter *probeWaiter) bool {
 	for tag, member := range waiter.members {
 		state := s.members[tag]
 		if state == nil || state.membershipID != member.membershipID || s.stuckProbeLocked(state.outbound) {
+			continue
+		}
+		if state.skipSequence > waiter.sequence && state.need == probeNotNeeded {
 			continue
 		}
 		outcome := state.outcome

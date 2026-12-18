@@ -129,7 +129,7 @@ func Measure(ctx context.Context, out A.Outbound, probeURL string, timeout time.
 		return result, err
 	}
 
-	probeCtx, cancel := context.WithTimeout(lAdapter.ContextWithProbe(ctx), timeout)
+	probeCtx, cancel := context.WithTimeout(lAdapter.ContextWithEvaluationProbe(ctx), timeout)
 	defer cancel()
 
 	req, err := newProbeRequest(probeCtx, probeURL)

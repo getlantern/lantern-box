@@ -13,8 +13,9 @@ import (
 
 // exitPaths needs sing-quic: without with_quic the outbound takes no direct exits.
 type exitPaths struct{}
+type exitPathState struct{}
 
-func newExitPaths(context.Context, logger.ContextLogger, string, *poolAllowlist) *exitPaths {
+func newExitPaths(context.Context, logger.ContextLogger, string, *poolAllowlist, *exitPathState) *exitPaths {
 	return nil
 }
 

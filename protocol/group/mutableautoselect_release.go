@@ -129,7 +129,7 @@ func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool, forNe
 			if i == 1 && (c.tag == sticky || c.demote != demoteSoft || s.pastRetention(c)) {
 				continue
 			}
-			if s.passedStartedSinceLocked(c.tag, since) || probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
+			if s.passedStartedSinceLocked(c.tag, since) || !s.canProbeForReleaseLocked(c.tag) {
 				// One ranked above the member passing is probed too, so its
 				// delay from before isn't taken at face value on the next dial.
 				s.forceProbesLocked(requested...)
@@ -146,6 +146,11 @@ func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool, forNe
 	}
 	s.forceProbesLocked(requested...)
 	return rankedCandidate{}, true
+}
+
+func (s *MutableAutoSelect) canProbeForReleaseLocked(tag string) bool {
+	state := s.members[tag]
+	return state != nil && state.skipSequence == 0 && probe.ValidateURL(s.probeURLForLocked(tag)) == nil
 }
 
 // streakReleaseDueLocked returns why c, network's selection, may be released
@@ -239,8 +244,7 @@ func (s *MutableAutoSelect) streakProbeLocked(sticky string, since time.Time) *p
 // unless a probe of it started since then has completed. It reports whether
 // that probe is still to complete.
 func (s *MutableAutoSelect) probeHeldStreakLocked(network, sticky string, since time.Time) bool {
-	if s.members[sticky] == nil || s.streakProbeLocked(sticky, since) != nil ||
-		probe.ValidateURL(s.probeURLForLocked(sticky)) != nil {
+	if s.streakProbeLocked(sticky, since) != nil || !s.canProbeForReleaseLocked(sticky) {
 		return false
 	}
 	// A probe started before since completing drops this request, so
@@ -276,7 +280,7 @@ func (s *MutableAutoSelect) streakReplacementLocked(pool, forNetwork []rankedCan
 	// consider reports whether c, if usable, is the replacement, counting it
 	// as failed or to be probed otherwise.
 	consider := func(c rankedCandidate, usable bool) bool {
-		if probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
+		if !s.canProbeForReleaseLocked(c.tag) {
 			return usable
 		}
 		// A pass counts from passedSince, a failure from since.
@@ -322,12 +326,11 @@ func (s *MutableAutoSelect) streakReplacementLocked(pool, forNetwork []rankedCan
 	if len(requested) > 0 {
 		s.forceProbesLocked(requested...)
 	} else if failed > 0 {
-		own := s.members[sticky]
 		// sticky's own probe must start since since, as within
 		// streakSwitchCooldown only such a probe decides its release.
 		ownOutcome := s.currentOutcomeLocked(sticky)
 		fresh := ownOutcome != nil && !ownOutcome.started.Before(since)
-		if !fresh && own != nil && probe.ValidateURL(s.probeURLForLocked(sticky)) == nil {
+		if !fresh && s.canProbeForReleaseLocked(sticky) {
 			s.forceProbesLocked(sticky)
 			return rankedCandidate{}, false, true
 		}

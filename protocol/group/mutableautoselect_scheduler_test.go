@@ -12,6 +12,7 @@ import (
 	"github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/protocol/group/internal/ledger"
 	A "github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 	"github.com/stretchr/testify/require"
@@ -404,6 +405,159 @@ func TestSchedulerLadderBudgetStartsWhenSlotAvailable(t *testing.T) {
 		require.False(t, canceled.Load())
 		close(second)
 		synctest.Wait()
+	})
+}
+
+func TestSchedulerSkippedProbesPreserveColdFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newLastResortMUR(t)
+		s.defaultURL = "http://probe.test/"
+		s.selections[ledger.TCP].tag.Store("a")
+		obs["a"].dial = denyDial
+		var probes atomic.Int32
+		obs["ub"].dial = func(ctx context.Context) (net.Conn, error) {
+			if adapter.IsBackgroundProbe(ctx) {
+				probes.Add(1)
+				return nil, adapter.ErrProbeSkipped
+			}
+			conn, peer := net.Pipe()
+			t.Cleanup(func() { _ = peer.Close() })
+			return conn, nil
+		}
+		for range s.hist.consecutiveFailLimit {
+			_, err := s.URLTest(t.Context())
+			require.NoError(t, err)
+			synctest.Wait()
+		}
+		require.EqualValues(t, s.hist.consecutiveFailLimit, probes.Load())
+		require.Empty(t, s.inFlightProbes)
+		require.True(t, s.history.Load("a").HardDemoted)
+		require.Nil(t, s.history.Load("ub"))
+		require.Nil(t, s.members["ub"].outcome)
+
+		conn, err := s.DialContext(t.Context(), "tcp", metadata.ParseSocksaddr("example.org:443"))
+		require.NoError(t, err)
+		require.Equal(t, "ub", s.Now())
+		require.NoError(t, conn.Close())
+	})
+}
+
+func TestSchedulerSkippedConfirmationPreservesMeasurement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newSchedulerTest(t, "a", "b")
+		s.selections[ledger.TCP].tag.Store("a")
+		requestTestProbes(s, []string{"a"}, probeForced)
+		synctest.Wait()
+		state := s.members["a"]
+		previous := state.outcome
+		require.NotNil(t, previous)
+		require.True(t, previous.success)
+
+		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, adapter.ErrProbeSkipped }
+		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "b")
+		synctest.Wait()
+		require.Greater(t, state.skipSequence, previous.sequence)
+		require.Same(t, previous, state.outcome)
+		require.False(t, state.confirmationPending)
+		require.Zero(t, state.firstConfirmFailedAt)
+		require.Equal(t, probeNotNeeded, state.need)
+		require.Equal(t, "a", s.Now())
+	})
+}
+
+func TestSchedulerSkippedProbeDoesNotCountAsUserFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newSchedulerTest(t, "idle")
+		obs["idle"].dial = func(context.Context) (net.Conn, error) { return nil, adapter.ErrProbeSkipped }
+		obs["idle"].On("ListenPacket").Return(nil, adapter.ErrProbeSkipped)
+		ctx := adapter.ContextWithProbe(t.Context())
+		_, err := s.DialContext(ctx, "tcp", metadata.Socksaddr{})
+		require.ErrorIs(t, err, adapter.ErrProbeSkipped)
+		_, err = s.ListenPacket(ctx, metadata.Socksaddr{})
+		require.ErrorIs(t, err, adapter.ErrProbeSkipped)
+		synctest.Wait()
+		require.Nil(t, s.history.Load("idle"))
+	})
+}
+
+func TestSchedulerSkippedStreakProbeDoesNotRequeue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		var probes atomic.Int32
+		obs["b"].dial = func(ctx context.Context) (net.Conn, error) {
+			if adapter.IsBackgroundProbe(ctx) {
+				probes.Add(1)
+				return nil, adapter.ErrProbeSkipped
+			}
+			return probeResponderConn(), nil
+		}
+		generation := s.networkGeneration.Load()
+		for range consecutiveUserFailureLimit {
+			time.Sleep(time.Second)
+			s.noteUnanswered(s.originAt("a", generation), "tcp", "", time.Now(), time.Now())
+		}
+		synctest.Wait()
+		require.EqualValues(t, 1, probes.Load())
+
+		s.access.Lock()
+		pending := s.startStreakReplacementLocked("tcp")
+		s.access.Unlock()
+		require.False(t, pending)
+		require.Equal(t, "b", selectOutboundTag(t, s, "tcp"))
+		synctest.Wait()
+		require.EqualValues(t, 1, probes.Load())
+	})
+}
+
+func TestSchedulerSkippedUDPReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		s.selections[ledger.UDP].tag.Store("a")
+		var probes atomic.Int32
+		obs["b"].dial = func(context.Context) (net.Conn, error) {
+			probes.Add(1)
+			return nil, adapter.ErrProbeSkipped
+		}
+		origin := s.originAt("a", s.networkGeneration.Load())
+		destinations := []string{"dns:53", "ntp:123"}
+		for _, dst := range destinations {
+			s.noteUserResponse(origin, "udp", dst, time.Now(), time.Now())
+		}
+		for _, dst := range destinations {
+			time.Sleep(time.Second)
+			s.noteUnanswered(origin, "udp", dst, time.Now(), time.Now())
+		}
+		synctest.Wait()
+		require.EqualValues(t, 1, probes.Load())
+		require.Equal(t, "b", s.selected("udp"))
+	})
+}
+
+func TestSchedulerSkippedNestedProbeFinishesWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nested, obs := newRetryRig(retryModes[0], t.Context(), map[string]uint16{"ub": 100}, "ub")
+		s, _ := newSchedulerTest(t, nested.Tag())
+		s.members[nested.Tag()].outbound = nested
+		obs["ub"].dial = func(ctx context.Context) (net.Conn, error) {
+			if adapter.IsBackgroundProbe(ctx) {
+				return nil, adapter.ErrProbeSkipped
+			}
+			return probeResponderConn(), nil
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		results, err := s.URLTest(ctx)
+		require.NoError(t, err)
+		require.NoError(t, ctx.Err())
+		require.Empty(t, results)
+		require.Nil(t, s.history.Load(nested.Tag()))
+		require.NotNil(t, nested.group.history.LoadURLTestHistory("ub"))
+
+		obs["ub"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+		results, err = s.URLTest(ctx)
+		require.NoError(t, err)
+		require.Contains(t, results, nested.Tag())
 	})
 }
 
