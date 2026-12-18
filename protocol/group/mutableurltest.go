@@ -802,14 +802,14 @@ func (g *urlTestGroup) probeReplacement(tag string, member A.Outbound, testURL s
 		return
 	}
 	g.awaitingProbe.CompareAndDelete(tag, member)
-	if err == nil {
-		g.logger.Debug("replaced outbound available", "tag", tag, "delay_ms", t)
-		g.history.StoreURLTestHistory(tag, &A.URLTestHistory{Time: time.Now(), Delay: t})
-	} else {
+	if err != nil {
 		if !errors.Is(err, adapter.ErrProbeSkipped) {
 			g.logger.Debug("replaced outbound unavailable", "tag", tag, "error", err)
 		}
 		g.history.DeleteURLTestHistory(tag)
+	} else {
+		g.logger.Debug("replaced outbound available", "tag", tag, "delay_ms", t)
+		g.history.StoreURLTestHistory(tag, &A.URLTestHistory{Time: time.Now(), Delay: t})
 	}
 	g.selection.Unlock()
 	g.updateSelected()

@@ -15,6 +15,7 @@ import (
 type exitPaths struct{}
 type exitPathState struct{}
 
+// newExitPaths returns nil in builds without QUIC support.
 func newExitPaths(context.Context, logger.ContextLogger, string, *poolAllowlist, *exitPathState) *exitPaths {
 	return nil
 }

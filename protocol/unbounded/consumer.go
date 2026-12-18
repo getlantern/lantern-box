@@ -15,7 +15,9 @@ import (
 	lbAdapter "github.com/getlantern/lantern-box/adapter"
 )
 
-// A consumer owns its exit callbacks so a retired worker can't add paths to its successor.
+var errNotStarted = errors.New("unbounded: not started")
+
+// A consumer owns the WebRTC and QUIC resources for one discovery session.
 type consumer struct {
 	rtc    UBClientcore.WebRTCOptions
 	ctx    context.Context
@@ -26,6 +28,7 @@ type consumer struct {
 	exits  *exitPaths
 }
 
+// newConsumer isolates exit callbacks so a retired worker cannot add paths to its successor.
 func (o *Outbound) newConsumer() *consumer {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &consumer{ctx: ctx, cancel: cancel, rtc: *o.rtcOpt}
@@ -39,12 +42,13 @@ func (o *Outbound) newConsumer() *consumer {
 	return c
 }
 
+// close accepts a nil or partially started consumer.
 func (c *consumer) close() {
 	if c == nil {
 		return
 	}
 	c.cancel()
-	// Workers can block sending into QUIC, so keep the drain alive until they stop.
+	// Signal the workers before closing the QUIC layer they send to.
 	if c.ui != nil {
 		c.ui.Stop()
 	}
@@ -85,7 +89,8 @@ func (o *Outbound) WarmUp() {
 	}
 }
 
-// acquire returns a nil release for background probes and always-on helpers.
+// acquire keeps a pool consumer alive until release is called.
+// Background probes and always-on helpers return a nil release.
 func (o *Outbound) acquire(ctx context.Context) (*consumer, func(), error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -102,7 +107,7 @@ func (o *Outbound) acquire(ctx context.Context) (*consumer, func(), error) {
 		return o.current, nil, nil
 	}
 	if !o.ready {
-		return nil, nil, errors.New("unbounded: not started")
+		return nil, nil, errNotStarted
 	}
 	if err := o.startLocked(); err != nil {
 		return nil, nil, err
@@ -118,6 +123,7 @@ func (o *Outbound) acquire(ctx context.Context) (*consumer, func(), error) {
 	return o.current, sync.OnceFunc(o.release), nil
 }
 
+// release starts the idle window when the last dial fails or its connection closes.
 func (o *Outbound) release() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -142,6 +148,7 @@ func (o *Outbound) release() {
 	o.idle = timer
 }
 
+// probeError preserves peer failures unless local shutdown interrupted the probe.
 func (c *consumer) probeError(err error) error {
 	if err != nil && c.ctx.Err() != nil {
 		return lbAdapter.ErrProbeSkipped
@@ -149,10 +156,25 @@ func (c *consumer) probeError(err error) error {
 	return err
 }
 
-func (c *consumer) withShutdown(ctx context.Context) (context.Context, func()) {
+// withShutdown cancels a pending dial when either the caller or the consumer stops.
+func (c *consumer) withShutdown(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.ctx, cancel)
-	return ctx, func() { stop(); cancel() }
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// failedDial releases the flow immediately because no connection will take ownership.
+func (c *consumer) failedDial(ctx context.Context, release func(), err error) error {
+	if release != nil {
+		release()
+	}
+	if lbAdapter.IsBackgroundProbe(ctx) {
+		return c.probeError(err)
+	}
+	return err
 }
 
 // DialContext retains the pairing until the connection closes, except for background probes.
@@ -164,21 +186,16 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	ctx, done := c.withShutdown(ctx)
 	defer done()
 	conn, err := o.dialContext(ctx, c, network, destination)
-	if release == nil {
-		if !lbAdapter.IsBackgroundProbe(ctx) {
-			return conn, err
-		}
-		// Rooms-only helpers have no idle timer.
-		if err != nil || c.rtc.ConsumerRoomsOnly {
-			return conn, c.probeError(err)
-		}
+	if err != nil {
+		return nil, c.failedDial(ctx, release, err)
+	}
+	if release != nil {
+		return &flowConn{conn, release}, nil
+	}
+	if lbAdapter.IsBackgroundProbe(ctx) && !c.rtc.ConsumerRoomsOnly {
 		return &probeConn{conn, c}, nil
 	}
-	if err != nil {
-		release()
-		return nil, err
-	}
-	return &flowConn{conn, release}, nil
+	return conn, nil
 }
 
 // ListenPacket shares the same consumer as TCP and connected UDP dials.
@@ -190,30 +207,27 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	ctx, done := c.withShutdown(ctx)
 	defer done()
 	pc, err := o.listenPacket(ctx, c, destination)
-	if release == nil {
-		if lbAdapter.IsBackgroundProbe(ctx) {
-			err = c.probeError(err)
-		}
-		return pc, err
-	}
 	if err != nil {
-		release()
-		return nil, err
+		return nil, c.failedDial(ctx, release, err)
+	}
+	if release == nil {
+		return pc, nil
 	}
 	return &flowPacketConn{bufio.NewPacketConn(pc), release}, nil
 }
 
-// probeConn reports a skipped probe if the idle timer closes the path mid-request.
 type probeConn struct {
 	net.Conn
 	owner *consumer
 }
 
+// Read reports a skipped probe if the consumer retires while waiting for a response.
 func (c *probeConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	return n, c.owner.probeError(err)
 }
 
+// Write preserves the byte count even when retirement interrupts a request.
 func (c *probeConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	return n, c.owner.probeError(err)
@@ -224,11 +238,13 @@ type flowConn struct {
 	release func()
 }
 
+// Close releases the pairing once, even if the underlying connection fails to close.
 func (c *flowConn) Close() error {
 	defer c.release()
 	return c.Conn.Close()
 }
 
+// Upstream exposes the transport to sing's connection wrappers without transferring ownership.
 func (c *flowConn) Upstream() any { return c.Conn }
 
 type flowPacketConn struct {
@@ -236,9 +252,11 @@ type flowPacketConn struct {
 	release func()
 }
 
+// Close ends the packet flow's hold on discovery even if the socket reports an error.
 func (c *flowPacketConn) Close() error {
 	defer c.release()
 	return c.NetPacketConn.Close()
 }
 
+// Upstream exposes the packet transport for capability checks without releasing the flow.
 func (c *flowPacketConn) Upstream() any { return c.NetPacketConn }

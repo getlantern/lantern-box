@@ -235,22 +235,23 @@ func (o *Outbound) Start(stage adapter.StartStage) error {
 	return nil
 }
 
+// startLocked shares a single startup attempt and its retry delay across concurrent dials.
 func (o *Outbound) startLocked() error {
 	if o.current != nil {
 		return nil
 	}
-	// Peer discovery runs asynchronously. Only local setup failures need a retry delay.
 	if o.startErr != nil && time.Now().Before(o.retryAfter) {
 		return o.startErr
 	}
-	o.startErr = o.startConsumer()
+	o.startErr = o.startConsumerLocked()
 	if o.startErr != nil {
 		o.retryAfter = time.Now().Add(5 * time.Second)
 	}
 	return o.startErr
 }
 
-func (o *Outbound) startConsumer() error {
+// startConsumerLocked starts discovery without waiting for a peer.
+func (o *Outbound) startConsumerLocked() error {
 	startCtx := context.Background()
 	o.logger.InfoContext(startCtx, "unbounded Start begin",
 		"tag", lbAdapter.RedactHelperTags(o.Tag()),
@@ -295,6 +296,7 @@ func (o *Outbound) startConsumer() error {
 	return nil
 }
 
+// dialContext tries a direct exit first and uses the relay only when no exit is available.
 func (o *Outbound) dialContext(ctx context.Context, c *consumer, network string, destination M.Socksaddr) (net.Conn, error) {
 	ctx, md := adapter.ExtendContext(ctx)
 	md.Outbound = o.Tag()
@@ -304,7 +306,7 @@ func (o *Outbound) dialContext(ctx context.Context, c *consumer, network string,
 		return conn, err
 	}
 	if c.dial == nil {
-		return nil, errors.New("unbounded: not started")
+		return nil, errNotStarted
 	}
 	if err := o.checkHelperConnected(); err != nil {
 		return nil, err
@@ -315,47 +317,16 @@ func (o *Outbound) dialContext(ctx context.Context, c *consumer, network string,
 	case N.NetworkTCP:
 		o.logger.DebugContext(ctx, "unbounded TCP dial start", "dest", dest)
 		conn, err := c.dial(ctx, network, dest)
-		if err != nil {
-			if err, ok := helperUnavailable(err); ok {
-				o.logger.DebugContext(ctx, "unbounded TCP dial failed: helper unavailable")
-				return nil, err
-			}
-			o.logger.ErrorContext(ctx, "unbounded TCP dial failed",
-				"dest", dest,
-				"elapsed", time.Since(started),
-				"err", err)
-			return nil, err
-		}
-		elapsed := time.Since(started)
-		o.logger.DebugContext(ctx, "unbounded TCP dial ok",
-			"dest", dest,
-			"elapsed", elapsed)
-		o.recordWatchdog(ctx, elapsed)
-		return conn, nil
+		return conn, o.finishRelayDial(ctx, "unbounded TCP dial", dest, started, err)
 	case N.NetworkUDP:
 		o.logger.DebugContext(ctx, "unbounded UoT dial start", "dest", dest)
 		conn, err := c.uot().DialContext(ctx, network, destination)
-		if err != nil {
-			if err, ok := helperUnavailable(err); ok {
-				o.logger.DebugContext(ctx, "unbounded UoT dial failed: helper unavailable")
-				return nil, err
-			}
-			o.logger.ErrorContext(ctx, "unbounded UoT dial failed",
-				"dest", dest,
-				"elapsed", time.Since(started),
-				"err", err)
-			return nil, err
-		}
-		elapsed := time.Since(started)
-		o.logger.DebugContext(ctx, "unbounded UoT dial ok",
-			"dest", dest,
-			"elapsed", elapsed)
-		o.recordWatchdog(ctx, elapsed)
-		return conn, nil
+		return conn, o.finishRelayDial(ctx, "unbounded UoT dial", dest, started, err)
 	}
 	return nil, fmt.Errorf("unbounded: unsupported network %q", network)
 }
 
+// listenPacket falls back to UDP over TCP when the consumer has no direct exit.
 func (o *Outbound) listenPacket(ctx context.Context, c *consumer, destination M.Socksaddr) (net.PacketConn, error) {
 	ctx, md := adapter.ExtendContext(ctx)
 	md.Outbound = o.Tag()
@@ -365,7 +336,7 @@ func (o *Outbound) listenPacket(ctx context.Context, c *consumer, destination M.
 		return pc, err
 	}
 	if c.dial == nil {
-		return nil, errors.New("unbounded: not started")
+		return nil, errNotStarted
 	}
 	if err := o.checkHelperConnected(); err != nil {
 		return nil, err
@@ -374,23 +345,23 @@ func (o *Outbound) listenPacket(ctx context.Context, c *consumer, destination M.
 	dest := destination.String()
 	o.logger.DebugContext(ctx, "unbounded UoT ListenPacket start", "dest", dest)
 	pc, err := c.uot().ListenPacket(ctx, destination)
-	if err != nil {
-		if err, ok := helperUnavailable(err); ok {
-			o.logger.DebugContext(ctx, "unbounded UoT ListenPacket failed: helper unavailable")
-			return nil, err
-		}
-		o.logger.ErrorContext(ctx, "unbounded UoT ListenPacket failed",
-			"dest", dest,
-			"elapsed", time.Since(started),
-			"err", err)
-		return nil, err
-	}
+	return pc, o.finishRelayDial(ctx, "unbounded UoT ListenPacket", dest, started, err)
+}
+
+// finishRelayDial counts only successful relay dials toward the pairing's latency.
+func (o *Outbound) finishRelayDial(ctx context.Context, operation, dest string, started time.Time, err error) error {
 	elapsed := time.Since(started)
-	o.logger.DebugContext(ctx, "unbounded UoT ListenPacket ok",
-		"dest", dest,
-		"elapsed", elapsed)
+	if err != nil {
+		if unavailable, ok := helperUnavailable(err); ok {
+			o.logger.DebugContext(ctx, operation+" failed: helper unavailable")
+			return unavailable
+		}
+		o.logger.ErrorContext(ctx, operation+" failed", "dest", dest, "elapsed", elapsed, "err", err)
+		return err
+	}
+	o.logger.DebugContext(ctx, operation+" ok", "dest", dest, "elapsed", elapsed)
 	o.recordWatchdog(ctx, elapsed)
-	return pc, nil
+	return nil
 }
 
 // errNoExitPath is what exitPaths returns when it has no live direct exit path; the outbound
@@ -668,20 +639,19 @@ func cryptoRandIntN(n int) (int, error) {
 	return int(v.Int64()), nil
 }
 
+// uot binds the UDP tunnel to this consumer even if the outbound starts another one.
 func (c *consumer) uot() *uot.Client {
-	return &uot.Client{Dialer: (*uotDialer)(c), Version: uot.Version}
+	return &uot.Client{Dialer: c, Version: uot.Version}
 }
 
-type uotDialer consumer
-
-func (d *uotDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	return d.dial(ctx, network, destination.String())
+// DialContext opens the tunnel's TCP stream without acquiring a second flow.
+func (c *consumer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return c.dial(ctx, network, destination.String())
 }
 
-func (d *uotDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	// uot.Client's Dialer only dials TCP for the UoT tunnel — the PacketConn
-	// case here should be unreachable, but return a clear error if it isn't.
-	return nil, fmt.Errorf("unbounded: uotDialer does not support ListenPacket: %w", os.ErrInvalid)
+// ListenPacket is unsupported because the UDP tunnel runs over a TCP stream.
+func (c *consumer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, fmt.Errorf("unbounded: UDP tunnel requires TCP: %w", os.ErrInvalid)
 }
 
 // Helpers — keep NewOutbound readable by pushing the zero-check logic out.

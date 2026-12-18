@@ -120,6 +120,7 @@ func (p *exitPath) close() {
 	})
 }
 
+// newExitPaths shares the backoff across restarts but keeps live paths local to one consumer.
 func newExitPaths(ctx context.Context, lg logger.ContextLogger, serverName string, allowlist *poolAllowlist, state *exitPathState) *exitPaths {
 	ctx, cancel := context.WithCancel(ctx)
 	return &exitPaths{

@@ -192,12 +192,12 @@ func TestPoolConsumerRetiresDuringProbe(t *testing.T) {
 			c.dial = func(context.Context, string, string) (net.Conn, error) {
 				conn, peer := net.Pipe()
 				go func() {
-					defer peer.Close()
 					_, err := http.ReadRequest(bufio.NewReader(peer))
 					assert.NoError(t, err)
 					if retire {
 						<-c.ctx.Done()
 					}
+					assert.NoError(t, peer.Close())
 				}()
 				return conn, nil
 			}

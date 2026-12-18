@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-// ErrProbeSkipped means an idle outbound declined a probe without testing reachability.
+// ErrProbeSkipped means an idle or retiring outbound yielded no reachability result.
 var ErrProbeSkipped = errors.New("probe skipped")
 
 type probeKey struct{}

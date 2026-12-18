@@ -135,8 +135,7 @@ func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool, forNe
 				s.forceProbesLocked(requested...)
 				return c, false
 			}
-			state := s.members[c.tag]
-			if state == nil || state.outcome == nil || state.outcome.started.Before(since) {
+			if s.probedBeforeLocked(c.tag, since) {
 				requested = append(requested, c.tag)
 			}
 		}
@@ -148,6 +147,7 @@ func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool, forNe
 	return rankedCandidate{}, true
 }
 
+// canProbeForReleaseLocked reports whether a switch can wait for a probe of tag.
 func (s *MutableAutoSelect) canProbeForReleaseLocked(tag string) bool {
 	state := s.members[tag]
 	return state != nil && state.skipSequence == 0 && probe.ValidateURL(s.probeURLForLocked(tag)) == nil
@@ -589,6 +589,10 @@ func (s *MutableAutoSelect) tryPendingConfirmedSwitchLocked() {
 	default:
 		tag, since := p.tag, p.since
 		p.tag = ""
+		// A skipped replacement leaves the network's reachability unknown.
+		if slices.ContainsFunc(pool, func(c rankedCandidate) bool { return s.members[c.tag].skipSequence != 0 }) {
+			return
+		}
 		// A member that passed, the selection itself or one that may not take
 		// the selection yet, as in its recovery gate, shows the network is up.
 		if !s.passedHereSinceLocked(tag, since) && !s.otherMemberPassedSinceLocked(tag, since) {
@@ -617,7 +621,7 @@ func (s *MutableAutoSelect) recheckFailedSelectionLocked(tag string, since time.
 			passed = state.outcome.completed
 		}
 	}
-	if !failed || passed.IsZero() {
+	if !failed || passed.IsZero() || !s.canProbeForReleaseLocked(tag) {
 		return false, false
 	}
 	// A probe of tag that started before the pass may have run while the

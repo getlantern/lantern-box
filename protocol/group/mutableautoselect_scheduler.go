@@ -29,6 +29,7 @@ import (
 //     still valid: same membershipID, object, and URL, the same generation for
 //     ordinary members, and not paused. A recorded outcome clears the need
 //     unless a confirmation requested after the attempt started is pending.
+//     A skip settles the request without changing the last measurement.
 //     Cancellation records nothing and keeps the need.
 //   - The object stays busy until the operation returns. Past the watchdog it
 //     is stuck and ranks hard-demoted; its return dispatches only a need that
@@ -89,8 +90,8 @@ type probeWaitMember struct {
 
 // probeWaiter tracks the ordinary members present when a periodic cycle, ladder,
 // or URLTest began. It finishes once each remaining, unstuck member has a
-// current outcome sequenced after it, when its deadline passes, or, unless it
-// is a URLTest waiter, when the generation or pause epoch changes.
+// current outcome or skip sequenced after it, when its deadline passes, or,
+// unless it is a URLTest waiter, when the generation or pause epoch changes.
 type probeWaiter struct {
 	source    string
 	evaluated bool
@@ -351,8 +352,12 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 		state.replacement = ""
 	}
 	if errors.Is(err, adapter.ErrProbeSkipped) {
+		if confirmation {
+			state.firstConfirmFailedAt = time.Time{}
+		}
 		s.probeSequence++
 		state.skipSequence = s.probeSequence
+		s.tryPendingConfirmedSwitchLocked()
 		s.reselectUDPLocked()
 		return
 	}
@@ -777,16 +782,22 @@ func (s *MutableAutoSelect) probeTCPReplacementsLocked(tag string, since time.Ti
 	return s.probeReplacementsLocked(s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag), since)
 }
 
+// needsReplacementProbeLocked reports whether a replacement still needs a fresh result.
+// An idle member cannot settle the switch with another background probe.
+func (s *MutableAutoSelect) needsReplacementProbeLocked(tag string, since time.Time) bool {
+	state := s.members[tag]
+	return state != nil && state.skipSequence == 0 && (state.outcome == nil || state.outcome.completed.Before(since))
+}
+
 func (s *MutableAutoSelect) probeReplacementsLocked(pool []rankedCandidate, since time.Time) bool {
 	var tags []string
 	for _, c := range pool {
 		if len(tags) == maxReplacementProbes {
 			break
 		}
-		if state := s.members[c.tag]; state != nil && state.outcome != nil && !state.outcome.completed.Before(since) {
-			continue
+		if s.needsReplacementProbeLocked(c.tag, since) {
+			tags = append(tags, c.tag)
 		}
-		tags = append(tags, c.tag)
 	}
 	s.forceProbesLocked(tags...)
 	return len(tags) > 0

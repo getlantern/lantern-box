@@ -465,6 +465,57 @@ func TestSchedulerSkippedConfirmationPreservesMeasurement(t *testing.T) {
 	})
 }
 
+func TestSchedulerSkippedSecondConfirmationAllowsFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		var attempts atomic.Int32
+		obs["a"].dial = func(context.Context) (net.Conn, error) {
+			if attempts.Add(1) == 1 {
+				return nil, errors.New("probe failed")
+			}
+			return nil, adapter.ErrProbeSkipped
+		}
+		obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+
+		origin := s.originAt("a", s.networkGeneration.Load())
+		s.noteUnanswered(origin, "tcp", "", time.Now(), time.Now())
+		time.Sleep(time.Second)
+		s.requestFailureConfirmation(origin, "")
+		synctest.Wait()
+		require.EqualValues(t, 2, attempts.Load())
+		require.Equal(t, "a", s.Now())
+
+		s.noteUnanswered(origin, "tcp", "", time.Now(), time.Now())
+		synctest.Wait()
+		require.Equal(t, "b", selectOutboundTag(t, s, "tcp"))
+	})
+}
+
+func TestSchedulerSkippedReplacementEndsConfirmation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newLastResortMUR(t)
+		s.defaultURL = "http://probe.test/"
+		s.selections[ledger.TCP].tag.Store("a")
+		obs["a"].dial = denyDial
+		skip := make(chan struct{})
+		var attempts atomic.Int32
+		obs["ub"].dial = func(context.Context) (net.Conn, error) {
+			attempts.Add(1)
+			<-skip
+			return nil, adapter.ErrProbeSkipped
+		}
+
+		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
+		synctest.Wait()
+		require.Equal(t, "a", s.pendingConfirmedFailure.tag)
+		close(skip)
+		synctest.Wait()
+		require.EqualValues(t, 1, attempts.Load())
+		require.Empty(t, s.pendingConfirmedFailure.tag)
+		require.Zero(t, s.outageSince)
+	})
+}
+
 func TestSchedulerSkippedProbeDoesNotCountAsUserFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, obs := newSchedulerTest(t, "idle")
