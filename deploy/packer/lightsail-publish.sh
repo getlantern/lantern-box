@@ -26,14 +26,15 @@ BLUEPRINT="${LIGHTSAIL_BLUEPRINT:-ubuntu_24_04}"
 BUNDLE="nano_3_0"
 KEEP="${KEEP:-3}"
 POLL_SECS="${POLL_SECS:-10}"
-# Poll counts; at POLL_SECS=10, not counting each poll's own time: boot and SSH
-# 10min each, stop 10min, snapshot 40min. COPY_SECS bounds all copies together.
-# With cloud-init (10min) and provisioning these fit the workflow job's 180
-# minutes; raise that timeout with any of them.
-BOOT_POLLS="${BOOT_POLLS:-60}"
-STOP_POLLS="${STOP_POLLS:-60}"
-SNAPSHOT_POLLS="${SNAPSHOT_POLLS:-240}"
+# Wall-clock budgets, in seconds, each also cut short by BUILD_SECS from the
+# start of the build. BUILD_SECS stays 20 minutes under the workflow job's
+# timeout, which leaves time for the summary and cleanup.
+BOOT_SECS="${BOOT_SECS:-600}"
+STOP_SECS="${STOP_SECS:-600}"
+SNAPSHOT_SECS="${SNAPSHOT_SECS:-2400}"
 COPY_SECS="${COPY_SECS:-2400}"
+BUILD_SECS="${BUILD_SECS:-9600}"
+BUILD_END=""
 SSH_USER="ubuntu"
 
 log() { echo "==> $*" >&2; }
@@ -53,7 +54,8 @@ parse_regions() {
 
 # TZ=UTC: the CLI prints timestamps in the local zone, and prune parses and
 # sorts them as text.
-ls_aws() { TZ=UTC aws lightsail --output json "$@"; }
+# Each call is capped, so a slow API can't stall a wait past its budget.
+ls_aws() { TZ=UTC aws lightsail --output json --cli-connect-timeout 15 --cli-read-timeout 60 "$@"; }
 
 # ls_delete <aws args...>: a resource that is already gone counts as deleted,
 # so overlapping prunes don't fail each other.
@@ -74,26 +76,43 @@ snapshot_state() {
     --query 'instanceSnapshot.state' --output text 2>/dev/null || echo missing
 }
 
-# wait_for <polls> <description> <command...>: retries the command POLL_SECS
-# apart, up to <polls> times; exits the script on timeout.
+# phase_end <secs>: the epoch second a phase of that budget ends, no later than
+# the build's own end.
+phase_end() {
+  local end=$(($(date +%s) + $1))
+  [ "$end" -lt "$BUILD_END" ] || end=$BUILD_END
+  echo "$end"
+}
+
+# remaining: seconds left in the build, at least 1.
+remaining() {
+  local left=$((BUILD_END - $(date +%s)))
+  [ "$left" -gt 0 ] || left=1
+  echo "$left"
+}
+
+# wait_for <secs> <description> <command...>: retries the command POLL_SECS
+# apart until it succeeds or the phase ends; exits the script on timeout.
 wait_for() {
-  local polls=$1 what=$2 i
+  local end what=$2
+  end=$(phase_end "$1")
   shift 2
-  for ((i = 1; i <= polls; i++)); do
+  while :; do
     if "$@"; then return 0; fi
+    [ "$(date +%s)" -lt "$end" ] || die "timed out waiting for ${what}"
     sleep "$POLL_SECS"
   done
-  die "timed out waiting for ${what}"
 }
 
 ssh_opts() {
   echo -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-    -o ConnectTimeout=10 -o BatchMode=yes -i "$KEY"
+    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes -i "$KEY"
 }
 
+# remote runs a command on the build instance, killed when the build's time is up.
 remote() {
   # shellcheck disable=SC2046
-  ssh $(ssh_opts) "${SSH_USER}@${IP}" "$@"
+  timeout "$(remaining)" ssh $(ssh_opts) "${SSH_USER}@${IP}" "$@"
 }
 
 BUILD_REGION=""
@@ -145,6 +164,7 @@ build() {
   name="${SNAPSHOT_PREFIX}${VERSION//[^A-Za-z0-9_-]/-}-$(date -u +%Y%m%d%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
   build="build-${name}"
   [ "${#build}" -le 255 ] || die "VERSION is too long: Lightsail names are at most 255 characters"
+  BUILD_END=$(($(date +%s) + BUILD_SECS))
   WORKDIR=$(mktemp -d)
   KEY="${WORKDIR}/key"
   # Cleanup only touches what this run created: INSTANCE and KEYPAIR are set
@@ -162,11 +182,11 @@ build() {
     --key-pair-name "$build" --tags key=managed-by,value=lantern-box-image-build >/dev/null
   INSTANCE="$build"
 
-  wait_for "$BOOT_POLLS" "build instance to run" is_running
+  wait_for "$BOOT_SECS" "build instance to run" is_running
   IP=$(ls_aws get-instance --region "$BUILD_REGION" --instance-name "$INSTANCE" \
     --query 'instance.publicIpAddress' --output text)
   [ -n "$IP" ] && [ "$IP" != None ] || die "build instance has no public IP"
-  wait_for "$BOOT_POLLS" "SSH on the build instance" ssh_ready
+  wait_for "$BOOT_SECS" "SSH on the build instance" ssh_ready
   remote 'timeout 600 cloud-init status --wait >/dev/null 2>&1 || true' </dev/null
 
   log "provisioning"
@@ -198,12 +218,12 @@ CLEAN
 
   log "stopping the build instance"
   ls_aws stop-instance --region "$BUILD_REGION" --instance-name "$INSTANCE" >/dev/null
-  wait_for "$STOP_POLLS" "build instance to stop" is_stopped
+  wait_for "$STOP_SECS" "build instance to stop" is_stopped
 
   log "snapshotting ${name}"
   ls_aws create-instance-snapshot --region "$BUILD_REGION" --instance-name "$INSTANCE" \
     --instance-snapshot-name "$name" --tags key=managed-by,value=lantern-box-image-build >/dev/null
-  wait_for "$SNAPSHOT_POLLS" "snapshot ${name} in ${BUILD_REGION}" source_snapshot_ready "$BUILD_REGION" "$name"
+  wait_for "$SNAPSHOT_SECS" "snapshot ${name} in ${BUILD_REGION}" source_snapshot_ready "$BUILD_REGION" "$name"
 
   local r failed=() pending=() still deadline
   for r in "${regions[@]:1}"; do
@@ -215,10 +235,14 @@ CLEAN
       failed+=("$r")
     fi
   done
-  deadline=$(($(date +%s) + COPY_SECS))
+  deadline=$(phase_end "$COPY_SECS")
   while [ "${#pending[@]}" -gt 0 ]; do
     still=()
     for r in "${pending[@]}"; do
+      if [ "$(date +%s)" -ge "$deadline" ]; then
+        still+=("$r")
+        continue
+      fi
       local rc=0
       snapshot_available "$r" "$name" || rc=$?
       case "$rc" in

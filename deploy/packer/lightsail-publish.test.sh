@@ -34,7 +34,13 @@ make_fakes() {
 d="$FAKE_DIR"
 echo "aws $*" >>"$d/calls"
 region=""; args=("$@"); cmd=""
-for a in "${args[@]:1}"; do case "$a" in -*|json) ;; *) cmd="$a"; break ;; esac; done
+for ((i = 1; i < ${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    --output | --cli-connect-timeout | --cli-read-timeout) i=$((i + 1)) ;;
+    -*) ;;
+    *) cmd="${args[$i]}"; break ;;
+  esac
+done
 for ((i = 0; i < ${#args[@]}; i++)); do
   case "${args[$i]}" in
     --region) region="${args[$((i + 1))]}" ;;
@@ -91,7 +97,7 @@ run() {
   dir=$(make_fakes)
   TMP_DIRS+=("$dir")
   export FAKE_DIR="$dir"
-  OUT=$(PATH="$dir:$PATH" POLL_SECS=0 SNAPSHOT_POLLS=3 COPY_SECS=${COPY_SECS:-10} GITHUB_STEP_SUMMARY="$dir/summary" "$@" 2>&1)
+  OUT=$(PATH="$dir:$PATH" POLL_SECS=0 COPY_SECS=${COPY_SECS:-10} GITHUB_STEP_SUMMARY="$dir/summary" "$@" 2>&1)
   RC=$?
   CALLS=$(cat "$dir/calls" 2>/dev/null)
   SUMMARY=$(cat "$dir/summary" 2>/dev/null)
@@ -143,6 +149,16 @@ expect "provision failure fails the build" "$(failed)" "rc=$RC"
 lacks "$CALLS" "create-instance-snapshot"; expect "no snapshot after a failed provision" $? "$CALLS"
 has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after a failed provision" $? "$CALLS"
 has "$CALLS" "delete-key-pair --region eu-central-1"; expect "deletes the key after a failed provision" $? "$CALLS"
+
+# 2a. The build's overall deadline cuts a longer phase budget short, and the
+#     run still cleans up; every AWS call carries a read timeout.
+start=$(date +%s)
+run env FAKE_NEVER_AVAILABLE=eu-central-1 SNAPSHOT_SECS=600 BUILD_SECS=2 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
+expect "the build deadline fails a stuck snapshot" "$(failed)" "rc=$RC"
+took=$(($(date +%s) - start))
+expect "within the build deadline, not the phase budget" "$([ "$took" -lt 30 ] && echo 0 || echo 1)" "took ${took}s"
+has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after the deadline" $? "$CALLS"
+lacks "$CALLS" "lightsail --output json get-instance-snapshot"; expect "every AWS call has a read timeout" $? "$CALLS"
 
 # 2b. A failed create deletes the imported key and no instance it did not create.
 run env FAKE_CREATE_FAIL=1 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
