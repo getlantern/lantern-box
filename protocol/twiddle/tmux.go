@@ -132,12 +132,16 @@ var (
 
 // graceCloser bounds how long closing a client's tunnel may wait on a write
 // stuck behind an egress that stopped reading, as muxConn does an egress's:
-// twiddle's Close sends close_notify, which waits behind it.
-type graceCloser struct{ net.Conn }
+// twiddle's Close sends close_notify, which waits behind it. raw, the socket
+// under Conn, bounds the rest of the close: see socketCloseGrace.
+type graceCloser struct {
+	net.Conn
+	raw net.Conn
+}
 
 func (c graceCloser) Close() error {
 	_ = c.SetWriteDeadline(time.Now().Add(closeGrace))
-	return c.Conn.Close()
+	return closeBounded(c.Conn, c.raw)
 }
 
 // tmHandler takes the streams and flows a peer opens. Only the egress has

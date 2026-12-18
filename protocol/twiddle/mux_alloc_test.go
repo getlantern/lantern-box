@@ -29,7 +29,7 @@ func TestMuxConnFramesCostNoAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := newMuxConn(conn)
+	c := newMuxConn(conn, nil)
 	for _, size := range []int{1400, 32 << 10, 256 << 10} {
 		body := make([]byte, size)
 		hdr := header(yamuxTypeData, uint32(size))
