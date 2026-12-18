@@ -415,6 +415,20 @@ func TestLiveCreate(t *testing.T) {
 		"outbounds": [{"type": "direct", "tag": "direct"}]}`, freePort(t)))
 	require.NoError(t, err)
 	ctx := service.ContextWith[adapter.InboundManager](box.BaseContext(), b.Inbound())
+	// Each late detour check reports here, by tag; installed before any
+	// inbound can read it.
+	checked := map[string]chan error{"good": make(chan error, 1), "bad": make(chan error, 1)}
+	t.Cleanup(lglamour.SetDetourChecked(func(tag string, err error) { checked[tag] <- err }))
+	waitChecked := func(tag string) error {
+		t.Helper()
+		select {
+		case err := <-checked[tag]:
+			return err
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the late detour check of %s never ended", tag)
+			return nil
+		}
+	}
 	create := func(in glamourInbound) {
 		t.Helper()
 		opts := parseOptions(t, serverConfig(t, in)).Inbounds[0].Options
@@ -433,23 +447,17 @@ func TestLiveCreate(t *testing.T) {
 	good := glamourInbound{tag: "good", dir: t.TempDir(), upstream: n.addr, port: freePort(t)}
 	seedState(t, good.dir)
 	create(good)
+	require.NoError(t, waitChecked("good"))
 	body, _, err := getVia(t, good.port, target)
 	require.NoError(t, err)
 	require.Equal(t, "ok", body)
 	n.none(t)
 
 	// The bad inbound could serve its key but for the detour.
-	checked := make(chan error, 1)
-	t.Cleanup(lglamour.SetDetourChecked(func(err error) { checked <- err }))
 	bad := glamourInbound{tag: "bad", dir: t.TempDir(), upstream: n.addr, key: otherKey, detour: "nope", port: freePort(t)}
 	seedStateKey(t, bad.dir, otherKey)
 	create(bad)
-	select {
-	case err := <-checked:
-		require.ErrorContains(t, err, "no such inbound")
-	case <-time.After(10 * time.Second):
-		t.Fatal("the late detour check never ended")
-	}
+	require.ErrorContains(t, waitChecked("bad"), "no such inbound")
 	_, sent, err := getViaKey(t, bad.port, target, otherKey)
 	require.Error(t, err)
 	require.Equal(t, sent, n.wait(t), "spliced from the first byte")
@@ -580,7 +588,8 @@ func TestCloseEndsSplices(t *testing.T) {
 	peer, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", in.port))
 	require.NoError(t, err)
 	defer peer.Close()
-	_, err = peer.Write(bytes.Repeat([]byte("probe!"), 50))
+	probe := bytes.Repeat([]byte("probe!"), 50)
+	_, err = peer.Write(probe)
 	require.NoError(t, err)
 	var up net.Conn
 	select {
@@ -589,6 +598,13 @@ func TestCloseEndsSplices(t *testing.T) {
 		t.Fatal("never spliced")
 	}
 	defer up.Close()
+	// The relay has passed on everything the peer sent, so Close leaves no
+	// unread bytes to reset either side.
+	got := make([]byte, len(probe))
+	up.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, err = io.ReadFull(up, got)
+	require.NoError(t, err)
+	require.Equal(t, probe, got)
 	require.NoError(t, b.Close())
 
 	for name, c := range map[string]net.Conn{"peer": peer, "upstream": up} {
@@ -611,4 +627,54 @@ func TestDuplicateDirCase(t *testing.T) {
 	a := glamourInbound{tag: "a", dir: dir, upstream: "127.0.0.1:1", port: freePort(t)}
 	b := glamourInbound{tag: "b", dir: other, upstream: "127.0.0.1:1", key: otherKey, port: freePort(t)}
 	startRefused(t, serverConfig(t, a, b), "same state_dir", "belongs to glamour inbound a")
+}
+
+// A state_dir whose symlink can't be followed, its target's parent being
+// unsearchable, serves nothing, and builds nothing on the path as spelled;
+// once the parent can be searched it resolves, through the link and "..",
+// and serves from the directory it names.
+func TestStateDirUnresolvedSymlink(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root searches any directory")
+	}
+	t.Cleanup(lglamour.SetServerRetry(100 * time.Millisecond))
+	target := startOrigin(t)
+	n := startNode(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	locked := filepath.Join(base, "locked")
+	require.NoError(t, os.MkdirAll(filepath.Join(locked, "v1"), 0o700))
+	real := filepath.Join(locked, "cache")
+	require.NoError(t, os.Mkdir(real, 0o700))
+	seedState(t, real)
+	require.NoError(t, os.Symlink(filepath.Join(locked, "v1"), filepath.Join(base, "link")))
+	require.NoError(t, os.Chmod(locked, 0))
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	in := glamourInbound{tag: "a", dir: base + "/link/../cache", upstream: n.addr, port: freePort(t)}
+	startServer(t, in)
+
+	_, sent, err := getVia(t, in.port, target)
+	require.Error(t, err)
+	require.Equal(t, sent, n.wait(t), "spliced from the first byte")
+	_, err = os.Stat(filepath.Join(base, "cache"))
+	require.ErrorIs(t, err, os.ErrNotExist, "a server built on the path as spelled")
+
+	require.NoError(t, os.Chmod(locked, 0o700))
+	servedEventually(t, in.port, target)
+	_, err = os.Stat(filepath.Join(base, "cache"))
+	require.ErrorIs(t, err, os.ErrNotExist, "a server built on the path as spelled")
+}
+
+// Two spellings of one directory not made yet, on a case-insensitive
+// volume, are one state_dir.
+func TestDuplicateDirCaseMissing(t *testing.T) {
+	base := t.TempDir()
+	probe := filepath.Join(base, "Probe")
+	require.NoError(t, os.Mkdir(probe, 0o700))
+	if _, err := os.Stat(filepath.Join(base, "PROBE")); err != nil {
+		t.Skip("the volume is case-sensitive")
+	}
+	a := glamourInbound{tag: "a", dir: filepath.Join(base, "State"), upstream: "127.0.0.1:1", port: freePort(t)}
+	b := glamourInbound{tag: "b", dir: filepath.Join(base, "STATE"), upstream: "127.0.0.1:1", key: otherKey, port: freePort(t)}
+	require.ErrorContains(t, lglamour.CheckOptions(parseOptions(t, serverConfig(t, a, b))), "same state_dir")
 }

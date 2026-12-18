@@ -10,7 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode"
 )
+
+// unresolvedPrefix marks the claim key of a state directory whose path
+// couldn't be resolved: it names no directory, only the spelling.
+const unresolvedPrefix = "unresolved:"
 
 // serverID names what a glamour inbound's stream server holds: its state
 // directory and its key. A replay cache must see every opening a key's
@@ -18,39 +23,69 @@ import (
 // another; and two servers can't share a state directory's lock. So each
 // key, and each state directory, belongs to one inbound.
 type serverID struct {
-	dir string // absolute, with symlinks resolved: see stateDirID
+	// dir is the directory, absolute with symlinks resolved; or, until it
+	// resolves, unresolvedPrefix and raw, which no server is made on.
+	dir string
+	raw string // the absolute spelling, uncleaned, resolved again on retry
 	key string // a hash of the key, so the key is never kept or logged
 }
 
 func newServerID(key []byte, stateDir string) serverID {
 	h := sha256.Sum256(key)
-	return serverID{dir: stateDirID(stateDir), key: hex.EncodeToString(h[:])}
+	id := serverID{raw: rawAbs(stateDir), key: hex.EncodeToString(h[:])}
+	id.dir = unresolvedPrefix + id.raw
+	id.resolve()
+	return id
 }
 
-// stateDirID names a state directory as every alias of it would: absolute,
-// with symlinks resolved before any ".." is applied. One it can't resolve,
-// as when a parent can't be searched, is named by its clean absolute path,
-// and its stream server fails to start and is retried, splicing meanwhile.
-func stateDirID(p string) string {
-	raw := p
-	if !filepath.IsAbs(raw) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return filepath.Clean(p)
-		}
-		raw = wd + string(filepath.Separator) + p
+// resolved reports whether dir names a directory.
+func (id serverID) resolved() bool { return !strings.HasPrefix(id.dir, unresolvedPrefix) }
+
+// resolve resolves raw into dir, if it hasn't been, and reports whether it
+// is. A path that can't be resolved, as when a parent can't be searched,
+// stays unresolved: its true directory may lie anywhere its links lead.
+func (id *serverID) resolve() bool {
+	if id.resolved() {
+		return true
 	}
-	dir, err := resolveDir(raw, 0)
+	dir, err := resolveDir(id.raw, 0)
 	if err != nil {
-		return filepath.Clean(raw)
+		return false
 	}
-	return dir
+	id.dir = dir
+	return true
 }
 
-// splitRaw splits p at its last separator without cleaning it, so a ".."
-// stays for EvalSymlinks to apply after the links before it.
+// rawAbs makes p absolute by joining it onto the working directory, without
+// cleaning it, so a ".." is applied only after the links before it.
+func rawAbs(p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return p
+	}
+	return wd + string(filepath.Separator) + p
+}
+
+// tidySeps collapses repeated separators and trims trailing ones, keeping
+// the root and every ".." where it is, so Lstat and Readlink see a link
+// written "link/" or "a//link" as the link itself.
+func tidySeps(p string) string {
+	sep := string(filepath.Separator)
+	for strings.Contains(p, sep+sep) {
+		p = strings.ReplaceAll(p, sep+sep, sep)
+	}
+	if t := strings.TrimRight(p, sep); t != "" {
+		return t
+	}
+	return p
+}
+
+// splitRaw splits the tidy path p at its last separator without cleaning
+// it.
 func splitRaw(p string) (dir, base string) {
-	p = strings.TrimRight(p, string(filepath.Separator))
 	k := strings.LastIndexByte(p, filepath.Separator)
 	if k < 0 {
 		return "", p
@@ -69,7 +104,7 @@ func resolveDir(raw string, depth int) (string, error) {
 		return "", errors.New("too many links")
 	}
 	var rest []string
-	for cur := raw; ; {
+	for cur := tidySeps(raw); ; {
 		r, err := filepath.EvalSymlinks(cur)
 		if err == nil {
 			return filepath.Join(append([]string{r}, rest...)...), nil
@@ -96,19 +131,85 @@ func resolveDir(raw string, depth int) (string, error) {
 	}
 }
 
-// sameDir reports whether a and b name one directory: the same path, or,
-// for directories that exist, the same file, as on a case-insensitive
-// volume two spellings are.
+// sameDir reports whether the claim keys a and b name one directory: the
+// same path; or the same file, as on a case-insensitive volume two
+// spellings are; or, for directories not made yet, the same existing
+// ancestor and the same rest, compared as that ancestor's volume does. An
+// unresolved key matches only itself.
 func sameDir(a, b string) bool {
 	if a == b {
 		return true
 	}
-	fa, err := os.Stat(a)
+	if strings.HasPrefix(a, unresolvedPrefix) || strings.HasPrefix(b, unresolvedPrefix) {
+		return false
+	}
+	ancA, restA, ok := existingAncestor(a)
+	if !ok {
+		return false
+	}
+	ancB, restB, ok := existingAncestor(b)
+	if !ok {
+		return false
+	}
+	fa, err := os.Stat(ancA)
 	if err != nil {
 		return false
 	}
-	fb, err := os.Stat(b)
-	return err == nil && os.SameFile(fa, fb)
+	fb, err := os.Stat(ancB)
+	if err != nil || !os.SameFile(fa, fb) {
+		return false
+	}
+	if caseInsensitive(ancA, fa) {
+		return strings.EqualFold(restA, restB)
+	}
+	return restA == restB
+}
+
+// existingAncestor returns the nearest existing ancestor of the clean
+// absolute path p, p itself included, and the rest of p below it.
+func existingAncestor(p string) (anc, rest string, ok bool) {
+	for cur := p; ; {
+		if _, err := os.Stat(cur); err == nil {
+			r, err := filepath.Rel(cur, p)
+			return cur, r, err == nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", "", false
+		}
+		cur = parent
+	}
+}
+
+// caseInsensitive reports whether dir's volume ignores case: whether a
+// case-flipped spelling of the first component, from dir up, that has
+// letters is the same file.
+func caseInsensitive(dir string, fi os.FileInfo) bool {
+	for cur := dir; ; {
+		base := filepath.Base(cur)
+		if flipped := flipCase(base); flipped != base {
+			alt, err := os.Stat(filepath.Join(filepath.Dir(cur), flipped))
+			if err != nil {
+				return false
+			}
+			this, err := os.Stat(cur)
+			return err == nil && os.SameFile(this, alt)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+func flipCase(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsUpper(r) {
+			return unicode.ToLower(r)
+		}
+		return unicode.ToUpper(r)
+	}, s)
 }
 
 // checkServerIDs refuses two inbounds with one key or one state
@@ -117,7 +218,7 @@ func checkServerIDs(ids []serverID, names []string) error {
 	for n, id := range ids {
 		for o := range n {
 			if sameDir(ids[o].dir, id.dir) {
-				return fmt.Errorf("%s and %s have the same state_dir %s: each glamour inbound needs its own", names[o], names[n], id.dir)
+				return fmt.Errorf("%s and %s have the same state_dir %s: each glamour inbound needs its own", names[o], names[n], id.raw)
 			}
 			if ids[o].key == id.key {
 				return fmt.Errorf("%s and %s have the same key: one glamour inbound serves a key, so one replay cache sees its openings", names[o], names[n])
@@ -135,13 +236,20 @@ var claims struct {
 	byKey map[string]*Inbound
 }
 
+func dirTakenLocked(dir string, owner *Inbound) *Inbound {
+	for d, o := range claims.byDir {
+		if o != owner && sameDir(d, dir) {
+			return o
+		}
+	}
+	return nil
+}
+
 func claim(id serverID, owner *Inbound) error {
 	claims.Lock()
 	defer claims.Unlock()
-	for dir, o := range claims.byDir {
-		if sameDir(dir, id.dir) {
-			return fmt.Errorf("glamour inbound %s: state_dir %s belongs to glamour inbound %s", owner.Tag(), id.dir, o.Tag())
-		}
+	if o := dirTakenLocked(id.dir, owner); o != nil {
+		return fmt.Errorf("glamour inbound %s: state_dir %s belongs to glamour inbound %s", owner.Tag(), id.raw, o.Tag())
 	}
 	if o, ok := claims.byKey[id.key]; ok {
 		return fmt.Errorf("glamour inbound %s: glamour inbound %s has the same key; one inbound serves a key, so one replay cache sees its openings", owner.Tag(), o.Tag())
@@ -152,6 +260,21 @@ func claim(id serverID, owner *Inbound) error {
 	}
 	claims.byDir[id.dir] = owner
 	claims.byKey[id.key] = owner
+	return nil
+}
+
+// reclaimDir moves owner's directory claim from old, unresolved, to dir,
+// now resolved, unless another inbound holds dir.
+func reclaimDir(old, dir string, owner *Inbound) error {
+	claims.Lock()
+	defer claims.Unlock()
+	if o := dirTakenLocked(dir, owner); o != nil {
+		return fmt.Errorf("glamour inbound %s: state_dir %s belongs to glamour inbound %s", owner.Tag(), dir, o.Tag())
+	}
+	if claims.byDir[old] == owner {
+		delete(claims.byDir, old)
+	}
+	claims.byDir[dir] = owner
 	return nil
 }
 

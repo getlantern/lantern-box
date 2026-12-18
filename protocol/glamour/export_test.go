@@ -27,9 +27,9 @@ func SetNewStreamServer(f func(*glamour.Program, glamour.StreamServerConfig) (*g
 	return func() { newStreamServer = old }
 }
 
-// SetDetourChecked sets a func that gets the result of each late detour
-// check, and returns a func that clears it.
-func SetDetourChecked(f func(error)) func() {
+// SetDetourChecked sets a func that gets each late detour check's inbound
+// tag and result, and returns a func that clears it.
+func SetDetourChecked(f func(tag string, err error)) func() {
 	testDetourChecked = f
 	return func() { testDetourChecked = nil }
 }

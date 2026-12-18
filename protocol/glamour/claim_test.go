@@ -8,6 +8,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// stateDirID names a state directory as every alias of it would, or ""
+// when it can't be resolved.
+func stateDirID(p string) string {
+	dir, err := resolveDir(rawAbs(p), 0)
+	if err != nil {
+		return ""
+	}
+	return dir
+}
+
 // stateDirID resolves symlinks, through the nearest existing ancestor of
 // a directory not made yet, and through a link whose target doesn't exist.
 func TestStateDirID(t *testing.T) {
@@ -42,6 +52,10 @@ func TestStateDirID(t *testing.T) {
 		dangling:                            filepath.Join(real, "later"),
 		filepath.Join(dangling, "x"):        filepath.Join(real, "later", "x"),
 		relative:                            filepath.Join(real, "rel"),
+		dangling + "/":                      filepath.Join(real, "later"),
+		dangling + "//":                     filepath.Join(real, "later"),
+		links + "//dangling//x":             filepath.Join(real, "later", "x"),
+		dangling + "///x/":                  filepath.Join(real, "later", "x"),
 	} {
 		require.Equal(t, want, stateDirID(in), in)
 	}

@@ -42,9 +42,13 @@ var newStreamServer = func(p *glamour.Program, cfg glamour.StreamServerConfig) (
 	return p.NewStreamServer(cfg)
 }
 
-// testDetourChecked, if set, gets the result of a detour check that ends
-// after post-start.
-var testDetourChecked func(error)
+// testDetourChecked, if set, gets the inbound's tag and the result of a
+// detour check that ends after post-start.
+var testDetourChecked func(tag string, err error)
+
+// testBeforeHandoff, if set, runs between a served stream's handshake and
+// its handoff to the router.
+var testBeforeHandoff func()
 
 // Inbound is the server side of a spec's stream section (glamour DESIGN
 // §18.6). It owns one glamour StreamServer, serving all of its listeners,
@@ -98,13 +102,20 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		logger:  logger,
 		router:  router,
 		prog:    prog,
-		masq:    masq,
 		id:      newServerID(key, options.StateDir),
 	}
+	// The masquerade dials its upstreams through the inbound, which tracks
+	// them, so Close ends every splice, even one left reading the upstream
+	// after the peer half-closed.
+	if masq, err = newMasquerade(options.Masquerade, i.dialUpstream); err != nil {
+		return nil, fmt.Errorf("glamour inbound %s: masquerade: %w", tag, err)
+	}
+	i.masq = masq
 	i.cfg = glamour.StreamServerConfig{
 		Env:        glamour.Env{Key: key},
 		Masquerade: masq,
-		// The claim and the lock name the directory alike.
+		// The claim and the lock name the directory alike: set once it
+		// resolves.
 		StateDir: i.id.dir,
 		Logf: func(format string, args ...any) {
 			logger.Warn("glamour inbound ", tag, ": ", fmt.Sprintf(format, args...))
@@ -147,14 +158,16 @@ func validateInbound(options option.GlamourInboundOptions) (*glamour.Program, []
 	if len(key) == 0 {
 		return nil, nil, nil, errors.New("missing key: the spec's stream section needs one")
 	}
-	masq, err := newMasquerade(options.Masquerade)
+	masq, err := newMasquerade(options.Masquerade, nil)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("masquerade: %w", err)
 	}
 	return prog, key, masq, nil
 }
 
-func newMasquerade(o option.GlamourMasqueradeOptions) (glamour.StreamMasquerade, error) {
+// newMasquerade builds the masquerade o describes; a dial masquerade dials
+// its upstreams with dial, if set.
+func newMasquerade(o option.GlamourMasqueradeOptions, dial func(ctx context.Context, network, addr string) (net.Conn, error)) (glamour.StreamMasquerade, error) {
 	switch o.Mode {
 	case "", "dial":
 		if o.Upstream != "" || o.Mark != 0 {
@@ -167,7 +180,7 @@ func newMasquerade(o option.GlamourMasqueradeOptions) (glamour.StreamMasquerade,
 				return nil, errors.New("seed is not valid base64")
 			}
 		}
-		return glamour.NewDialMasquerade(glamour.DialMasqueradeConfig{Upstreams: o.Upstreams, Seed: seed})
+		return glamour.NewDialMasquerade(glamour.DialMasqueradeConfig{Upstreams: o.Upstreams, Seed: seed, Dial: dial})
 	case "transparent":
 		if len(o.Upstreams) > 0 || o.Seed != "" {
 			return nil, errors.New(`upstreams and seed are for mode "dial"; "transparent" takes upstream and mark`)
@@ -217,6 +230,21 @@ func (i *Inbound) start() error {
 // startServerLocked tries to make the stream server and reports whether
 // one is running.
 func (i *Inbound) startServerLocked() bool {
+	if !i.id.resolved() {
+		// A path that didn't resolve names no directory to build on: its
+		// links may lead anywhere. Resolve it again, then move the claim.
+		id := i.id
+		if !id.resolve() {
+			i.logger.Error("glamour inbound ", i.Tag(), ": state_dir ", i.id.raw, " can't be resolved yet, so every connection goes to the masquerade")
+			return false
+		}
+		if err := reclaimDir(i.id.dir, id.dir, i); err != nil {
+			i.logger.Error(err, "; every connection goes to the masquerade")
+			return false
+		}
+		i.id = id
+		i.cfg.StateDir = id.dir
+	}
 	srv, err := newStreamServer(i.prog, i.cfg)
 	if err != nil {
 		i.logger.Error("glamour inbound ", i.Tag(), ": the stream server failed to start, so every connection goes to the masquerade: ", err)
@@ -285,7 +313,7 @@ func (i *Inbound) postStart() error {
 			i.logger.Error(err, "; every connection goes to the masquerade")
 		}
 		if testDetourChecked != nil {
-			testDetourChecked(err)
+			testDetourChecked(i.Tag(), err)
 		}
 	}()
 	return nil
@@ -341,6 +369,40 @@ func (i *Inbound) Close() error {
 	return err
 }
 
+// dialUpstream dials a masquerade upstream and tracks the connection
+// until it closes, so Close can close it.
+func (i *Inbound) dialUpstream(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	c, err := d.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	up := &trackedConn{Conn: c, i: i}
+	if !i.track(up) {
+		return nil, net.ErrClosed
+	}
+	return up, nil
+}
+
+// trackedConn leaves the inbound's tracking when it closes, and half-closes
+// as the connection it wraps does.
+type trackedConn struct {
+	net.Conn
+	i *Inbound
+}
+
+func (c *trackedConn) Close() error {
+	c.i.untrack(c)
+	return c.Conn.Close()
+}
+
+func (c *trackedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
 // track holds conn until untrack, so Close can close it, and reports
 // false, having closed conn, once Close has run.
 func (i *Inbound) track(conn net.Conn) bool {
@@ -361,6 +423,19 @@ func (i *Inbound) untrack(conn net.Conn) {
 	i.connsMu.Lock()
 	delete(i.conns, conn)
 	i.connsMu.Unlock()
+}
+
+// handoff gives conn up to the router, and reports false if Close has
+// already taken it: one decision, so Close and the router never both own
+// it.
+func (i *Inbound) handoff(conn net.Conn) bool {
+	i.connsMu.Lock()
+	defer i.connsMu.Unlock()
+	if _, ok := i.conns[conn]; !ok {
+		return false
+	}
+	delete(i.conns, conn)
+	return true
 }
 
 // NewConnection classifies conn and splices or serves it. A served stream
@@ -407,7 +482,14 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	// The router clears the detour of a connection another inbound
 	// injected here, so set it again, as sing-box's shadowtls does.
 	metadata.InboundDetour = i.listener.ListenOptions().Detour //nolint:staticcheck
-	i.untrack(conn)
+	if testBeforeHandoff != nil {
+		testBeforeHandoff()
+	}
+	if !i.handoff(conn) {
+		inner.Close()
+		closeWith(onClose, net.ErrClosed)
+		return
+	}
 	i.router.RouteConnectionEx(ctx, inner, metadata, onClose)
 }
 
