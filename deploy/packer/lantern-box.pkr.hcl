@@ -1165,7 +1165,7 @@ build {
     execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
     inline = [
       "rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys",
-      "! ls /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys 2>/dev/null",
+      "for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do if [ -e \"$f\" ]; then echo \"leftover $f\" >&2; exit 1; fi; done",
     ]
   }
 
