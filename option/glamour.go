@@ -40,7 +40,10 @@ type GlamourInboundOptions struct {
 	// StateDir holds the stream server's replay cache, so it survives a
 	// restart. It must be durable: on a volume that outlives the process
 	// and the container, and no other glamour inbound's, through any
-	// symlink.
+	// symlink. A path that can't be resolved yet, as when a parent can't be
+	// searched, is claimed under its spelling alone, so an alias of it on
+	// another inbound is caught only once it resolves, on a retry, which
+	// logs the conflict and keeps splicing.
 	StateDir string `json:"state_dir"`
 	// Masquerade takes every connection the inbound doesn't serve.
 	Masquerade GlamourMasqueradeOptions `json:"masquerade"`

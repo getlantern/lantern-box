@@ -183,7 +183,10 @@ func existingAncestor(p string) (anc, rest string, ok bool) {
 
 // caseInsensitive reports whether dir's volume ignores case: whether a
 // case-flipped spelling of the first component, from dir up, that has
-// letters is the same file.
+// letters is the same file. That probes the volume holding the component
+// it flips, which at a mount point is the parent volume: a case-sensitive
+// volume mounted under a case-insensitive one, as on macOS, can be
+// misjudged. Not handled.
 func caseInsensitive(dir string, fi os.FileInfo) bool {
 	for cur := dir; ; {
 		base := filepath.Base(cur)

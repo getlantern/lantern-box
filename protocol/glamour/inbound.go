@@ -42,6 +42,12 @@ var newStreamServer = func(p *glamour.Program, cfg glamour.StreamServerConfig) (
 	return p.NewStreamServer(cfg)
 }
 
+// dialNet dials a masquerade upstream; tests replace it.
+var dialNet = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, network, addr)
+}
+
 // testDetourChecked, if set, gets the inbound's tag and the result of a
 // detour check that ends after post-start.
 var testDetourChecked func(tag string, err error)
@@ -363,6 +369,7 @@ func (i *Inbound) Close() error {
 	conns := i.conns
 	i.conns = nil
 	i.connsMu.Unlock()
+	// Outside connsMu: a tracked conn's Close untracks itself.
 	for c := range conns {
 		c.Close()
 	}
@@ -372,8 +379,7 @@ func (i *Inbound) Close() error {
 // dialUpstream dials a masquerade upstream and tracks the connection
 // until it closes, so Close can close it.
 func (i *Inbound) dialUpstream(ctx context.Context, network, addr string) (net.Conn, error) {
-	var d net.Dialer
-	c, err := d.DialContext(ctx, network, addr)
+	c, err := dialNet(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -404,18 +410,22 @@ func (c *trackedConn) CloseWrite() error {
 }
 
 // track holds conn until untrack, so Close can close it, and reports
-// false, having closed conn, once Close has run.
+// false, having closed conn, once Close has run. It closes conn only after
+// letting go of connsMu, since a tracked conn's Close untracks itself.
 func (i *Inbound) track(conn net.Conn) bool {
 	i.connsMu.Lock()
-	defer i.connsMu.Unlock()
-	if i.connsClosed {
+	closed := i.connsClosed
+	if !closed {
+		if i.conns == nil {
+			i.conns = map[net.Conn]struct{}{}
+		}
+		i.conns[conn] = struct{}{}
+	}
+	i.connsMu.Unlock()
+	if closed {
 		conn.Close()
 		return false
 	}
-	if i.conns == nil {
-		i.conns = map[net.Conn]struct{}{}
-	}
-	i.conns[conn] = struct{}{}
 	return true
 }
 

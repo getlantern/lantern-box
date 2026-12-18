@@ -144,3 +144,88 @@ func TestCloseEndsHalfClosedSplice(t *testing.T) {
 		t.Fatal("the splice outlived Close")
 	}
 }
+
+// A masquerade dial that finishes after Close closes its upstream and
+// returns, without deadlocking on the connection tracking, and so does
+// every other handler in flight.
+func TestDialAfterClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	ups := make(chan net.Conn, 2)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			ups <- c
+		}
+	}()
+	release, dialing := make(chan struct{}), make(chan struct{}, 2)
+	old := dialNet
+	dialNet = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialing <- struct{}{}
+		<-release
+		var d net.Dialer
+		return d.DialContext(context.Background(), network, addr)
+	}
+	t.Cleanup(func() { dialNet = old })
+
+	loopback := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+	opts := inboundOptions(func(o *lopt.GlamourInboundOptions) {
+		o.StateDir = t.TempDir()
+		o.Listen = &loopback
+		o.Masquerade.Upstreams = []string{ln.Addr().String()}
+	})
+	ib, err := NewInbound(context.Background(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h"), "h", opts)
+	require.NoError(t, err)
+	i := ib.(*Inbound)
+	require.NoError(t, i.Start(adapter.StartStateStart))
+	t.Cleanup(func() { i.Close() })
+
+	pl, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer pl.Close()
+	done := make(chan struct{}, 2)
+	for range 2 {
+		peer, err := net.Dial("tcp", pl.Addr().String())
+		require.NoError(t, err)
+		defer peer.Close()
+		conn, err := pl.Accept()
+		require.NoError(t, err)
+		go func() {
+			i.NewConnection(context.Background(), conn, adapter.InboundContext{}, nil)
+			done <- struct{}{}
+		}()
+		_, err = peer.Write(bytes.Repeat([]byte("probe!"), 50))
+		require.NoError(t, err)
+		select {
+		case <-dialing:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the masquerade never dialed")
+		}
+	}
+	require.NoError(t, i.Close())
+	close(release)
+
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a handler is stuck after Close")
+		}
+	}
+	for range 2 {
+		var up net.Conn
+		select {
+		case up = <-ups:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the dial never reached the upstream")
+		}
+		up.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, err := io.ReadAll(up)
+		require.NoError(t, err, "the upstream is still open")
+		up.Close()
+	}
+}
