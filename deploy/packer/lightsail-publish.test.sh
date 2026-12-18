@@ -173,11 +173,13 @@ has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after a 
 
 # 2a''. The copy phase stops at the build deadline, not its own budget.
 start=$(date +%s)
-run timeout 40 env FAKE_NEVER_AVAILABLE=ap-northeast-1 COPY_SECS=600 BUILD_SECS=10 VERSION=1.2.3 \
+run timeout 60 env FAKE_NEVER_AVAILABLE=ap-northeast-1 COPY_SECS=600 BUILD_SECS=25 VERSION=1.2.3 \
   REGIONS=eu-central-1,ap-northeast-1 bash "$PUBLISH" build
 took=$(($(date +%s) - start))
-expect "the build deadline ends copy polling" "$([ "$took" -lt 35 ] && echo 0 || echo 1)" "took ${took}s"
+has "$OUT" "copying"; expect "the copy phase was reached" $? "$OUT"
+expect "the build deadline ends copy polling" "$([ "$took" -lt 55 ] && echo 0 || echo 1)" "took ${took}s"
 has "$SUMMARY" "ap-northeast-1: FAILED"; expect "and reports the copy" $? "$SUMMARY"
+has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after the copy deadline" $? "$CALLS"
 
 # 2b. A failed create deletes the imported key and no instance it did not create.
 run env FAKE_CREATE_FAIL=1 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
