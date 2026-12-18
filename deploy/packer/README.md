@@ -48,7 +48,7 @@ packer build \
   -only="linode.lantern-box" \
   .
 
-# Build for all providers
+# Build every Packer source (Lightsail has none; see "Lightsail" below)
 packer build \
   -var "lantern_box_version=0.5.0" \
   .
@@ -318,13 +318,14 @@ Lightsail can't import images and Packer has no Lightsail builder, so the image 
 2. Over SSH, run the same steps as the Packer builds (`prepare-trust.sh`, the trust
    bundle, `otelcol.yaml`, `provision.sh`, the cleanup), then generalize the disk:
    cloud-init state, machine-id, SSH host keys and the build key go.
-3. Stop the instance, snapshot it as `lantern-box-<version>-<UTC timestamp>`, and copy
+3. Stop the instance, snapshot it as `lantern-box-<version>-<UTC timestamp>-<random>`
+   (periods in the version become `-`), and copy
    the snapshot to every region in the workflow's `LIGHTSAIL_REGIONS`. The build
    instance and its key pair are deleted when the script exits, best effort; the next
    `prune` run removes any older than 6 hours that a killed run or failed delete left.
 
 lantern-cloud's Lightsail provider launches from the newest available `lantern-box-*`
-snapshot in a region. `lightsail-publish.sh prune` keeps the newest three per region.
+snapshot in a region. `lightsail-publish.sh prune` keeps the newest three available per region and deletes failed ones.
 
 CI reads `LIGHTSAIL_AWS_ACCESS_KEY_ID` and `LIGHTSAIL_AWS_SECRET_ACCESS_KEY`. The key needs:
 

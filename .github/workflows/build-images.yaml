@@ -37,8 +37,9 @@ permissions:
 
 env:
   # Every region lantern-cloud launches Lightsail boxes in; the first is the build
-  # region. A region missing here gets no snapshot, and lantern-cloud falls back to
-  # the stock blueprint there.
+  # region. Prune only visits these regions too: before dropping one, delete its
+  # lantern-box-* snapshots, or lantern-cloud keeps launching the last one there
+  # instead of the stock blueprint.
   LIGHTSAIL_REGIONS: eu-central-1,eu-north-1,eu-west-1,eu-west-2,eu-west-3,ap-northeast-1,ap-northeast-2,ap-southeast-1
 
 jobs:
@@ -413,7 +414,7 @@ jobs:
     # in parallel — usually ~7min but a slow mirror can push past 45min.
     # gcore's is computed in prepare, since GitHub expressions cannot do arithmetic. 60min
     # was not enough for even one region, and being killed mid-import strands gcore tasks.
-    timeout-minutes: ${{ matrix.builder == 'tencentcloud-cvm' && 120 || (matrix.builder == 'alicloud-ecs' && 150 || (matrix.builder == 'gcore' && fromJSON(needs.prepare.outputs.gcore_timeout || '90') || (matrix.builder == 'lightsail' && 120 || 60))) }}
+    timeout-minutes: ${{ matrix.builder == 'tencentcloud-cvm' && 120 || (matrix.builder == 'alicloud-ecs' && 150 || (matrix.builder == 'gcore' && fromJSON(needs.prepare.outputs.gcore_timeout || '90') || (matrix.builder == 'lightsail' && 180 || 60))) }}
 
     steps:
       - name: Checkout

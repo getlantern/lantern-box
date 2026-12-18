@@ -27,8 +27,9 @@ BUNDLE="nano_3_0"
 KEEP="${KEEP:-3}"
 POLL_SECS="${POLL_SECS:-10}"
 # Poll counts; at POLL_SECS=10, not counting each poll's own time: boot and SSH
-# 10min each, stop 10min, snapshot 40min. COPY_SECS bounds all copies together;
-# the sum stays inside the workflow job's 120 minutes.
+# 10min each, stop 10min, snapshot 40min. COPY_SECS bounds all copies together.
+# With cloud-init (10min) and provisioning these fit the workflow job's 180
+# minutes; raise that timeout with any of them.
 BOOT_POLLS="${BOOT_POLLS:-60}"
 STOP_POLLS="${STOP_POLLS:-60}"
 SNAPSHOT_POLLS="${SNAPSHOT_POLLS:-240}"
@@ -118,7 +119,21 @@ cleanup_build() {
 is_running() { [ "$(instance_state "$BUILD_REGION" "$INSTANCE")" = running ]; }
 is_stopped() { [ "$(instance_state "$BUILD_REGION" "$INSTANCE")" = stopped ]; }
 ssh_ready() { remote true </dev/null 2>/dev/null; }
-snapshot_available() { [ "$(snapshot_state "$1" "$2")" = available ]; }
+# snapshot_available <region> <name>: 0 when available, 1 while pending, 2 once
+# Lightsail reports it failed.
+snapshot_available() {
+  case "$(snapshot_state "$1" "$2")" in
+    available) return 0 ;;
+    error) return 2 ;;
+    *) return 1 ;;
+  esac
+}
+source_snapshot_ready() {
+  local rc=0
+  snapshot_available "$@" || rc=$?
+  [ "$rc" -ne 2 ] || die "snapshot $2 failed in $1"
+  return "$rc"
+}
 
 build() {
   : "${VERSION:?VERSION is required (image label, e.g. 1.2.3)}"
@@ -126,7 +141,8 @@ build() {
   local regions=("${REGION_LIST[@]}")
   BUILD_REGION="${regions[0]}"
   local name build
-  name="${SNAPSHOT_PREFIX}${VERSION}-$(date -u +%Y%m%d%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  # Lightsail names allow only letters, digits, _ and -, so 1.2.3 becomes 1-2-3.
+  name="${SNAPSHOT_PREFIX}${VERSION//[^A-Za-z0-9_-]/-}-$(date -u +%Y%m%d%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
   build="build-${name}"
   WORKDIR=$(mktemp -d)
   KEY="${WORKDIR}/key"
@@ -186,7 +202,7 @@ CLEAN
   log "snapshotting ${name}"
   ls_aws create-instance-snapshot --region "$BUILD_REGION" --instance-name "$INSTANCE" \
     --instance-snapshot-name "$name" --tags key=managed-by,value=lantern-box-image-build >/dev/null
-  wait_for "$SNAPSHOT_POLLS" "snapshot ${name} in ${BUILD_REGION}" snapshot_available "$BUILD_REGION" "$name"
+  wait_for "$SNAPSHOT_POLLS" "snapshot ${name} in ${BUILD_REGION}" source_snapshot_ready "$BUILD_REGION" "$name"
 
   local r failed=() pending=() still deadline
   for r in "${regions[@]:1}"; do
@@ -202,7 +218,12 @@ CLEAN
   while [ "${#pending[@]}" -gt 0 ]; do
     still=()
     for r in "${pending[@]}"; do
-      snapshot_available "$r" "$name" || still+=("$r")
+      local rc=0
+      snapshot_available "$r" "$name" || rc=$?
+      case "$rc" in
+        1) still+=("$r") ;;
+        2) failed+=("$r") ;;
+      esac
     done
     pending=("${still[@]:+${still[@]}}")
     [ "${#pending[@]}" -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ] || break
@@ -243,15 +264,19 @@ delete_build() {
 }
 
 prune() {
+  [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || die "KEEP must be a positive integer, got '${KEEP}'"
   parse_regions
   local r s kind stale snaps errors=0 cutoff
   cutoff=$(($(date -u +%s) - 6 * 3600))
   for r in "${REGION_LIST[@]}"; do
-    # Sorted after the CLI has merged every page; available only, so an in-flight
-    # copy is never counted or deleted.
+    # Sorted after the CLI has merged every page. Only available snapshots count
+    # toward KEEP, so an in-flight copy is never counted or deleted; failed ones
+    # are always deleted.
     if ! snaps=$(ls_aws get-instance-snapshots --region "$r" | jq -r --arg p "$SNAPSHOT_PREFIX" --argjson keep "$KEEP" '
-      [.instanceSnapshots[] | select((.name | startswith($p)) and .state == "available")]
-      | sort_by(.createdAt) | .[: (length - $keep) | if . < 0 then 0 else . end][] | .name'); then
+      [.instanceSnapshots[] | select(.name | startswith($p))] as $mine
+      | ([$mine[] | select(.state == "available")] | sort_by(.createdAt) | .[: (length - $keep) | if . < 0 then 0 else . end][]),
+        ($mine[] | select(.state == "error"))
+      | .name'); then
       echo "::warning::could not list snapshots in ${r}" >&2
       errors=$((errors + 1))
       continue
