@@ -219,10 +219,18 @@ func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux s
 	return stalledOutbound(t, model, hold, mux, nil)
 }
 
+// openingStall holds a test server's opening until release is closed;
+// accepted is closed once the server has the connection, so the client is
+// in its handshake.
+type openingStall struct {
+	release  chan struct{}
+	accepted chan struct{}
+}
+
 // stalledOutbound is scheduleOutbound whose server, accepting only one
-// connection, starts the opening only once stall is closed. A nil stall
+// connection, starts the opening only once stall is released. A nil stall
 // starts it at once.
-func stalledOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux string, stall <-chan struct{}) *Outbound {
+func stalledOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux string, stall *openingStall) *Outbound {
 	t.Helper()
 	cover, err := tw.CoverFor("www.cloudflare.com")
 	if err != nil {
@@ -247,7 +255,8 @@ func stalledOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux st
 			return
 		}
 		if stall != nil {
-			<-stall
+			close(stall.accepted)
+			<-stall.release
 		}
 		if hold != nil {
 			raw = heldConn{raw, hold}

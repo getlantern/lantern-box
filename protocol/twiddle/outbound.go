@@ -83,9 +83,6 @@ type Outbound struct {
 	// opening is the tunnel opening under way, for either mux, or nil. Dials
 	// wait for it without holding sessMu. Guarded by sessMu.
 	opening *tunnelOpening
-	// closing is closed by Close, waking dials waiting for an opening. Nil
-	// only in tests that build an Outbound by hand.
-	closing chan struct{}
 }
 
 // tunnelOpening is one tunnel opening, which every dial needing a tunnel
@@ -229,7 +226,6 @@ func newOutbound(ctx context.Context, router adapter.Router, lg log.ContextLogge
 	}
 	o.uotClient = &uot.Client{Dialer: (*uotDialer)(o), Version: uot.Version}
 	o.negSem = make(chan struct{}, 1)
-	o.closing = make(chan struct{})
 	switch options.Mux {
 	case "", "yamux":
 	case "tmux":
@@ -369,13 +365,22 @@ func (o *Outbound) ensureSession(ctx context.Context) (*yamux.Session, *tw.Conn,
 			})
 		}
 		o.sessMu.Unlock()
-		if err := o.awaitOpening(ctx, op); err != nil {
+		if err := awaitOpening(ctx, op); err != nil {
 			return nil, nil, err
 		}
-		// The tunnel this opening installed, even if it has failed since:
-		// the dial's own retry bounds how many tunnels it opens. An opening
-		// for the other mux installed none of ours, so look again.
-		if op.sess != nil {
+		// A live tunnel if there is one, else the one this opening installed,
+		// even if it has failed since: the dial's own retry then bounds how
+		// many tunnels it opens. An opening for the other mux installed none
+		// of ours, so look again.
+		o.sessMu.Lock()
+		closed, sess, conn := o.closed, o.sess, o.conn
+		o.sessMu.Unlock()
+		switch {
+		case closed:
+			return nil, nil, net.ErrClosed
+		case sess != nil && !sess.IsClosed():
+			return sess, conn, nil
+		case op.sess != nil:
 			return op.sess, op.conn, nil
 		}
 	}
@@ -384,12 +389,12 @@ func (o *Outbound) ensureSession(ctx context.Context) (*yamux.Session, *tw.Conn,
 // startOpening starts a tunnel opening, which install, called with sessMu
 // held, turns into the outbound's session for its mux. Call with sessMu held.
 //
-// The opening runs on its own, bounded by o.timeout and by Close, not by the
-// context of the dial that started it: the opening spends a single-use
-// ticket, so a dial that gives up must not cut it off, and the dials waiting
-// for it would lose it too.
+// The opening runs on its own, its dial and its handshake each bounded by
+// o.timeout, and both by Close, but not by the context of the dial that
+// started it: the opening spends a single-use ticket, so a dial that gives up
+// must not cut it off, and the dials waiting for it would lose it too.
 func (o *Outbound) startOpening(ctx context.Context, install func(*tunnelOpening, *tw.Conn, net.Conn) error) *tunnelOpening {
-	octx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.timeout)
+	octx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	op := &tunnelOpening{done: make(chan struct{}), cancel: cancel}
 	o.opening = op
 	go func() {
@@ -398,9 +403,9 @@ func (o *Outbound) startOpening(ctx context.Context, install func(*tunnelOpening
 		o.sessMu.Lock()
 		o.opening = nil
 		switch {
-		case err != nil:
 		case o.closed:
 			err = net.ErrClosed
+		case err != nil:
 		default:
 			err = install(op, conn, raw)
 		}
@@ -414,16 +419,14 @@ func (o *Outbound) startOpening(ctx context.Context, install func(*tunnelOpening
 	return op
 }
 
-// awaitOpening waits for op, for ctx, or for the outbound to close. A dial
+// awaitOpening waits for op, which Close ends at once, or for ctx. A dial
 // that gives up leaves the opening to finish for whoever dials next.
-func (o *Outbound) awaitOpening(ctx context.Context, op *tunnelOpening) error {
+func awaitOpening(ctx context.Context, op *tunnelOpening) error {
 	select {
 	case <-op.done:
 		return op.err
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-o.closing:
-		return net.ErrClosed
 	}
 }
 
@@ -448,21 +451,27 @@ func (o *Outbound) openTunnel(ctx context.Context) (*tw.Conn, net.Conn, error) {
 	if cred == nil {
 		return nil, nil, fmt.Errorf("twiddle: no unused ticket; refusing to reuse")
 	}
-	raw, err := o.dialer.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(o.server, o.port))
+	dctx, dcancel := context.WithTimeout(ctx, o.timeout)
+	raw, err := o.dialer.DialContext(dctx, N.NetworkTCP, M.ParseSocksaddrHostPort(o.server, o.port))
+	dcancel()
 	if err != nil {
 		o.putCredential(cred)
 		return nil, nil, fmt.Errorf("twiddle: TCP dial failed: %w", err)
 	}
-	// The opening's deadline, which its context carries, so the dial and the
-	// handshake share o.timeout rather than taking one each.
-	deadline := time.Now().Add(o.timeout)
-	if d, ok := ctx.Deadline(); ok {
-		deadline = d
-	}
-	raw.SetDeadline(deadline)
+	// The handshake has its own o.timeout: one shared with the dial could
+	// leave it too little to finish, and its ticket would be spent for
+	// nothing. ctx ending, which only Close does, cuts it off.
+	raw.SetDeadline(time.Now().Add(o.timeout))
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	cfg := o.cfg
 	cfg.Credential = cred
 	conn, next, err := tw.Client(raw, cfg)
+	if !stop() {
+		if err == nil {
+			_ = conn.Close()
+		}
+		err = ctx.Err()
+	}
 	if err != nil {
 		raw.Close()
 		return nil, nil, fmt.Errorf("twiddle: opening failed: %w", err)
@@ -654,20 +663,25 @@ func (o *Outbound) ensureTmSession(ctx context.Context) (*tmSession, *tw.Conn, e
 			}
 			o.logger.TraceContext(ctx, "opening twiddle tmux tunnel to ", o.server, ":", o.port)
 			op = o.startOpening(ctx, func(op *tunnelOpening, conn *tw.Conn, raw net.Conn) error {
-				if o.muxState.Load() == muxYamux {
-					return errTmuxFallback
-				}
 				o.tm, o.tmConn = newTmSession(conn, conn, graceCloser{Conn: conn, raw: raw}, true, tmClient{}), conn
 				op.tm, op.conn = o.tm, conn
 				return nil
 			})
 		}
 		o.sessMu.Unlock()
-		if err := o.awaitOpening(ctx, op); err != nil {
+		if err := awaitOpening(ctx, op); err != nil {
 			return nil, nil, err
 		}
 		// As in ensureSession.
-		if op.tm != nil {
+		o.sessMu.Lock()
+		closed, tm, conn := o.closed, o.tm, o.tmConn
+		o.sessMu.Unlock()
+		switch {
+		case closed:
+			return nil, nil, net.ErrClosed
+		case tm != nil && !tm.IsClosed() && !tm.goingAway():
+			return tm, conn, nil
+		case op.tm != nil:
 			return op.tm, op.conn, nil
 		}
 	}
@@ -830,9 +844,6 @@ func (o *Outbound) Network() []string { return []string{N.NetworkTCP, N.NetworkU
 
 func (o *Outbound) Close() error {
 	o.sessMu.Lock()
-	if !o.closed && o.closing != nil {
-		close(o.closing)
-	}
 	o.closed = true
 	if o.opening != nil {
 		o.opening.cancel()
