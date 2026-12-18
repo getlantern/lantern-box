@@ -25,13 +25,10 @@ func RegisterInbound(registry *inbound.Registry) {
 	inbound.Register[option.GlamourInboundOptions](registry, constant.TypeGlamour, NewInbound)
 }
 
-// serverRetry is how often an inbound whose stream server failed to start
-// tries again, splicing every connection meanwhile.
-var serverRetry = 30 * time.Second
-
 // Inbound is the server side of a spec's stream section (glamour DESIGN
-// §18.6). It owns one glamour StreamServer, shared by all of its listeners,
-// made in Start and closed in Close.
+// §18.6). Its glamour StreamServer, shared by all of its listeners and by
+// every other glamour inbound on its state directory, is taken in Start
+// and let go in Close.
 type Inbound struct {
 	inbound.Adapter
 	ctx      context.Context
@@ -41,11 +38,10 @@ type Inbound struct {
 	prog     *glamour.Program
 	masq     glamour.StreamMasquerade
 	cfg      glamour.StreamServerConfig
+	id       serverID
 
 	mu     sync.Mutex
-	srv    *glamour.StreamServer // nil until NewStreamServer succeeds
-	closed bool
-	stop   chan struct{}
+	shared *sharedServer // nil until Start, and after Close
 }
 
 // NewInbound creates a glamour inbound. It checks the options and builds
@@ -63,7 +59,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		router:  router,
 		prog:    prog,
 		masq:    masq,
-		stop:    make(chan struct{}),
+	}
+	if i.id, err = newServerID(prog, key, options); err != nil {
+		return nil, fmt.Errorf("glamour inbound %s: %w", tag, err)
 	}
 	i.cfg = glamour.StreamServerConfig{
 		Env:        glamour.Env{Key: key},
@@ -141,73 +139,48 @@ func newMasquerade(o option.GlamourMasqueradeOptions) (glamour.StreamMasquerade,
 	}
 }
 
-// Start makes the stream server, then starts the listener. A stream server
-// that fails to start leaves the listener up, splicing every connection to
-// the masquerade, and is retried every serverRetry.
+// Start takes the stream server for the inbound's state directory, made
+// by the first inbound on it, then starts the listener. It fails when
+// another inbound on the directory differs in spec, key or masquerade, or
+// another directory serves the same key. A stream server that fails to
+// start leaves the listener up, splicing every connection to the
+// masquerade, and is retried every serverRetry.
 func (i *Inbound) Start(stage adapter.StartStage) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
-	if !i.startServer() {
-		go i.retryServer()
-	}
-	return i.listener.Start()
-}
-
-// startServer tries to make the stream server and reports whether one is
-// running.
-func (i *Inbound) startServer() bool {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.closed {
-		return true
-	}
-	if i.srv != nil {
-		return true
-	}
-	srv, err := i.prog.NewStreamServer(i.cfg)
+	shared, err := acquireServer(i.id, i.Tag(), i.prog, i.cfg, i.logger)
 	if err != nil {
-		i.logger.Error("glamour inbound ", i.Tag(), ": the stream server failed to start, so every connection goes to the masquerade: ", err)
-		return false
+		return err
 	}
-	i.srv = srv
-	return true
-}
-
-func (i *Inbound) retryServer() {
-	t := time.NewTicker(serverRetry)
-	defer t.Stop()
-	for {
-		select {
-		case <-i.stop:
-			return
-		case <-t.C:
-			if i.startServer() {
-				return
-			}
-		}
-	}
+	i.mu.Lock()
+	i.shared = shared
+	i.mu.Unlock()
+	return i.listener.Start()
 }
 
 func (i *Inbound) server() *glamour.StreamServer {
 	i.mu.Lock()
-	defer i.mu.Unlock()
-	return i.srv
+	shared := i.shared
+	i.mu.Unlock()
+	if shared == nil {
+		return nil
+	}
+	return shared.server()
 }
 
-// Close stops the listener, then closes the stream server, releasing its
-// state directory for the next.
+// Close stops the listener, then lets go of the stream server, which the
+// last inbound on its state directory closes, releasing the directory for
+// the next.
 func (i *Inbound) Close() error {
 	err := i.listener.Close()
 	i.mu.Lock()
-	if !i.closed {
-		i.closed = true
-		close(i.stop)
-		if i.srv != nil {
-			err = errors.Join(err, i.srv.Close())
-		}
-	}
+	shared := i.shared
+	i.shared = nil
 	i.mu.Unlock()
+	if shared != nil {
+		err = errors.Join(err, shared.release())
+	}
 	return err
 }
 
