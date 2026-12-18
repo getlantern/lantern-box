@@ -220,11 +220,26 @@ func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux s
 }
 
 // openingStall holds a test server's opening until release is closed;
-// accepted is closed once the server has the connection, so the client is
-// in its handshake.
+// handshaking is closed once the server has the first byte of the client's
+// ClientHello, so the client is in its handshake, past its TCP dial.
 type openingStall struct {
-	release  chan struct{}
-	accepted chan struct{}
+	release     chan struct{}
+	handshaking chan struct{}
+}
+
+// firstByteConn hands back first before reading on.
+type firstByteConn struct {
+	net.Conn
+	first []byte
+}
+
+func (c *firstByteConn) Read(b []byte) (int, error) {
+	if len(c.first) > 0 && len(b) > 0 {
+		n := copy(b, c.first)
+		c.first = c.first[n:]
+		return n, nil
+	}
+	return c.Conn.Read(b)
 }
 
 // stalledOutbound is scheduleOutbound whose server, accepting only one
@@ -255,7 +270,13 @@ func stalledOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux st
 			return
 		}
 		if stall != nil {
-			close(stall.accepted)
+			first := make([]byte, 1)
+			if _, err := io.ReadFull(raw, first); err != nil {
+				raw.Close()
+				return
+			}
+			raw = &firstByteConn{Conn: raw, first: first}
+			close(stall.handshaking)
 			<-stall.release
 		}
 		if hold != nil {

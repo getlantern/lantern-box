@@ -74,7 +74,7 @@ func TestRetiringASessionDoesNotWaitForItsClose(t *testing.T) {
 // stallFor is a stall for stalledOutbound, and its release, which cleanup
 // also runs, so a failed assertion leaves no egress parked on it.
 func stallFor(t *testing.T) (*openingStall, func()) {
-	stall := &openingStall{release: make(chan struct{}), accepted: make(chan struct{})}
+	stall := &openingStall{release: make(chan struct{}), handshaking: make(chan struct{})}
 	var once sync.Once
 	release := func() { once.Do(func() { close(stall.release) }) }
 	t.Cleanup(release)
@@ -94,13 +94,10 @@ func TestCloseWakesADialWaitingForAnOpening(t *testing.T) {
 				dialed <- err
 			}()
 			select {
-			case <-stall.accepted:
+			case <-stall.handshaking:
 			case <-time.After(5 * time.Second):
 				t.Fatal("the dial never reached the egress")
 			}
-			// Past the TCP dial, which a cancelled context stops: the client is in
-			// the handshake, which only closing the socket can.
-			time.Sleep(100 * time.Millisecond)
 			require.NoError(t, outbound.Close())
 			select {
 			case err := <-dialed:
