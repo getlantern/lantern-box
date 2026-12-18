@@ -84,35 +84,39 @@ func stallFor(t *testing.T) (*openingStall, func()) {
 // Close wakes a dial waiting for a tunnel opening, rather than leaving it to
 // wait for the opening, or its own context, to end, and stops the opening.
 func TestCloseWakesADialWaitingForAnOpening(t *testing.T) {
-	stall, _ := stallFor(t)
-	outbound := stalledOutbound(t, heldModel, nil, "yamux", stall)
-	dialed := make(chan error, 1)
-	go func() {
-		_, err := outbound.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.com:443"))
-		dialed <- err
-	}()
-	select {
-	case <-stall.accepted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the dial never reached the egress")
+	for _, mux := range []string{"yamux", "tmux"} {
+		t.Run(mux, func(t *testing.T) {
+			stall, _ := stallFor(t)
+			outbound := stalledOutbound(t, heldModel, nil, mux, stall)
+			dialed := make(chan error, 1)
+			go func() {
+				_, err := outbound.DialContext(context.Background(), "tcp", M.ParseSocksaddr("example.com:443"))
+				dialed <- err
+			}()
+			select {
+			case <-stall.accepted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the dial never reached the egress")
+			}
+			// Past the TCP dial, which a cancelled context stops: the client is in
+			// the handshake, which only closing the socket can.
+			time.Sleep(100 * time.Millisecond)
+			require.NoError(t, outbound.Close())
+			select {
+			case err := <-dialed:
+				require.ErrorIs(t, err, net.ErrClosed)
+			case <-time.After(2 * time.Second):
+				t.Fatal("the dial kept waiting for the opening after Close")
+			}
+			// The opening itself stops too, mid-handshake, rather than holding its
+			// socket until o.timeout.
+			require.Eventually(t, func() bool {
+				outbound.sessMu.Lock()
+				defer outbound.sessMu.Unlock()
+				return outbound.opening == nil
+			}, 2*time.Second, 10*time.Millisecond, "the opening outlived Close")
+		})
 	}
-	// Past the TCP dial, which a cancelled context stops: the client is in
-	// the handshake, which only closing the socket can.
-	time.Sleep(100 * time.Millisecond)
-	require.NoError(t, outbound.Close())
-	select {
-	case err := <-dialed:
-		require.ErrorIs(t, err, net.ErrClosed)
-	case <-time.After(2 * time.Second):
-		t.Fatal("the dial kept waiting for the opening after Close")
-	}
-	// The opening itself stops too, mid-handshake, rather than holding its
-	// socket until o.timeout.
-	require.Eventually(t, func() bool {
-		outbound.sessMu.Lock()
-		defer outbound.sessMu.Unlock()
-		return outbound.opening == nil
-	}, 2*time.Second, 10*time.Millisecond, "the opening outlived Close")
 }
 
 // A dial whose context has already ended starts no opening, which would
