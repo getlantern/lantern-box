@@ -20,6 +20,7 @@ trap cleanup EXIT
 # the instance is pending for one poll after create (and refuses SSH until a poll
 # has seen it running) and stopping for one after stop-instance, and every snapshot is pending for its first poll. The trust
 # upload fails unless prepare-trust.sh (`sudo sh -s`) ran first.
+# Instance and key-pair names share one name space per region, as in Lightsail.
 # Knobs: FAKE_CREATE_FAIL=1 fails create-instances; FAKE_SSH_HANG=1 hangs the
 # provision.sh ssh call and FAKE_SSH_PROBE_HANG=1 every SSH readiness probe; FAKE_PROVISION_FAIL=1 fails the
 # provision.sh ssh call; FAKE_COPY_FAIL=<region> fails copy-snapshot there;
@@ -50,6 +51,15 @@ for ((i = 0; i < ${#args[@]}; i++)); do
         { echo "InvalidInputException: bad name ${args[$((i + 1))]}" >&2; exit 254; } ;;
   esac
 done
+arg() { local j; for ((j = 0; j < ${#args[@]}; j++)); do [ "${args[$j]}" = "$1" ] && echo "${args[$((j + 1))]}"; done; }
+# claim <region> <name>: Lightsail names are unique across resource types in a region.
+claim() {
+  if grep -qxF -- "$2" "$d/names-$1" 2>/dev/null; then
+    echo "InvalidInputException: Some names are already in use: $2" >&2
+    exit 254
+  fi
+  echo "$2" >>"$d/names-$1"
+}
 case "$cmd" in
   get-instance)
     if [[ "$*" == *publicIpAddress* ]]; then echo 203.0.113.5
@@ -57,9 +67,13 @@ case "$cmd" in
     elif [ -f "$d/stopping" ]; then echo stopping; mv "$d/stopping" "$d/stopped"
     elif [ -f "$d/boot-polled" ]; then echo running; touch "$d/booted"
     else echo pending; touch "$d/boot-polled"; fi ;;
-  create-instances) [ -z "${FAKE_CREATE_FAIL:-}" ] || { echo "ServiceException" >&2; exit 254; } ;;
+  create-instances)
+    [ -z "${FAKE_CREATE_FAIL:-}" ] || { echo "ServiceException" >&2; exit 254; }
+    claim "$region" "$(arg --instance-names)" ;;
   stop-instance) touch "$d/stopping" ;;
-  import-key-pair) [[ "$*" == *"--public-key-base64 ssh-rsa "* ]] || { echo "InvalidInputException: key type" >&2; exit 254; } ;;
+  import-key-pair)
+    [[ "$*" == *"--public-key-base64 ssh-rsa "* ]] || { echo "InvalidInputException: key type" >&2; exit 254; }
+    claim "$region" "$(arg --key-pair-name)" ;;
   create-instance-snapshot) [ -f "$d/stopped" ] || { echo "InvalidInputException: instance is not stopped" >&2; exit 254; } ;;
   delete-instance-snapshot)
     [[ -n "${FAKE_GONE:-}" && "$*" == *"--instance-snapshot-name $FAKE_GONE"* ]] &&
@@ -137,6 +151,7 @@ has "$CALLS" "copy-snapshot --region ap-southeast-1 --source-region eu-central-1
 lacks "$CALLS" "copy-snapshot --region eu-central-1"; expect "no copy into the build region" $? "$CALLS"
 has "$CALLS" "delete-instance --region eu-central-1 --instance-name build-lantern-box-1-2-3-"; expect "deletes the build instance" $? "$CALLS"
 has "$CALLS" "delete-key-pair --region eu-central-1 --key-pair-name build-lantern-box-1-2-3-"; expect "deletes the key pair" $? "$CALLS"
+grep -qE -- "--key-pair-name build-lantern-box-1-2-3-[0-9]+-[0-9a-f]+-key" <<<"$CALLS"; expect "the key pair is named apart from the instance" $? "$CALLS"
 has "$CALLS" "--instance-snapshot-name lantern-box-1-2-3-"; expect "snapshot named lantern-box-<version with - for .>-<time>" $? "$CALLS"
 has "$SUMMARY" "ap-southeast-1: available"; expect "summary lists regions" $? "$SUMMARY"
 has "$SENT" "blocked-roots.sha256"; expect "uploads the trust bundle" $? "(ssh input)"

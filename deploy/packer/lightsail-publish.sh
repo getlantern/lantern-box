@@ -170,7 +170,10 @@ build() {
   # Lightsail names allow only letters, digits, _ and -, so 1.2.3 becomes 1-2-3.
   name="${SNAPSHOT_PREFIX}${VERSION//[^A-Za-z0-9_-]/-}-$(date -u +%Y%m%d%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
   build="build-${name}"
-  [ "${#build}" -le 255 ] || die "VERSION is too long: Lightsail names are at most 255 characters"
+  # Lightsail names are unique across resource types in a region, so the key
+  # pair can't share the instance's name.
+  local keypair="${build}-key"
+  [ "${#keypair}" -le 255 ] || die "VERSION is too long: Lightsail names are at most 255 characters"
   BUILD_END=$(($(date +%s) + BUILD_SECS))
   WORKDIR=$(mktemp -d)
   KEY="${WORKDIR}/key"
@@ -180,13 +183,13 @@ build() {
 
   log "building ${name} in ${BUILD_REGION} (${BLUEPRINT}, ${BUNDLE})"
   # Lightsail imports RSA keys only.
-  ssh-keygen -q -t rsa -b 4096 -N '' -C "$build" -f "$KEY"
-  ls_aws import-key-pair --region "$BUILD_REGION" --key-pair-name "$build" \
+  ssh-keygen -q -t rsa -b 4096 -N '' -C "$keypair" -f "$KEY"
+  ls_aws import-key-pair --region "$BUILD_REGION" --key-pair-name "$keypair" \
     --public-key-base64 "$(cat "${KEY}.pub")" >/dev/null
-  KEYPAIR="$build"
+  KEYPAIR="$keypair"
   ls_aws create-instances --region "$BUILD_REGION" --instance-names "$build" \
     --availability-zone "${BUILD_REGION}a" --blueprint-id "$BLUEPRINT" --bundle-id "$BUNDLE" \
-    --key-pair-name "$build" --tags key=managed-by,value=lantern-box-image-build >/dev/null
+    --key-pair-name "$keypair" --tags key=managed-by,value=lantern-box-image-build >/dev/null
   INSTANCE="$build"
 
   wait_for "$BOOT_SECS" "build instance to run" is_running
