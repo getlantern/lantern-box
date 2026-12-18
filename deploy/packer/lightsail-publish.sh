@@ -144,6 +144,7 @@ build() {
   # Lightsail names allow only letters, digits, _ and -, so 1.2.3 becomes 1-2-3.
   name="${SNAPSHOT_PREFIX}${VERSION//[^A-Za-z0-9_-]/-}-$(date -u +%Y%m%d%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
   build="build-${name}"
+  [ "${#build}" -le 255 ] || die "VERSION is too long: Lightsail names are at most 255 characters"
   WORKDIR=$(mktemp -d)
   KEY="${WORKDIR}/key"
   # Cleanup only touches what this run created: INSTANCE and KEYPAIR are set

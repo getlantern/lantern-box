@@ -91,7 +91,7 @@ run() {
   dir=$(make_fakes)
   TMP_DIRS+=("$dir")
   export FAKE_DIR="$dir"
-  OUT=$(PATH="$dir:$PATH" POLL_SECS=0 SNAPSHOT_POLLS=3 COPY_SECS=1 GITHUB_STEP_SUMMARY="$dir/summary" "$@" 2>&1)
+  OUT=$(PATH="$dir:$PATH" POLL_SECS=0 SNAPSHOT_POLLS=3 COPY_SECS=${COPY_SECS:-10} GITHUB_STEP_SUMMARY="$dir/summary" "$@" 2>&1)
   RC=$?
   CALLS=$(cat "$dir/calls" 2>/dev/null)
   SUMMARY=$(cat "$dir/summary" 2>/dev/null)
@@ -103,6 +103,9 @@ expect() { # expect <name> <condition-result> <detail>
 }
 has() { grep -qF -- "$2" <<<"$1"; }
 lacks() { ! grep -qF -- "$2" <<<"$1"; }
+count() { grep -cF -- "$2" <<<"$1"; }
+polled_once() { [ "$(count "$1" "$2")" -eq 1 ]; }
+polled_more() { [ "$(count "$1" "$2")" -gt 2 ]; }
 failed() { if [ "$RC" -ne 0 ]; then echo 0; else echo 1; fi; }
 before() { # before <haystack> <first> <second>: first appears on an earlier line
   local a b
@@ -150,15 +153,19 @@ lacks "$CALLS" "delete-instance"; expect "deletes no instance it did not create"
 # 2c. A source snapshot Lightsail fails stops the build without copying.
 run env FAKE_SNAP_ERROR=eu-central-1 VERSION=1.2.3 REGIONS=eu-central-1,ap-northeast-1 bash "$PUBLISH" build
 expect "failed source snapshot fails the build" "$(failed)" "rc=$RC"
+has "$OUT" "failed in eu-central-1"; expect "names the failed source snapshot" $? "$OUT"
+polled_once "$CALLS" "get-instance-snapshot --region eu-central-1"; expect "a failed source snapshot is not polled again" $? "$CALLS"
 lacks "$CALLS" "copy-snapshot"; expect "no copies of a failed snapshot" $? "$CALLS"
 
 # 3. A failed copy and a copy that never lands fail the run and are named.
-run env FAKE_COPY_FAIL=ap-northeast-1 FAKE_NEVER_AVAILABLE=ap-southeast-1 FAKE_SNAP_ERROR=eu-west-1 VERSION=1.2.3 \
+COPY_SECS=3 run env FAKE_COPY_FAIL=ap-northeast-1 FAKE_NEVER_AVAILABLE=ap-southeast-1 FAKE_SNAP_ERROR=eu-west-1 VERSION=1.2.3 \
   REGIONS=eu-central-1,ap-northeast-1,ap-southeast-1,eu-west-1,eu-west-2 bash "$PUBLISH" build
 expect "copy failures fail the build" "$(failed)" "rc=$RC"
 has "$SUMMARY" "ap-northeast-1: FAILED"; expect "failed copy named" $? "$SUMMARY"
 has "$SUMMARY" "ap-southeast-1: FAILED"; expect "stuck copy named" $? "$SUMMARY"
 has "$SUMMARY" "eu-west-1: FAILED"; expect "failed copy state named" $? "$SUMMARY"
+polled_once "$CALLS" "get-instance-snapshot --region eu-west-1"; expect "a failed copy is not polled again" $? "$CALLS"
+polled_more "$CALLS" "get-instance-snapshot --region ap-southeast-1"; expect "a pending copy keeps being polled" $? "$CALLS"
 has "$SUMMARY" "eu-west-2: available"; expect "other regions still land" $? "$SUMMARY"
 has "$CALLS" "delete-instance --region eu-central-1"; expect "cleans up after copy failures" $? "$CALLS"
 has "$CALLS" "delete-key-pair --region eu-central-1"; expect "deletes the key after copy failures" $? "$CALLS"
@@ -192,7 +199,10 @@ has "$CALLS" "--key-pair-name build-lantern-box-oldkey"; expect "deletes a stale
 lacks "$CALLS" "--key-pair-name build-lantern-box-newkey"; expect "keeps a running build's key pair" $? "$CALLS"
 lacks "$CALLS" "--key-pair-name someone-else"; expect "never touches other key pairs" $? "$CALLS"
 
-# 5. Missing inputs fail fast.
+# 5. Bad inputs fail fast.
+run env VERSION="$(printf 'v%.0s' {1..220})" REGIONS=eu-central-1 bash "$PUBLISH" build
+expect "an over-long VERSION is rejected" "$(failed)" "rc=$RC"
+lacks "$CALLS" "import-key-pair"; expect "before any AWS call" $? "$CALLS"
 run env REGIONS=eu-central-1 bash "$PUBLISH" build
 expect "VERSION required" "$(failed)" "rc=$RC"
 run env VERSION=1 bash "$PUBLISH" build
