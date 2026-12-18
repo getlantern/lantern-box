@@ -3,6 +3,8 @@ package glamour
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -79,4 +81,69 @@ func TestStateDirDotDotUnresolved(t *testing.T) {
 	require.Equal(t, filepath.Join(real, "cache"), stateDirID(p))
 	require.True(t, id.resolve())
 	require.Equal(t, filepath.Join(real, "cache"), id.dir)
+}
+
+func isWinSep(c uint8) bool { return c == '\\' || c == '/' }
+
+// tidyAfter and splitAfter keep a volume and its root, written as on
+// Windows, and the Unix root; the Windows forms run here through the
+// helpers, and through tidySeps and splitRaw on Windows.
+func TestPathHelpersKeepVolumeAndRoot(t *testing.T) {
+	win := []struct {
+		in, tidy, dir, base string
+	}{
+		{`C:\`, `C:\`, `C:\`, ``},
+		{`C:\\`, `C:\`, `C:\`, ``},
+		{`C:\state\`, `C:\state`, `C:\`, `state`},
+		{`C:\a\\b\`, `C:\a\b`, `C:\a`, `b`},
+		{`C:`, `C:`, `C:`, ``},
+		{`C:state`, `C:state`, `C:`, `state`},
+		{`\\server\share\state`, `\\server\share\state`, `\\server\share\`, `state`},
+		{`\\server\share\a\\..\\state\`, `\\server\share\a\..\state`, `\\server\share\a\..`, `state`},
+		{`\\server\share\`, `\\server\share\`, `\\server\share\`, ``},
+		{`C:/a//b/`, `C:\a\b`, `C:\a`, `b`},
+	}
+	vol := func(p string) int {
+		if len(p) >= 2 && p[1] == ':' {
+			return 2
+		}
+		if strings.HasPrefix(p, `\\`) {
+			n, k := 0, 2
+			for ; k < len(p); k++ {
+				if p[k] == '\\' {
+					if n++; n == 2 {
+						break
+					}
+				}
+			}
+			return k
+		}
+		return 0
+	}
+	for _, c := range win {
+		tidy := tidyAfter(c.in, vol(c.in), isWinSep, '\\')
+		require.Equal(t, c.tidy, tidy, c.in)
+		dir, base := splitAfter(tidy, vol(tidy), isWinSep)
+		require.Equal(t, [2]string{c.dir, c.base}, [2]string{dir, base}, c.in)
+		if runtime.GOOS == "windows" {
+			require.Equal(t, c.tidy, tidySeps(c.in), c.in)
+			dir, base := splitRaw(tidySeps(c.in))
+			require.Equal(t, [2]string{c.dir, c.base}, [2]string{dir, base}, c.in)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	for _, c := range []struct{ in, tidy, dir, base string }{
+		{`/`, `/`, `/`, ``},
+		{`//`, `/`, `/`, ``},
+		{`///x//`, `/x`, `/`, `x`},
+		{`/a//../b/`, `/a/../b`, `/a/..`, `b`},
+		{`rel//x`, `rel/x`, `rel`, `x`},
+		{`rel`, `rel`, ``, `rel`},
+	} {
+		require.Equal(t, c.tidy, tidySeps(c.in), c.in)
+		dir, base := splitRaw(c.tidy)
+		require.Equal(t, [2]string{c.dir, c.base}, [2]string{dir, base}, c.in)
+	}
 }

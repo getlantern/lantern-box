@@ -52,6 +52,9 @@ var dialNet = func(ctx context.Context, network, addr string) (net.Conn, error) 
 // detour check that ends after post-start.
 var testDetourChecked func(tag string, err error)
 
+// testBeforeDetourCheck, if set, runs before an inbound's detour check.
+var testBeforeDetourCheck func(tag string)
+
 // testBeforeHandoff, if set, runs between a served stream's handshake and
 // its handoff to the router.
 var testBeforeHandoff func()
@@ -70,9 +73,11 @@ type Inbound struct {
 	masq     glamour.StreamMasquerade
 	cfg      glamour.StreamServerConfig
 	id       serverID
-	// detourBad is set when the detour check, run after creation, fails:
-	// every connection is then spliced.
-	detourBad atomic.Bool
+	// detour is the detour check's state: detourPending until post-start's
+	// check ends, then detourOK or detourBad. Only with detourOK is a
+	// connection served; otherwise it is spliced. The listener opens in
+	// Start, before post-start, so this covers a box's start too.
+	detour atomic.Int32
 
 	// srv is the stream server, nil until NewStreamServer succeeds and
 	// after Close. Handlers read it without waiting on mu, which
@@ -295,27 +300,49 @@ func (i *Inbound) releaseLocked() error {
 	return err
 }
 
+const (
+	detourPending int32 = iota
+	detourOK
+	detourBad
+)
+
+// settleDetour records the detour check's result.
+func (i *Inbound) settleDetour(err error) {
+	if err != nil {
+		i.detour.Store(detourBad)
+		return
+	}
+	i.detour.Store(detourOK)
+}
+
 // postStart checks the detour. During a box's start, the inbound manager
 // answers at once, and a bad detour fails the start. An inbound created
 // into a running box starts under the manager's lock, so the check can
 // only finish after: then a bad detour is logged, and every connection
-// spliced.
+// spliced. Until the check ends, every connection is spliced.
 func (i *Inbound) postStart() error {
 	m := service.FromContext[adapter.InboundManager](i.ctx)
 	if m == nil {
+		i.settleDetour(nil)
 		return nil
 	}
 	done := make(chan error, 1)
-	go func() { done <- i.checkDetour(m) }()
+	go func() {
+		if testBeforeDetourCheck != nil {
+			testBeforeDetourCheck(i.Tag())
+		}
+		done <- i.checkDetour(m)
+	}()
 	select {
 	case err := <-done:
+		i.settleDetour(err)
 		return err
 	case <-time.After(detourWait):
 	}
 	go func() {
 		err := <-done
+		i.settleDetour(err)
 		if err != nil {
-			i.detourBad.Store(true)
 			i.logger.Error(err, "; every connection goes to the masquerade")
 		}
 		if testDetourChecked != nil {
@@ -458,7 +485,7 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	}
 	defer i.untrack(conn)
 	srv := i.srv.Load()
-	if srv == nil || i.detourBad.Load() {
+	if srv == nil || i.detour.Load() != detourOK {
 		err := i.masq.Splice(conn, nil)
 		conn.Close()
 		i.logger.DebugContext(ctx, "glamour inbound: spliced ", metadata.Source, " with no stream server: ", err)

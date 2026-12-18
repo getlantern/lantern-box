@@ -33,3 +33,10 @@ func SetDetourChecked(f func(tag string, err error)) func() {
 	testDetourChecked = f
 	return func() { testDetourChecked = nil }
 }
+
+// SetBeforeDetourCheck sets a func run before each inbound's detour check,
+// and returns a func that clears it.
+func SetBeforeDetourCheck(f func(tag string)) func() {
+	testBeforeDetourCheck = f
+	return func() { testBeforeDetourCheck = nil }
+}

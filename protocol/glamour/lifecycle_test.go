@@ -57,6 +57,7 @@ func TestHandoffAfterClose(t *testing.T) {
 	require.NoError(t, err)
 	i := ib.(*Inbound)
 	require.NoError(t, i.Start(adapter.StartStateStart))
+	require.NoError(t, i.Start(adapter.StartStatePostStart))
 	t.Cleanup(func() { i.Close() })
 	testBeforeHandoff = func() { i.Close() }
 	t.Cleanup(func() { testBeforeHandoff = nil })
@@ -111,6 +112,7 @@ func TestCloseEndsHalfClosedSplice(t *testing.T) {
 	require.NoError(t, err)
 	i := ib.(*Inbound)
 	require.NoError(t, i.Start(adapter.StartStateStart))
+	require.NoError(t, i.Start(adapter.StartStatePostStart))
 	t.Cleanup(func() { i.Close() })
 
 	pl, err := net.Listen("tcp", "127.0.0.1:0")
@@ -182,6 +184,7 @@ func TestDialAfterClose(t *testing.T) {
 	require.NoError(t, err)
 	i := ib.(*Inbound)
 	require.NoError(t, i.Start(adapter.StartStateStart))
+	require.NoError(t, i.Start(adapter.StartStatePostStart))
 	t.Cleanup(func() { i.Close() })
 
 	pl, err := net.Listen("tcp", "127.0.0.1:0")

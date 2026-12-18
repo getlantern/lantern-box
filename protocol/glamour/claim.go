@@ -63,6 +63,14 @@ func rawAbs(p string) string {
 	if filepath.IsAbs(p) {
 		return p
 	}
+	if filepath.VolumeName(p) != "" {
+		// Relative to a drive's own working directory (Windows "C:x"):
+		// only Abs knows it, at the cost of cleaning.
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+		return p
+	}
 	wd, err := os.Getwd()
 	if err != nil {
 		return p
@@ -71,28 +79,50 @@ func rawAbs(p string) string {
 }
 
 // tidySeps collapses repeated separators and trims trailing ones, keeping
-// the root and every ".." where it is, so Lstat and Readlink see a link
-// written "link/" or "a//link" as the link itself.
+// the volume (a drive or UNC share on Windows), the root and every ".."
+// where it is, so Lstat and Readlink see a link written "link/" or
+// "a//link" as the link itself.
 func tidySeps(p string) string {
-	sep := string(filepath.Separator)
-	for strings.Contains(p, sep+sep) {
-		p = strings.ReplaceAll(p, sep+sep, sep)
+	return tidyAfter(p, len(filepath.VolumeName(p)), os.IsPathSeparator, filepath.Separator)
+}
+
+// tidyAfter is tidySeps for a path whose volume is its first vol bytes,
+// with isSep telling separators and sep the one to write.
+func tidyAfter(p string, vol int, isSep func(uint8) bool, sep byte) string {
+	var b strings.Builder
+	b.WriteString(p[:vol])
+	rest := p[vol:]
+	if rest != "" && isSep(rest[0]) {
+		b.WriteByte(sep) // the root
 	}
-	if t := strings.TrimRight(p, sep); t != "" {
-		return t
+	first := true
+	for _, part := range strings.FieldsFunc(rest, func(r rune) bool { return r < 0x80 && isSep(uint8(r)) }) {
+		if !first {
+			b.WriteByte(sep)
+		}
+		b.WriteString(part)
+		first = false
 	}
-	return p
+	return b.String()
 }
 
 // splitRaw splits the tidy path p at its last separator without cleaning
-// it.
+// it, keeping the volume and root with the directory.
 func splitRaw(p string) (dir, base string) {
-	k := strings.LastIndexByte(p, filepath.Separator)
-	if k < 0 {
-		return "", p
+	return splitAfter(p, len(filepath.VolumeName(p)), os.IsPathSeparator)
+}
+
+// splitAfter is splitRaw for a path whose volume is its first vol bytes.
+func splitAfter(p string, vol int, isSep func(uint8) bool) (dir, base string) {
+	k := len(p) - 1
+	for k >= vol && !isSep(p[k]) {
+		k--
 	}
-	if k == 0 {
-		return string(filepath.Separator), p[1:]
+	switch {
+	case k < vol:
+		return p[:vol], p[vol:] // no separator: "" or a drive-relative volume
+	case k == vol:
+		return p[:vol+1], p[vol+1:] // the root
 	}
 	return p[:k], p[k+1:]
 }

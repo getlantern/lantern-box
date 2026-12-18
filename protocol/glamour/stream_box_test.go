@@ -446,7 +446,19 @@ func TestLiveCreate(t *testing.T) {
 
 	good := glamourInbound{tag: "good", dir: t.TempDir(), upstream: n.addr, port: freePort(t)}
 	seedState(t, good.dir)
+	// Hold the good inbound's check pending: a client meanwhile is
+	// spliced, not served.
+	hold := make(chan struct{})
+	t.Cleanup(lglamour.SetBeforeDetourCheck(func(tag string) {
+		if tag == "good" {
+			<-hold
+		}
+	}))
 	create(good)
+	_, sent, err := getVia(t, good.port, target)
+	require.Error(t, err, "served before the detour check")
+	require.Equal(t, sent, n.wait(t), "spliced from the first byte")
+	close(hold)
 	require.NoError(t, waitChecked("good"))
 	body, _, err := getVia(t, good.port, target)
 	require.NoError(t, err)
@@ -458,7 +470,7 @@ func TestLiveCreate(t *testing.T) {
 	seedStateKey(t, bad.dir, otherKey)
 	create(bad)
 	require.ErrorContains(t, waitChecked("bad"), "no such inbound")
-	_, sent, err := getViaKey(t, bad.port, target, otherKey)
+	_, sent, err = getViaKey(t, bad.port, target, otherKey)
 	require.Error(t, err)
 	require.Equal(t, sent, n.wait(t), "spliced from the first byte")
 }
