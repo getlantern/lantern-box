@@ -21,9 +21,9 @@ on:
         required: false
         type: string
       builders:
-        description: "Comma-separated builders (linode,oracle-oci,alicloud-ecs,gcore,tencentcloud-cvm)"
+        description: "Comma-separated builders (linode,oracle-oci,alicloud-ecs,gcore,tencentcloud-cvm,lightsail)"
         required: false
-        default: "linode,oracle-oci,alicloud-ecs,gcore"
+        default: "linode,oracle-oci,alicloud-ecs,gcore,lightsail"
         type: string
       # NOT prefilled: a default here would be a second copy of the list that
       # push-triggered runs never use, and the two silently drifted apart once already.
@@ -34,6 +34,12 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # Every region lantern-cloud launches Lightsail boxes in; the first is the build
+  # region. A region missing here gets no snapshot, and lantern-cloud falls back to
+  # the stock blueprint there.
+  LIGHTSAIL_REGIONS: eu-central-1,eu-north-1,eu-west-1,eu-west-2,eu-west-3,ap-northeast-1,ap-northeast-2,ap-southeast-1
 
 jobs:
   # Determine version and which builders to run
@@ -97,11 +103,11 @@ jobs:
           INPUT_BUILDERS: ${{ github.event.inputs.builders }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
-            builders="linode,oracle-oci,alicloud-ecs,gcore"
+            builders="linode,oracle-oci,alicloud-ecs,gcore,lightsail"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_BUILDERS" ]; then
             builders="$INPUT_BUILDERS"
           else
-            builders="linode,oracle-oci,alicloud-ecs,gcore"
+            builders="linode,oracle-oci,alicloud-ecs,gcore,lightsail"
           fi
           # Validate that we have at least one builder
           if [ -z "$builders" ]; then
@@ -187,7 +193,7 @@ jobs:
     needs: prepare
     steps:
       - name: Checkout
-        if: contains(needs.prepare.outputs.matrix, 'oracle-oci') || contains(needs.prepare.outputs.matrix, 'alicloud-ecs')
+        if: contains(needs.prepare.outputs.matrix, 'oracle-oci') || contains(needs.prepare.outputs.matrix, 'alicloud-ecs') || contains(needs.prepare.outputs.matrix, 'lightsail')
         uses: actions/checkout@v6
 
       - name: Prune old Linode images
@@ -230,6 +236,15 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Prune old Lightsail snapshots
+        if: contains(needs.prepare.outputs.matrix, 'lightsail')
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.LIGHTSAIL_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.LIGHTSAIL_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: eu-central-1
+          REGIONS: ${{ env.LIGHTSAIL_REGIONS }}
+        run: bash deploy/packer/lightsail-publish.sh prune
 
       - name: Prune old gcore images
         if: contains(needs.prepare.outputs.matrix, 'gcore')
@@ -398,13 +413,14 @@ jobs:
     # in parallel — usually ~7min but a slow mirror can push past 45min.
     # gcore's is computed in prepare, since GitHub expressions cannot do arithmetic. 60min
     # was not enough for even one region, and being killed mid-import strands gcore tasks.
-    timeout-minutes: ${{ matrix.builder == 'tencentcloud-cvm' && 120 || (matrix.builder == 'alicloud-ecs' && 150 || (matrix.builder == 'gcore' && fromJSON(needs.prepare.outputs.gcore_timeout || '90') || 60)) }}
+    timeout-minutes: ${{ matrix.builder == 'tencentcloud-cvm' && 120 || (matrix.builder == 'alicloud-ecs' && 150 || (matrix.builder == 'gcore' && fromJSON(needs.prepare.outputs.gcore_timeout || '90') || (matrix.builder == 'lightsail' && 120 || 60))) }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
       - name: Setup Packer
+        if: matrix.builder != 'lightsail'
         uses: hashicorp/setup-packer@v3
         env:
           FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -412,6 +428,7 @@ jobs:
           version: 1.11.2
 
       - name: Init Packer plugins
+        if: matrix.builder != 'lightsail'
         working-directory: deploy/packer
         env:
           PACKER_GITHUB_API_TOKEN: ${{ github.token }}
@@ -441,6 +458,10 @@ jobs:
                 joined+="${prefix}${r}"
               done
               echo "flag=$joined" >> "$GITHUB_OUTPUT"
+              ;;
+            lightsail)
+              # Built by deploy/packer/lightsail-publish.sh, not Packer.
+              echo "flag=" >> "$GITHUB_OUTPUT"
               ;;
             linode|alicloud-ecs|tencentcloud-cvm)
               echo "flag=${BUILDER}.lantern-box" >> "$GITHUB_OUTPUT"
@@ -570,7 +591,7 @@ jobs:
           packer build -var "lantern_box_version=$VERSION" -var tencent_copy_batch=1 -only=tencentcloud-cvm.lantern-box .
 
       - name: Build
-        if: matrix.builder != 'gcore' && matrix.builder != 'tencentcloud-cvm'
+        if: matrix.builder != 'gcore' && matrix.builder != 'tencentcloud-cvm' && matrix.builder != 'lightsail'
         working-directory: deploy/packer
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -851,6 +872,27 @@ jobs:
           BUCKET: ${{ steps.gstore.outputs.bucket }}
           ACCESS_KEY: ${{ steps.gstore.outputs.access_key }}
         run: bash deploy/packer/gcore-storage.sh cleanup
+
+      - name: Verify Lightsail credentials
+        if: matrix.builder == 'lightsail'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.LIGHTSAIL_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.LIGHTSAIL_AWS_SECRET_ACCESS_KEY }}
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "::error::LIGHTSAIL_AWS_ACCESS_KEY_ID and LIGHTSAIL_AWS_SECRET_ACCESS_KEY secrets are required for the lightsail builder"
+            exit 1
+          fi
+
+      - name: Build Lightsail snapshot
+        if: matrix.builder == 'lightsail'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.LIGHTSAIL_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.LIGHTSAIL_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: eu-central-1
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REGIONS: ${{ env.LIGHTSAIL_REGIONS }}
+        run: bash deploy/packer/lightsail-publish.sh build
 
       - name: Clean up OCI key
         if: always() && matrix.builder == 'oracle-oci'
