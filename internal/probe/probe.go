@@ -78,7 +78,7 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 		return 0, err
 	}
 
-	probeCtx, cancel := context.WithTimeout(lAdapter.ContextWithProbe(ctx), timeout)
+	probeCtx, cancel := context.WithTimeout(lAdapter.ContextWithUntimedDial(ctx), timeout)
 	defer cancel()
 
 	conn, err := out.DialContext(probeCtx, "tcp", destination)

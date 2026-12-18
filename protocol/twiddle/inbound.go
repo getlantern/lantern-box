@@ -175,7 +175,7 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 	// Through tconn rather than conn: under start shaping it holds a deadline
 	// back until the schedule, which sets its own on the socket, has ended.
 	tconn.SetReadDeadline(time.Time{})
-	go i.serveSession(ctx, tconn, metadata, onClose)
+	go i.serveSession(ctx, tconn, conn, metadata, onClose)
 }
 
 // openingTimeout bounds how long a connection has to send its ClientHello,
@@ -196,8 +196,11 @@ var helloRestTimeout = time.Second
 // speaks yamux, whose first byte is its version, 0. The byte read to tell
 // them apart is handed back to yamux's first read, so a yamux session costs
 // only that one-byte read, of a record that is a stream's opening.
-func (i *Inbound) serveSession(ctx context.Context, tconn buffersConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	mc := newServerMuxConn(tconn, serverIdleTimeout)
+//
+// raw is the socket under tconn, which closing the session closes if
+// twiddle's Close outlasts socketCloseGrace.
+func (i *Inbound) serveSession(ctx context.Context, tconn buffersConn, raw net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	mc := newServerMuxConn(tconn, serverIdleTimeout, raw)
 	if !i.yamuxOnly {
 		var first [1]byte
 		if _, err := io.ReadFull(mc, first[:]); err != nil {

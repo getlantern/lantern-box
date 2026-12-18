@@ -20,6 +20,8 @@ import (
 	"github.com/sagernet/sing/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	lAdapter "github.com/getlantern/lantern-box/adapter"
 )
 
 type stubOutbound struct {
@@ -380,6 +382,42 @@ func TestRun_DerivesPortFromScheme(t *testing.T) {
 			Run(context.Background(), out, tc.probeURL, time.Second)
 
 			assert.Equal(t, tc.want, out.dest)
+		})
+	}
+}
+
+// Run leaves its dial out of its timing, so it marks the dial untimed, and an
+// outbound may finish work there. Measure times its dial, so it marks only a
+// probe.
+func TestOnlyRunMarksItsDialUntimed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+	for _, tc := range []struct {
+		name    string
+		measure func(adapter.Outbound) error
+		untimed bool
+	}{
+		{"Run", func(out adapter.Outbound) error {
+			_, err := Run(context.Background(), out, srv.URL, 5*time.Second)
+			return err
+		}, true},
+		{"Measure", func(out adapter.Outbound) error {
+			_, err := Measure(context.Background(), out, srv.URL, 5*time.Second, 0)
+			return err
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var conns []*trackedConn
+			dial := dialerFor(addr, &conns)
+			var probe, untimed bool
+			out := &stubOutbound{dial: func(ctx context.Context) (net.Conn, error) {
+				probe, untimed = lAdapter.IsProbe(ctx), lAdapter.IsUntimedDial(ctx)
+				return dial(ctx)
+			}}
+			require.NoError(t, tc.measure(out))
+			assert.True(t, probe)
+			assert.Equal(t, tc.untimed, untimed)
 		})
 	}
 }

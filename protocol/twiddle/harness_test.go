@@ -696,10 +696,10 @@ func runSlowFlow(ctx context.Context, ob *Outbound, port uint16, moving func()) 
 // the egress holds a session as it would for a client between requests.
 func harnessIdleSession(ctx context.Context, ob *Outbound) error {
 	if !ob.wantTmux {
-		_, err := ob.ensureSession(ctx)
+		_, _, err := ob.ensureSession(ctx)
 		return err
 	}
-	s, err := ob.ensureTmSession(ctx)
+	s, _, err := ob.ensureTmSession(ctx)
 	if err != nil {
 		return err
 	}
