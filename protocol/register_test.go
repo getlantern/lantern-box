@@ -64,3 +64,12 @@ func TestSupportedProtocolsIncludesDNSPool(t *testing.T) {
 		t.Errorf("protocol.SupportedProtocols() does not include %q", constant.TypeDNSPool)
 	}
 }
+
+// TestSupportedProtocolsIncludesGlamour checks the glamour outbound is
+// advertised: lantern-cloud sends a glamour detour only to clients that can
+// build it, since a client rejects a config with an unknown type outright.
+func TestSupportedProtocolsIncludesGlamour(t *testing.T) {
+	if !slices.Contains(protocol.SupportedProtocols(), constant.TypeGlamour) {
+		t.Errorf("protocol.SupportedProtocols() does not include %q", constant.TypeGlamour)
+	}
+}

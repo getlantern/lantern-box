@@ -20,8 +20,8 @@ const (
 	// than going quiet.
 	UserFailureReset   UserFailureKind = "reset"
 	UserFailureUnknown UserFailureKind = "unknown"
-	// UserFailureNoResponse is a dialed connection that sent data but had no
-	// response observed before the first-response timeout.
+	// UserFailureNoResponse is a dialed connection that began writing data but
+	// had no response observed before the first-response timeout.
 	UserFailureNoResponse UserFailureKind = "no_response"
 )
 

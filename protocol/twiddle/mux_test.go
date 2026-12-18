@@ -264,19 +264,23 @@ func (s *socketConn) Close() error {
 // TestCloseClosesTheSocketAfterTheGrace: a twiddle conn whose Close waits
 // longer than socketCloseGrace, which no deadline reaches, still releases the
 // session by then, because the socket under it is closed, and not before: the
-// grace is twiddle's own to use. Both ends' mux conns do it.
+// grace is twiddle's own to use. Both ends' mux conns do it, and tmux's client
+// closer.
 func TestCloseClosesTheSocketAfterTheGrace(t *testing.T) {
 	defer func(g time.Duration) { socketCloseGrace = g }(socketCloseGrace)
 	socketCloseGrace = 200 * time.Millisecond
-	for _, side := range []string{"client", "server"} {
+	for _, side := range []string{"client", "server", "tmux client"} {
 		t.Run(side, func(t *testing.T) {
 			a, b := net.Pipe()
 			defer b.Close()
 			socket := &socketConn{Conn: a, closed: make(chan struct{})}
 			conn := &closeHeldConn{writeLog: &writeLog{Conn: a}, socketClosed: socket.closed}
-			c := newMuxConn(conn, socket)
-			if side == "server" {
+			var c io.Closer = newMuxConn(conn, socket)
+			switch side {
+			case "server":
 				c = newServerMuxConn(conn, time.Second, socket)
+			case "tmux client":
+				c = graceCloser{Conn: conn, raw: socket}
 			}
 			start := time.Now()
 			closed := make(chan struct{})

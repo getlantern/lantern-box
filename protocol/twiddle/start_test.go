@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"io"
 	mrand "math/rand/v2"
 	"net"
 	"slices"
@@ -73,10 +74,15 @@ func TestStartPlanIsPinned(t *testing.T) {
 // the credential, which is all the client's dial needs, its writes wait until
 // the test releases them, so the client's schedule cannot end before then.
 func TestProbeDialWaitsForTheStartSchedule(t *testing.T) {
+	for _, mux := range []string{"yamux", "tmux"} {
+		t.Run(mux, func(t *testing.T) { testProbeDialWaits(t, mux) })
+	}
+}
+
+func testProbeDialWaits(t *testing.T, mux string) {
 	t.Run("probe", func(t *testing.T) {
 		hold := newHeldWrites(t)
-		outbound := scheduleOutbound(t, heldModel, hold)
-		outbound.cfg.StartShaping = heldModel
+		outbound := scheduleOutbound(t, heldModel, hold, mux)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		dialed := make(chan error, 1)
@@ -105,14 +111,13 @@ func TestProbeDialWaitsForTheStartSchedule(t *testing.T) {
 		}
 		done, stop := context.WithCancel(context.Background())
 		stop()
-		if outbound.conn.WaitStart(done) != nil {
+		if tunnelConn(outbound).WaitStart(done) != nil {
 			t.Fatal("a probe's dial returned during the start schedule")
 		}
 	})
 	t.Run("traffic", func(t *testing.T) {
 		hold := newHeldWrites(t)
-		outbound := scheduleOutbound(t, heldModel, hold)
-		outbound.cfg.StartShaping = heldModel
+		outbound := scheduleOutbound(t, heldModel, hold, mux)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		stream, err := outbound.DialContext(ctx, "tcp", M.ParseSocksaddr("example.com:443"))
@@ -122,10 +127,21 @@ func TestProbeDialWaitsForTheStartSchedule(t *testing.T) {
 		defer stream.Close()
 		done, stop := context.WithCancel(context.Background())
 		stop()
-		if outbound.conn.WaitStart(done) == nil {
+		if tunnelConn(outbound).WaitStart(done) == nil {
 			t.Fatal("a dial that is not a probe waited for the start schedule")
 		}
 	})
+}
+
+// tunnelConn is the twiddle conn under the outbound's tunnel, whichever mux
+// it runs.
+func tunnelConn(o *Outbound) *tw.Conn {
+	o.sessMu.Lock()
+	defer o.sessMu.Unlock()
+	if o.tmConn != nil {
+		return o.tmConn
+	}
+	return o.conn
 }
 
 // heldModel's schedule has the server send the whole credential in its first
@@ -186,7 +202,10 @@ func (c heldConn) Write(b []byte) (int, error) {
 
 // scheduleOutbound is a schedule-mode twiddle2 outbound with a server that
 // accepts its tunnel and reads each stream's destination.
-func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites) *Outbound {
+// mux is the multiplexer both ends run. A tmux outbound starts out knowing
+// the egress speaks tmux, as it does after its first tunnel: the first tunnel
+// waits for the egress's preface, which a held schedule holds back.
+func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux string) *Outbound {
 	t.Helper()
 	cover, err := tw.CoverFor("www.cloudflare.com")
 	if err != nil {
@@ -221,6 +240,18 @@ func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites) *Outb
 			raw.Close()
 			return
 		}
+		if mux == "tmux" {
+			var preface [4]byte
+			if _, err := io.ReadFull(conn, preface[:]); err != nil {
+				conn.Close()
+				return
+			}
+			s := newTmServerSession(conn, conn, conn, tmClient{})
+			t.Cleanup(func() { s.Close() })
+			s.sendPreface()
+			s.readLoop()
+			return
+		}
 		session, err := yamux.Server(conn, muxConfig())
 		if err != nil {
 			conn.Close()
@@ -251,11 +282,16 @@ func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites) *Outb
 			CoverSNI:      cover.Host,
 			HelloPool:     testPool(t),
 			StartShaping:  "schedule",
+			Mux:           mux,
 		})
 	if err != nil {
 		t.Fatal(err)
 	}
 	outbound := created.(*Outbound)
+	outbound.cfg.StartShaping = model
+	if mux == "tmux" {
+		outbound.muxState.Store(muxTmux)
+	}
 	t.Cleanup(func() { outbound.Close() })
 	return outbound
 }

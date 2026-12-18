@@ -125,7 +125,7 @@ func TestOutboundRoutesTCPAndUDP(t *testing.T) {
 func testOutboundRoutes(t *testing.T,
 	newInbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleInboundOptions) (adapter.Inbound, error),
 	newOutbound func(context.Context, adapter.Router, log.ContextLogger, string, option.TwiddleOutboundOptions) (adapter.Outbound, error),
-	typ, mode string) {
+	typ, mode string, idle ...time.Duration) {
 	ctx := context.Background()
 	key, ticket, psk := creds(t)
 	router := &echoRouter{routed: make(chan adapter.InboundContext, 1)}
@@ -195,6 +195,9 @@ func testOutboundRoutes(t *testing.T,
 		conn, err := out.DialContext(ctx, mode, destination)
 		require.NoError(t, err)
 		defer conn.Close()
+		for _, d := range idle {
+			time.Sleep(d) // the session sits idle before carrying anything
+		}
 		require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 		for _, payload := range payloads {
 			_, err = conn.Write(payload)

@@ -1,6 +1,7 @@
 package group
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -21,6 +22,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	lAdapter "github.com/getlantern/lantern-box/adapter"
@@ -1812,4 +1814,23 @@ func (customIsTimeout) Is(target error) bool { return target == os.ErrDeadlineEx
 // A cause that reads as a deadline only through its own Is is hidden too.
 func TestHedgeMoveErrorHidesACustomIsTimeout(t *testing.T) {
 	require.NotErrorIs(t, newHedgeMoveError(customIsTimeout{}), os.ErrDeadlineExceeded)
+}
+
+func TestHedgeMarkBadLogsAFailureKind(t *testing.T) {
+	var buf bytes.Buffer
+	factory := log.NewDefaultFactory(context.Background(), log.Formatter{}, &buf, "", nil, false)
+	factory.SetLevel(log.LevelDebug)
+	require.NoError(t, factory.Start())
+	defer factory.Close()
+	mgr := &mockOutboundManager{outbounds: map[string]adapter.Outbound{
+		"first": &fakeOutbound{tag: "first"}, "then": &fakeOutbound{tag: "then"},
+	}}
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.OutboundManager](ctx, mgr)
+	out, err := NewHedge(ctx, nil, factory.Logger(), "hedge", option.HedgeOutboundOptions{First: "first", Then: "then"})
+	require.NoError(t, err)
+
+	// sing's formatter panics on a named type that isn't a Stringer.
+	out.(*Hedge).markBad(ctx, hedgeKey{site: "example.com", network: "tcp"}, lAdapter.UserFailureReset)
+	assert.Contains(t, buf.String(), "failed for example.com/tcp ("+string(lAdapter.UserFailureReset)+")")
 }

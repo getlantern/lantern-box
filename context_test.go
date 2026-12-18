@@ -14,10 +14,13 @@ import (
 	"github.com/sagernet/sing-box/option"
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/getlantern/lantern-box/constant"
 )
 
 type stubLocalDNSTransport struct{ exchanges chan struct{} }
@@ -110,4 +113,18 @@ func TestContextWithDNSTransport(t *testing.T) {
 		assert.Equal(t, "parent", ctx.Value(ctxKey{}))
 		assert.Equal(t, "*local.Transport", localTransportType(t, ctx))
 	})
+}
+
+func TestContextCanDecodeTheOutboundEvalService(t *testing.T) {
+	for name, ctx := range map[string]context.Context{
+		"Context":     Context(context.Background()),
+		"BaseContext": BaseContext(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var eval option.Service
+			err := json.UnmarshalContext(ctx, []byte(`{"type":"`+constant.TypeOutboundEval+`","tag":"eval"}`), &eval)
+			require.NoError(t, err)
+			assert.Equal(t, constant.TypeOutboundEval, eval.Type)
+		})
+	}
 }

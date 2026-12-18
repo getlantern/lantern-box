@@ -123,9 +123,18 @@ func create(configPath string, datacapURL string) (instance *box.Box, cancel con
 	// because it wraps the connection they inspect.
 	instance.Router().AppendTracker(clientCtxMgr)
 
+	var closers []func()
+	closeTrackers = func() {
+		for _, c := range closers {
+			c()
+		}
+	}
 	if lbotel.Enabled() {
 		metricsTracker := metrics.NewTracker(ctx)
 		instance.Router().AppendTracker(metricsTracker)
+		// Adds the bytes its connections counted since its last flush, before
+		// main shuts the meter provider down.
+		closers = append(closers, func() { _ = metricsTracker.Close() })
 		log.Info("Metric Tracking Enabled")
 	}
 
@@ -143,12 +152,11 @@ func create(configPath string, datacapURL string) (instance *box.Box, cancel con
 		)
 		if err != nil {
 			cancel()
+			closeTrackers()
 			return nil, nil, nil, debugOptions, fmt.Errorf("create datacap tracker: %w", err)
 		}
 		instance.Router().AppendTracker(datacapTracker)
-		closeTrackers = datacapTracker.Close
-	} else {
-		closeTrackers = func() {}
+		closers = append(closers, datacapTracker.Close)
 	}
 
 	osSignals := make(chan os.Signal, 1)

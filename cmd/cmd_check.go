@@ -6,6 +6,8 @@ import (
 
 	box "github.com/sagernet/sing-box"
 	"github.com/spf13/cobra"
+
+	"github.com/getlantern/lantern-box/protocol/glamour"
 )
 
 var checkCmd = &cobra.Command{
@@ -31,6 +33,11 @@ func init() {
 func check(configPath string) error {
 	boxCtx, options, err := readConfig(configPath)
 	if err != nil {
+		return err
+	}
+	// A bad glamour spec only disables its outbound when a box starts, so
+	// box.New below accepts it; a check refuses it.
+	if err := glamour.CheckOptions(options); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(boxCtx)

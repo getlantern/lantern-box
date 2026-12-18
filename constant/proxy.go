@@ -3,6 +3,7 @@ package constant
 const (
 	TypeAmnezia    = "amnezia"
 	TypeALGeneva   = "algeneva"
+	TypeGlamour    = "glamour"
 	TypeHysteria2X = "hysteria2x"
 	TypeMeek       = "meek"
 	TypeOutline    = "outline"
@@ -31,4 +32,10 @@ const (
 	TypeMutableSelector   = "mutableselector"
 	TypeMutableURLTest    = "mutableurltest"
 	TypeMutableAutoSelect = "mutableautoselect"
+)
+
+const (
+	// TypeOutboundEval is the service type a stored configuration names, so
+	// changing the spelling orphans every configuration using the old one.
+	TypeOutboundEval = "outbound-eval"
 )

@@ -25,6 +25,7 @@ type Conn struct {
 
 // NewConn creates a new Conn instance.
 func NewConn(conn net.Conn, attrs *attributes, tracker *MetricsTracker) net.Conn {
+	tracker.register(attrs)
 	return &Conn{
 		Conn:      conn,
 		attrs:     attrs,
@@ -96,7 +97,9 @@ func storeMax(v *atomic.Int64, x int64) {
 // closes a routed conn up to 3x on non-graceful teardown.
 func (c *Conn) Close() error {
 	if !c.closed.Swap(true) {
+		// The session's duration ends now, not after the final flush.
 		duration := time.Since(c.startTime).Milliseconds()
+		c.tracker.release(c.attrs)
 		c.tracker.Leave(duration, c.attrs)
 		c.tracker.recordGoodput(c.rxBytes.Load(), duration, c.attrs)
 		c.tracker.recordDownloadGoodput(c.txBytes.Load(), c.lastTx.Load()-c.firstTx.Load(), c.attrs)

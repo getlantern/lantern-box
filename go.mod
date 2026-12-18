@@ -4,15 +4,17 @@ go 1.26.10
 
 // replace github.com/sagernet/sing => github.com/getlantern/sing v0.7.18-lantern
 
-replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.7
+replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.8
 
 // v1.8.7 plus Config.ECHOuterServerName, which sing-box-minimal's uTLS client
 // sets for ech.outer_server_name.
 replace github.com/metacubex/utls => github.com/getlantern/utls-metacubex v1.8.7-lantern.1
 
-// v0.2.8 plus pooled shadowaead chunk buffers: upstream holds two ~64 KB
-// buffers per ss2022 connection for its whole life, even while idle.
-replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.3
+// v0.2.8 plus pooled shadowaead chunk buffers (upstream holds two ~64 KB
+// buffers per ss2022 connection for its whole life, even while idle), merged
+// with upstream's input-validation fixes and full-header checks on UDP,
+// batched ss2022 UDP replies, and a locked per-session XChaCha20 nonce reader.
+replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.6
 
 // v0.7.1 plus a server-side hysteria2 session idle timeout: clients' QUIC
 // keep-alives otherwise hold every connection open until the client exits.
@@ -34,12 +36,12 @@ replace github.com/quic-go/quic-go => github.com/getlantern/quic-go-unbounded-fo
 // x releases include them.
 replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.0-lantern.3
 
-// v0.1.0 plus getlantern/outline-sdk#5: DNS queries end when their context is
-// cancelled, a failed DNS-over-TLS handshake closes its socket, and idle
-// DNS-over-HTTPS connections close. The per-site strategy searches make many
-// resolvers, so these would otherwise hold sockets. Drop once an upstream
-// release includes them.
-replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.0-lantern.1
+// v0.1.1 plus getlantern/outline-sdk#5 and #21: DNS queries end when their
+// context is cancelled, a failed DNS-over-TLS handshake closes its socket, and
+// idle DNS-over-HTTPS connections close after 5 seconds. The per-site strategy
+// searches make many resolvers, so these would otherwise hold sockets. Drop
+// once an upstream release includes them.
+replace golang.getoutline.org/sdk => github.com/getlantern/outline-sdk v0.1.1-lantern.2
 
 // sing-box/sing-tun/tailscale need gvisor's v0.0.0-20260727.0-sing-box-mod.1
 // API (WritePacketDirect, the new udp.NewForwarder signature). That tag's first
@@ -52,11 +54,13 @@ require (
 	github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5
 	github.com/getlantern/algeneva v0.0.0-20260731172949-952f13725b7b
 	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
+	github.com/getlantern/common v1.2.1-0.20260918012933-d4772c51b208
 	github.com/getlantern/geo v0.0.0-20241129152027-2fc88c10f91e
+	github.com/getlantern/glamour v0.0.0-20261213134655-df3a592d13ad
 	github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395
 	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
 	github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e
-	github.com/getlantern/twiddle v0.0.0-20261211202717-f9af97524ae6
+	github.com/getlantern/twiddle v0.0.0-20261214202101-8089efdd8d49
 	github.com/gobwas/ws v1.4.0
 	github.com/gofrs/flock v0.13.1
 	github.com/hashicorp/golang-lru/v2 v2.0.7
@@ -72,6 +76,7 @@ require (
 	github.com/sagernet/sing v0.9.7-0.20261125120603-879f83111cc3
 	github.com/sagernet/sing-box v1.14.2
 	github.com/sagernet/sing-quic v0.7.1-0.20260924092235-6a3a24d65b99
+	github.com/sagernet/sing-shadowsocks v0.2.8
 	github.com/sagernet/sing-tun v0.9.6-0.20260924001923-ddaa4ca25e3b
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.0.10
@@ -327,7 +332,6 @@ require (
 	github.com/sagernet/sing-mux v0.3.8 // indirect
 	github.com/sagernet/sing-openconnect v0.0.0-20260810065514-53aa8058f8df // indirect
 	github.com/sagernet/sing-openvpn v0.0.0-20260729104525-103eb5fe5eb6 // indirect
-	github.com/sagernet/sing-shadowsocks v0.2.8 // indirect
 	github.com/sagernet/sing-shadowsocks2 v0.2.1 // indirect
 	github.com/sagernet/sing-shadowtls v0.2.1 // indirect
 	github.com/sagernet/sing-snell v0.0.0-20260829071736-20f2eaec77c3 // indirect
@@ -406,11 +410,13 @@ require (
 	zombiezen.com/go/sqlite v0.13.1 // indirect
 )
 
-// sing at upstream 879f831 plus UDP batching for UoT (batch writes through
-// uot and the timeout wrappers, recvmmsg reads through ExtendedPacketConn;
-// getlantern/sing lantern/uot-batch). Later sing changes the
+// sing at upstream 879f831 plus UDP batching for UoT and shadowsocks 2022
+// (batch reads and writes through uot, the session-keyed udpnat and the
+// timeout wrappers, recvmmsg/sendmmsg through ExtendedPacketConn), and a
+// udpnat that drops rather than blocks on a full session queue;
+// getlantern/sing lantern/uot-batch. Later sing changes the
 // HTTP handler API sing-box-minimal 1.14.2 uses.
-replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.7
+replace github.com/sagernet/sing => github.com/getlantern/sing v0.9.7-lantern.9
 
 // v0.1.2 plus getlantern/yamux#1: a stream's unread data sits in pooled
 // chunks freed as they drain, rather than a buffer that grew to twice the

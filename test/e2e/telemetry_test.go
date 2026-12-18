@@ -150,7 +150,8 @@ func TestTelemetryE2E(t *testing.T) {
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
-	// flush
+	// Add the bytes the metrics tracker has counted, then flush.
+	require.NoError(t, metricsTracker.Close())
 	shutdownTracer()
 	shutdownMeter()
 

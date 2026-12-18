@@ -5,6 +5,7 @@ import (
 	"net"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/getlantern/geo"
 	"github.com/sagernet/sing-box/adapter"
@@ -180,6 +181,7 @@ func TestProxyIOWithoutISPLookupHasNoASN(t *testing.T) {
 			_, _ = tracked.Read(buf)
 		}()
 		_, _ = client.Write([]byte("hello"))
+		time.Sleep(2 * flushInterval) // let the flush loop add the counts
 		synctest.Wait()
 
 		var rm metricdata.ResourceMetrics

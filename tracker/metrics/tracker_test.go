@@ -87,6 +87,7 @@ func TestTracker(t *testing.T) {
 		serverTransmit, err := serverTracked.Write(serverSentMessage)
 		assert.NoError(t, err)
 
+		time.Sleep(2 * flushInterval) // let the flush loop add the counts
 		synctest.Wait()
 
 		var rm metricdata.ResourceMetrics

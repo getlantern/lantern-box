@@ -955,12 +955,11 @@ func TestServe_WritePanicDuringStallIsAborted(t *testing.T) {
 	assert.Empty(t, rec.calls(), "a write that panics while the stall is being called is aborted, not reported as stalled")
 }
 
-// ss2022MaxChunk is the largest payload the shadowsocks 2022 inbound frames as
-// one chunk.
-const ss2022MaxChunk = 64*1024 - 1
+// maxFramedChunk is the largest payload a 16-bit chunk length can frame.
+const maxFramedChunk = 64*1024 - 1
 
-// chunkLimitedConn panics on a Write larger than limit, the way the
-// shadowsocks 2022 inbound does on a chunk past its maximum.
+// chunkLimitedConn panics on a Write larger than limit, the way an inbound that
+// frames each Write as one chunk can on a chunk past its maximum.
 type chunkLimitedConn struct {
 	net.Conn
 	limit int
@@ -977,7 +976,7 @@ func TestServe_ResponseFitsChunkLimitedInbound(t *testing.T) {
 	rec := newCallbackRecorder(t)
 	r := newTestResponder(t, rec, option.BanditProbeOutboundOptions{BodySize: defaultBodySize}, nil)
 	server, client := tcpPair(t)
-	conn := &chunkLimitedConn{Conn: server, limit: ss2022MaxChunk}
+	conn := &chunkLimitedConn{Conn: server, limit: maxFramedChunk}
 
 	resp, body, err := runProbe(t, r, conn, client, probeTarget)
 	require.NoError(t, err)

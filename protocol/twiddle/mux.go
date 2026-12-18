@@ -148,6 +148,11 @@ type muxConn struct {
 	// and yamux's receive loop is the conn's only reader.
 	extended  time.Time
 	unbounded bool
+
+	// prefix is the byte the egress read to tell yamux from tmux, handed
+	// back to yamux's first read when hasPrefix is set.
+	prefix    byte
+	hasPrefix bool
 }
 
 // newMuxConn wraps c for yamux. raw is the socket under c, for Close.
@@ -160,6 +165,11 @@ func newServerMuxConn(c buffersConn, idle time.Duration, raw net.Conn) *muxConn 
 }
 
 func (c *muxConn) Read(b []byte) (int, error) {
+	if c.hasPrefix && len(b) > 0 {
+		c.hasPrefix = false
+		b[0] = c.prefix
+		return 1, nil
+	}
 	if c.idle > 0 && !c.unbounded {
 		if now := time.Now(); now.Sub(c.extended) >= c.idle/idleSlack {
 			if err := c.Conn.SetReadDeadline(now.Add(c.idle)); err != nil {
@@ -180,11 +190,18 @@ func (c *muxConn) Close() error {
 	if c.idle > 0 {
 		_ = c.Conn.SetWriteDeadline(time.Now().Add(closeGrace))
 	}
-	if c.raw != nil {
-		t := time.AfterFunc(socketCloseGrace, func() { c.raw.Close() })
+	return closeBounded(c.Conn, c.raw)
+}
+
+// closeBounded closes c, and closes raw, the socket under it, if c's Close
+// has not returned once socketCloseGrace is up. A nil raw leaves c's Close
+// unbounded.
+func closeBounded(c io.Closer, raw net.Conn) error {
+	if raw != nil {
+		t := time.AfterFunc(socketCloseGrace, func() { raw.Close() })
 		defer t.Stop()
 	}
-	return c.Conn.Close()
+	return c.Close()
 }
 
 func (c *muxConn) Write(b []byte) (int, error) {
