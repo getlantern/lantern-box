@@ -34,6 +34,9 @@ STOP_SECS="${STOP_SECS:-600}"
 SNAPSHOT_SECS="${SNAPSHOT_SECS:-2400}"
 COPY_SECS="${COPY_SECS:-2400}"
 BUILD_SECS="${BUILD_SECS:-9600}"
+# Each SSH readiness probe gets this long, so a stalled connection can't hold
+# the boot wait past its budget.
+SSH_PROBE_SECS="${SSH_PROBE_SECS:-30}"
 BUILD_END=""
 SSH_USER="ubuntu"
 
@@ -137,7 +140,10 @@ cleanup_build() {
 
 is_running() { [ "$(instance_state "$BUILD_REGION" "$INSTANCE")" = running ]; }
 is_stopped() { [ "$(instance_state "$BUILD_REGION" "$INSTANCE")" = stopped ]; }
-ssh_ready() { remote true </dev/null 2>/dev/null; }
+ssh_ready() {
+  # shellcheck disable=SC2046
+  timeout --foreground "$SSH_PROBE_SECS" ssh $(ssh_opts) "${SSH_USER}@${IP}" true </dev/null 2>/dev/null
+}
 # snapshot_available <region> <name>: 0 when available, 1 while pending, 2 once
 # Lightsail reports it failed.
 snapshot_available() {

@@ -21,7 +21,7 @@ trap cleanup EXIT
 # has seen it running) and stopping for one after stop-instance, and every snapshot is pending for its first poll. The trust
 # upload fails unless prepare-trust.sh (`sudo sh -s`) ran first.
 # Knobs: FAKE_CREATE_FAIL=1 fails create-instances; FAKE_SSH_HANG=1 hangs the
-# provision.sh ssh call; FAKE_PROVISION_FAIL=1 fails the
+# provision.sh ssh call and FAKE_SSH_PROBE_HANG=1 every SSH readiness probe; FAKE_PROVISION_FAIL=1 fails the
 # provision.sh ssh call; FAKE_COPY_FAIL=<region> fails copy-snapshot there;
 # FAKE_COPY_DELAY=<secs> slows each copy-snapshot; FAKE_NEVER_AVAILABLE=<region> keeps that region's snapshot pending and
 # FAKE_SNAP_ERROR=<region> fails it; FAKE_SNAPS_JSON, FAKE_INSTANCES_JSON and
@@ -87,6 +87,7 @@ echo "ssh ${*: -1}" >>"$FAKE_DIR/calls"
 { echo "### ${*: -1}"; cat; } >>"$FAKE_DIR/stdin"
 [ "${*: -1}" = "sudo sh -s" ] && touch "$FAKE_DIR/trust-prepared"
 [[ "$*" == *VERSION=* && -n "${FAKE_SSH_HANG:-}" ]] && exec sleep 600
+[[ "${*: -1}" == true && -n "${FAKE_SSH_PROBE_HANG:-}" ]] && exec sleep 600
 [[ "${*: -1}" == *"tar -C /tmp/lantern-trust"* && ! -f "$FAKE_DIR/trust-prepared" ]] && exit 2
 [[ "$*" == *VERSION=* && -n "${FAKE_PROVISION_FAIL:-}" ]] && exit 1
 exit 0
@@ -189,6 +190,14 @@ run timeout 60 env FAKE_COPY_DELAY=6 BUILD_SECS=14 VERSION=1.2.3 \
 has "$CALLS" "copy-snapshot --region ap-northeast-1"; expect "submits copies before the deadline" $? "$CALLS"
 lacks "$CALLS" "copy-snapshot --region eu-west-1"; expect "submits no copy after the deadline" $? "$CALLS"
 has "$SUMMARY" "eu-west-1: FAILED"; expect "and reports it" $? "$SUMMARY"
+
+# 2e. A stalled SSH probe ends at its own cap, so the boot budget holds even
+#     with the build deadline far away.
+start=$(date +%s)
+run timeout 40 env FAKE_SSH_PROBE_HANG=1 SSH_PROBE_SECS=2 BOOT_SECS=4 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
+took=$(($(date +%s) - start))
+has "$OUT" "timed out waiting for SSH"; expect "a stalled probe fails the SSH wait" $? "$OUT"
+expect "within the boot budget" "$([ "$took" -lt 30 ] && echo 0 || echo 1)" "took ${took}s"
 
 # 2b. A failed create deletes the imported key and no instance it did not create.
 run env FAKE_CREATE_FAIL=1 VERSION=1.2.3 REGIONS=eu-central-1 bash "$PUBLISH" build
