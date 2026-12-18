@@ -1156,6 +1156,19 @@ build {
     script          = "${path.root}/tencent-cleanup.sh"
   }
 
+  # Last provisioner, for every builder: remove the temporary key Packer logged in with.
+  # Builders that inject it through instance metadata (OCI) let cloud-init copy it into
+  # root, ubuntu and opc, and nothing else removes it, so it shipped in every image.
+  # lantern-cloud's user-data appends the provisioning key at boot, so images need no
+  # authorized_keys of their own. The open SSH session is unaffected.
+  provisioner "shell" {
+    execute_command = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
+    inline = [
+      "rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys",
+      "! ls /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys 2>/dev/null",
+    ]
+  }
+
   post-processor "manifest" {
     output     = "manifest.json"
     strip_path = true
