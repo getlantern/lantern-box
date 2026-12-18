@@ -56,7 +56,7 @@ require (
 	github.com/getlantern/broflake v0.0.0-20261119185733-b6b98e268037
 	github.com/getlantern/common v1.2.1-0.20260918012933-d4772c51b208
 	github.com/getlantern/geo v0.0.0-20241129152027-2fc88c10f91e
-	github.com/getlantern/glamour v0.0.0-20261213134655-df3a592d13ad
+	github.com/getlantern/glamour v0.0.0-20261218181610-ee2c52df8092
 	github.com/getlantern/lantern-water v0.0.0-20260520145825-958775d51395
 	github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0
 	github.com/getlantern/semconv v0.0.0-20261103162524-c0c2ac0e0a3e
