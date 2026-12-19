@@ -131,7 +131,22 @@ func TestPathHelpersKeepVolumeAndRoot(t *testing.T) {
 			require.Equal(t, [2]string{c.dir, c.base}, [2]string{dir, base}, c.in)
 		}
 	}
+	// Made absolute against the working directory C:\cwd: a path rooted
+	// with no drive goes to the drive's root, and ".." stays.
+	for _, c := range []struct{ in, abs string }{
+		{`\state`, `C:\state`},
+		{`/state`, `C:/state`},
+		{`\a\..\state`, `C:\a\..\state`},
+		{`state`, `C:\cwd\state`},
+		{`..\state`, `C:\cwd\..\state`},
+	} {
+		require.Equal(t, c.abs, joinWD(c.in, `C:\cwd`, `C:`, isWinSep, '\\'), c.in)
+	}
+	require.Equal(t, `\\server\share\state`, joinWD(`\state`, `\\server\share\cwd`, `\\server\share`, isWinSep, '\\'))
 	if runtime.GOOS == "windows" {
+		wd, err := os.Getwd()
+		require.NoError(t, err)
+		require.Equal(t, filepath.VolumeName(wd)+`\state`, rawAbs(`\state`))
 		return
 	}
 	for _, c := range []struct{ in, tidy, dir, base string }{

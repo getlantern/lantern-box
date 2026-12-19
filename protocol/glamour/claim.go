@@ -75,7 +75,18 @@ func rawAbs(p string) string {
 	if err != nil {
 		return p
 	}
-	return wd + string(filepath.Separator) + p
+	return joinWD(p, wd, filepath.VolumeName(wd), os.IsPathSeparator, filepath.Separator)
+}
+
+// joinWD makes the relative path p absolute against the working directory
+// wd, whose volume is wdVol, without cleaning it. A path rooted with no
+// volume (Windows "\state") is on the working directory's volume, at its
+// root, not under wd.
+func joinWD(p, wd, wdVol string, isSep func(uint8) bool, sep byte) string {
+	if p != "" && isSep(p[0]) {
+		return wdVol + p
+	}
+	return wd + string(sep) + p
 }
 
 // tidySeps collapses repeated separators and trims trailing ones, keeping
@@ -159,7 +170,9 @@ func resolveDir(raw string, depth int) (string, error) {
 				return "", err
 			}
 			if !filepath.IsAbs(target) {
-				target = parent + string(filepath.Separator) + target
+				// Relative to the link's directory, or, rooted with no
+				// volume, to its volume's root.
+				target = joinWD(target, parent, filepath.VolumeName(parent), os.IsPathSeparator, filepath.Separator)
 			}
 			return resolveDir(strings.Join(append([]string{target}, rest...), string(filepath.Separator)), depth+1)
 		}
