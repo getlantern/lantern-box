@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,32 +81,32 @@ func TestHandoffAfterClose(t *testing.T) {
 	ib, err := NewInbound(managerCtx(), r, log.NewNOPFactory().NewLogger("h"), "h", opts)
 	require.NoError(t, err)
 	i := ib.(*Inbound)
+	t.Cleanup(func() { i.Close() })
 	require.NoError(t, i.Start(adapter.StartStateStart))
 	require.NoError(t, i.Start(adapter.StartStatePostStart))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	cli, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { cli.Close() })
+	srv, err := ln.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { srv.Close() })
+
+	// The hook goes in only once the sockets are up. On every way out its
+	// cleanup closes the sockets and the inbound, then waits for the
+	// handler before resetting it.
 	hooked := make(chan struct{}, 1)
 	testBeforeHandoff = func() {
 		hooked <- struct{}{}
 		i.Close()
 	}
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	cli, err := net.Dial("tcp", ln.Addr().String())
-	require.NoError(t, err)
-	srv, err := ln.Accept()
-	require.NoError(t, err)
 	closed := make(chan error, 1)
 	handled := make(chan struct{})
-	go func() {
-		i.NewConnection(context.Background(), srv, adapter.InboundContext{}, func(err error) { closed <- err })
-		close(handled)
-	}()
-	// On every way out: close the sockets and the inbound, and wait for the
-	// handler, before the hook is reset.
 	t.Cleanup(func() {
 		cli.Close()
 		srv.Close()
-		ln.Close()
 		i.Close()
 		select {
 		case <-handled:
@@ -114,6 +115,10 @@ func TestHandoffAfterClose(t *testing.T) {
 		}
 		testBeforeHandoff = nil
 	})
+	go func() {
+		i.NewConnection(context.Background(), srv, adapter.InboundContext{}, func(err error) { closed <- err })
+		close(handled)
+	}()
 	stream, err := prog.WrapStream(cli, glamour.Env{Key: key})
 	require.NoError(t, err)
 	go stream.(interface{ Handshake() error }).Handshake()
@@ -144,9 +149,9 @@ func TestDetourUncheckedWithoutManager(t *testing.T) {
 	ib, err := NewInbound(context.Background(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h"), "h", opts)
 	require.NoError(t, err)
 	i := ib.(*Inbound)
+	t.Cleanup(func() { i.Close() })
 	require.NoError(t, i.Start(adapter.StartStateStart))
 	require.NoError(t, i.Start(adapter.StartStatePostStart))
-	t.Cleanup(func() { i.Close() })
 	require.Equal(t, detourPending, i.detour.Load())
 
 	// Even with a stream server, nothing is served.
@@ -157,9 +162,9 @@ func TestDetourUncheckedWithoutManager(t *testing.T) {
 	}))
 	require.NoError(t, err)
 	i2 := ib2.(*Inbound)
+	t.Cleanup(func() { i2.Close() })
 	require.NoError(t, i2.Start(adapter.StartStateStart))
 	require.NoError(t, i2.Start(adapter.StartStatePostStart))
-	t.Cleanup(func() { i2.Close() })
 	require.Equal(t, detourOK, i2.detour.Load(), "with a manager, the detour checks out")
 }
 
@@ -179,8 +184,8 @@ func TestRetryIntervalCaptured(t *testing.T) {
 	ib, err := NewInbound(managerCtx(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h"), "h", opts)
 	require.NoError(t, err)
 	i := ib.(*Inbound)
-	require.NoError(t, i.Start(adapter.StartStateStart))
 	t.Cleanup(func() { i.Close() })
+	require.NoError(t, i.Start(adapter.StartStateStart))
 	require.Nil(t, i.srv.Load())
 
 	// A retry started at 20 ms keeps to it, though serverRetry says an hour.
@@ -217,9 +222,9 @@ func TestCloseEndsHalfClosedSplice(t *testing.T) {
 	ib, err := NewInbound(context.Background(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h"), "h", opts)
 	require.NoError(t, err)
 	i := ib.(*Inbound)
+	t.Cleanup(func() { i.Close() })
 	require.NoError(t, i.Start(adapter.StartStateStart))
 	require.NoError(t, i.Start(adapter.StartStatePostStart))
-	t.Cleanup(func() { i.Close() })
 
 	pl, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -278,7 +283,12 @@ func TestDialAfterClose(t *testing.T) {
 		var d net.Dialer
 		return d.DialContext(context.Background(), network, addr)
 	}
-	t.Cleanup(func() { dialNet = old })
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(func() {
+		unblock()
+		dialNet = old
+	})
 
 	loopback := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
 	opts := inboundOptions(func(o *lopt.GlamourInboundOptions) {
@@ -289,9 +299,9 @@ func TestDialAfterClose(t *testing.T) {
 	ib, err := NewInbound(context.Background(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h"), "h", opts)
 	require.NoError(t, err)
 	i := ib.(*Inbound)
+	t.Cleanup(func() { i.Close() })
 	require.NoError(t, i.Start(adapter.StartStateStart))
 	require.NoError(t, i.Start(adapter.StartStatePostStart))
-	t.Cleanup(func() { i.Close() })
 
 	pl, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -316,7 +326,7 @@ func TestDialAfterClose(t *testing.T) {
 		}
 	}
 	require.NoError(t, i.Close())
-	close(release)
+	unblock()
 
 	for range 2 {
 		select {
