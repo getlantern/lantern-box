@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -242,7 +243,10 @@ func existingAncestor(p string) (anc, rest string, ok bool) {
 // letters is the same file. That probes the volume holding the component
 // it flips, which at a mount point is the parent volume: a case-sensitive
 // volume mounted under a case-insensitive one, as on macOS, can be
-// misjudged. Not handled.
+// misjudged. Not handled. When no component up to the volume's root has
+// letters to flip, as for a directory missing right under C:\ or /, it
+// falls back to the platform's default, caseFoldDefault: case-insensitive
+// on Windows and macOS, case-sensitive elsewhere.
 func caseInsensitive(dir string, fi os.FileInfo) bool {
 	for cur := dir; ; {
 		base := filepath.Base(cur)
@@ -256,11 +260,15 @@ func caseInsensitive(dir string, fi os.FileInfo) bool {
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return false
+			return caseFoldDefault
 		}
 		cur = parent
 	}
 }
+
+// caseFoldDefault is whether a volume with nothing to probe is taken to
+// ignore case.
+var caseFoldDefault = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 
 func flipCase(s string) string {
 	return strings.Map(func(r rune) rune {

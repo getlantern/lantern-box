@@ -1,11 +1,13 @@
 package glamour
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -160,5 +162,24 @@ func TestPathHelpersKeepVolumeAndRoot(t *testing.T) {
 		require.Equal(t, c.tidy, tidySeps(c.in), c.in)
 		dir, base := splitRaw(c.tidy)
 		require.Equal(t, [2]string{c.dir, c.base}, [2]string{dir, base}, c.in)
+	}
+}
+
+// Two spellings of a directory missing right under the volume's root, where
+// no component has letters to probe, are one directory exactly when the
+// platform's default ignores case.
+func TestSameDirAtRootUsesDefault(t *testing.T) {
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	root := filepath.VolumeName(wd) + string(filepath.Separator)
+	name := fmt.Sprintf("glamour-missing-%d", time.Now().UnixNano())
+	a, b := root+"State-"+name, root+"STATE-"+strings.ToUpper(name)
+	_, err = os.Stat(a)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	old := caseFoldDefault
+	t.Cleanup(func() { caseFoldDefault = old })
+	for _, fold := range []bool{true, false} {
+		caseFoldDefault = fold
+		require.Equal(t, fold, sameDir(a, b), "default %v", fold)
 	}
 }
