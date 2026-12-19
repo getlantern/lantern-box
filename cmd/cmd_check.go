@@ -35,8 +35,9 @@ func check(configPath string) error {
 	if err != nil {
 		return err
 	}
-	// A bad glamour spec only disables its outbound when a box starts, so
-	// box.New below accepts it; a check refuses it.
+	// A bad glamour spec only disables its outbound when a box starts, and
+	// glamour inbounds that conflict fail only at Start, so box.New below
+	// accepts both; a check refuses them.
 	if err := glamour.CheckOptions(options); err != nil {
 		return err
 	}
@@ -46,6 +47,9 @@ func check(configPath string) error {
 		Options: options,
 	})
 	if err == nil {
+		// A glamour inbound's detour is checked at Start, which a check
+		// doesn't run.
+		err = glamour.CheckDetours(instance.Inbound())
 		instance.Close()
 	}
 	cancel()

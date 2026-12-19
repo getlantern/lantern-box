@@ -1,20 +1,29 @@
-// Package glamour provides the glamour outbound: a TCP dialer that shapes,
-// with a glamour spec's tls.client_hello rules, the ClientHello that the
-// outbound dialing through it writes first. It is a detour: vless, trojan,
-// anytls or any other outbound that honours `detour` dials its server
-// through it, and its TLS stack's ClientHello goes out cut into the records
-// and TCP writes the spec says, with every later byte untouched. A server
-// that reads the ClientHello from its first record alone, as samizdat's
-// before getlantern/samizdat#52 and twiddle's before getlantern/twiddle#14
-// did, takes `segment` but not `split`.
+// Package glamour provides the glamour outbound and inbound.
+//
+// The outbound is a TCP dialer that shapes, with a glamour spec's
+// tls.client_hello rules, the ClientHello that the outbound dialing through
+// it writes first. It is a detour: vless, trojan, anytls or any other
+// outbound that honours `detour` dials its server through it, and its TLS
+// stack's ClientHello goes out cut into the records and TCP writes the spec
+// says, with every later byte untouched. A server that reads the ClientHello
+// from its first record alone, as samizdat's before getlantern/samizdat#52
+// and twiddle's before getlantern/twiddle#14 did, takes `segment` but not
+// `split`. With a spec that has a stream section instead, it frames the
+// whole stream (glamour DESIGN §18), and the server is the glamour inbound.
+//
+// The inbound is that server: glamour's StreamServer on sing-box's TCP
+// listener, handing each stream it serves to the inbound named in its
+// `detour`.
 package glamour
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"github.com/getlantern/glamour"
 	"github.com/sagernet/sing-box/adapter"
@@ -41,6 +50,7 @@ type Outbound struct {
 	logger logger.ContextLogger
 	dialer N.Dialer
 	prog   *glamour.Program
+	key    []byte
 	// err is why the outbound can't shape: every dial returns it, so a bad
 	// spec takes down only the outbounds that use this one, not the box.
 	err error
@@ -57,7 +67,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		Adapter: outbound.NewAdapter(constant.TypeGlamour, tag, []string{N.NetworkTCP}, nil),
 		logger:  logger,
 	}
-	if o.prog, o.err = validate(options); o.err != nil {
+	if o.prog, o.key, o.err = validate(options); o.err != nil {
 		logger.Error("glamour outbound ", tag, " is disabled: ", o.err)
 		return o, nil
 	}
@@ -71,21 +81,41 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	return o, nil
 }
 
-// validate compiles options' spec and refuses what the outbound can't do.
-func validate(options option.GlamourOutboundOptions) (*glamour.Program, error) {
+// validate compiles options' spec, decodes its key, and refuses what the
+// outbound can't do.
+func validate(options option.GlamourOutboundOptions) (*glamour.Program, []byte, error) {
 	// A TCP Fast Open conn sends the first write in the SYN and hides its
 	// socket until then, so the outbound couldn't set TCP_NODELAY on it or
 	// tell whether it can half-close.
 	if options.TCPFastOpen {
-		return nil, errors.New("tcp_fast_open is unsupported: its conn hides the socket the outbound shapes on")
+		return nil, nil, errors.New("tcp_fast_open is unsupported: its conn hides the socket the outbound shapes on")
 	}
 	// The outbound shapes what the network sees, so it dials the network
 	// itself; through a detour, its writes would be another outbound's
 	// payload, perhaps on a TCP Fast Open conn.
 	if options.Detour != "" {
-		return nil, errors.New("detour is unsupported: the glamour outbound dials the network itself")
+		return nil, nil, errors.New("detour is unsupported: the glamour outbound dials the network itself")
 	}
-	spec := options.Spec
+	prog, err := compileSpec(options.Spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	key, err := decodeKey(options.Key)
+	if err != nil {
+		return nil, nil, err
+	}
+	switch {
+	case prog.HasStream():
+		if len(key) == 0 {
+			return nil, nil, errors.New("missing key: the spec's stream section needs one")
+		}
+	case !prog.HasTLSRules():
+		return nil, nil, errors.New("spec has no tls.client_hello rules or stream section")
+	}
+	return prog, key, nil
+}
+
+func compileSpec(spec string) (*glamour.Program, error) {
 	if spec == "" {
 		return nil, errors.New("missing spec")
 	}
@@ -93,16 +123,46 @@ func validate(options option.GlamourOutboundOptions) (*glamour.Program, error) {
 	if err != nil {
 		return nil, fmt.Errorf("compiling spec: %w", err)
 	}
-	if !prog.HasTLSRules() {
-		return nil, errors.New("spec has no tls.client_hello rules")
-	}
 	return prog, nil
 }
 
-// CheckOptions validates every glamour outbound in options and returns the
-// first that fails. A box still starts with a bad one, with that outbound
-// disabled; a config check uses this to refuse it instead.
+// decodeKey decodes a base64 key. Its error never quotes the key.
+func decodeKey(s string) ([]byte, error) {
+	key, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, errors.New("key is not valid base64")
+	}
+	return key, nil
+}
+
+// CheckOptions validates every glamour outbound and inbound in options and
+// returns the first that fails. A box still starts with a bad outbound,
+// with that outbound disabled; a config check uses this to refuse it
+// instead. It also refuses two glamour inbounds with one key or one
+// state_dir, as their Start would.
 func CheckOptions(options sbOption.Options) error {
+	var (
+		ids   []serverID
+		names []string
+	)
+	for _, ib := range options.Inbounds {
+		if ib.Type != constant.TypeGlamour {
+			continue
+		}
+		o, ok := ib.Options.(*option.GlamourInboundOptions)
+		if !ok {
+			continue
+		}
+		_, key, _, err := validateInbound(*o)
+		if err != nil {
+			return fmt.Errorf("inbound %s: %w", ib.Tag, err)
+		}
+		ids = append(ids, newServerID(key, o.StateDir))
+		names = append(names, "inbound "+ib.Tag)
+	}
+	if err := checkServerIDs(ids, names); err != nil {
+		return err
+	}
 	for _, ob := range options.Outbounds {
 		if ob.Type != constant.TypeGlamour {
 			continue
@@ -111,7 +171,7 @@ func CheckOptions(options sbOption.Options) error {
 		if !ok {
 			continue
 		}
-		if _, err := validate(*o); err != nil {
+		if _, _, err := validate(*o); err != nil {
 			return fmt.Errorf("outbound %s: %w", ob.Tag, err)
 		}
 	}
@@ -119,7 +179,8 @@ func CheckOptions(options sbOption.Options) error {
 }
 
 // DialContext dials destination over TCP and returns the connection with
-// the spec's tls.client_hello rules applied to what is written first.
+// the spec's tls.client_hello rules applied to what is written first, or
+// framed by its stream section.
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if o.err != nil {
 		return nil, fmt.Errorf("glamour outbound %s: %w", o.Tag(), o.err)
@@ -134,12 +195,47 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	if err != nil {
 		return nil, err
 	}
-	shaped, err := o.prog.WrapStream(halfCloseable(conn), glamour.Env{})
+	shaped, err := o.prog.WrapStream(halfCloseable(conn), glamour.Env{Key: o.key})
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
+	if o.prog.HasStream() {
+		if err := handshake(ctx, shaped); err != nil {
+			return nil, err
+		}
+	}
 	return shaped, nil
+}
+
+// handshake runs a framed stream's handshake now, as a real initiator
+// sends its opening as soon as it connects, rather than whenever the
+// outbound dialing through this one first reads or writes: the server
+// gives an opening only classify.accept_ms to arrive. It is bounded by
+// glamour.StreamPeerTimeout and by ctx. A failure closes the connection.
+func handshake(ctx context.Context, conn net.Conn) error {
+	deadline := time.Now().Add(glamour.StreamPeerTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	// A handshake with no deadline could wait forever.
+	if err := conn.SetDeadline(deadline); err != nil {
+		conn.Close()
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+	err := conn.(interface{ Handshake() error }).Handshake()
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = conn.SetDeadline(time.Time{})
+	}
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	return nil
 }
 
 // halfCloseable gives WrapStream a conn with CloseWrite exactly when sing's
