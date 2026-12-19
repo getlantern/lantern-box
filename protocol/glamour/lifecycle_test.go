@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/json/badoption"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 	"github.com/stretchr/testify/require"
 
 	lopt "github.com/getlantern/lantern-box/option"
@@ -30,8 +32,30 @@ func (r *fakeRouter) RouteConnectionEx(context.Context, net.Conn, adapter.Inboun
 	r.routed <- struct{}{}
 }
 
+// fakeTarget is a detour target that takes injected connections.
+type fakeTarget struct{ adapter.Inbound }
+
+func (fakeTarget) NewConnection(context.Context, net.Conn, adapter.InboundContext, N.CloseHandlerFunc) {
+}
+
+// fakeManager knows one detour target, "ss-in".
+type fakeManager struct{ adapter.InboundManager }
+
+func (fakeManager) Get(tag string) (adapter.Inbound, bool) {
+	if tag == "ss-in" {
+		return fakeTarget{}, true
+	}
+	return nil, false
+}
+
+// managerCtx carries an inbound manager in which the test inbounds'
+// detour checks out.
+func managerCtx() context.Context {
+	return service.ContextWith[adapter.InboundManager](context.Background(), fakeManager{})
+}
+
 // A served stream whose connection Close has taken between the handshake
-// and the handoff isn't routed: its onClose runs instead.
+// and the handoff isn't routed: its onClose runs, with net.ErrClosed.
 func TestHandoffAfterClose(t *testing.T) {
 	prog, err := glamour.CompileJSON([]byte(testStreamSpec), glamour.CompileOptions{})
 	require.NoError(t, err)
@@ -53,36 +77,118 @@ func TestHandoffAfterClose(t *testing.T) {
 		o.Listen = &loopback
 	})
 	r := &fakeRouter{routed: make(chan struct{}, 1)}
-	ib, err := NewInbound(context.Background(), r, log.NewNOPFactory().NewLogger("h"), "h", opts)
+	ib, err := NewInbound(managerCtx(), r, log.NewNOPFactory().NewLogger("h"), "h", opts)
 	require.NoError(t, err)
 	i := ib.(*Inbound)
 	require.NoError(t, i.Start(adapter.StartStateStart))
 	require.NoError(t, i.Start(adapter.StartStatePostStart))
-	t.Cleanup(func() { i.Close() })
-	testBeforeHandoff = func() { i.Close() }
-	t.Cleanup(func() { testBeforeHandoff = nil })
+	hooked := make(chan struct{}, 1)
+	testBeforeHandoff = func() {
+		hooked <- struct{}{}
+		i.Close()
+	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
 	cli, err := net.Dial("tcp", ln.Addr().String())
 	require.NoError(t, err)
-	defer cli.Close()
 	srv, err := ln.Accept()
 	require.NoError(t, err)
 	closed := make(chan error, 1)
-	go i.NewConnection(context.Background(), srv, adapter.InboundContext{}, func(err error) { closed <- err })
+	handled := make(chan struct{})
+	go func() {
+		i.NewConnection(context.Background(), srv, adapter.InboundContext{}, func(err error) { closed <- err })
+		close(handled)
+	}()
+	// On every way out: close the sockets and the inbound, and wait for the
+	// handler, before the hook is reset.
+	t.Cleanup(func() {
+		cli.Close()
+		srv.Close()
+		ln.Close()
+		i.Close()
+		select {
+		case <-handled:
+		case <-time.After(10 * time.Second):
+			t.Error("the handler never returned")
+		}
+		testBeforeHandoff = nil
+	})
 	stream, err := prog.WrapStream(cli, glamour.Env{Key: key})
 	require.NoError(t, err)
 	go stream.(interface{ Handshake() error }).Handshake()
 
 	select {
-	case <-closed:
+	case err := <-closed:
+		require.ErrorIs(t, err, net.ErrClosed)
 	case <-r.routed:
 		t.Fatal("routed a connection Close had taken")
 	case <-time.After(10 * time.Second):
 		t.Fatal("the connection was neither routed nor closed")
 	}
+	select {
+	case <-hooked:
+	default:
+		t.Fatal("closed before the handoff hook ran")
+	}
+}
+
+// With no inbound manager in its context, an inbound can't check its
+// detour: it stays pending, and a connection is spliced, not served.
+func TestDetourUncheckedWithoutManager(t *testing.T) {
+	loopback := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+	opts := inboundOptions(func(o *lopt.GlamourInboundOptions) {
+		o.StateDir = t.TempDir()
+		o.Listen = &loopback
+	})
+	ib, err := NewInbound(context.Background(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h"), "h", opts)
+	require.NoError(t, err)
+	i := ib.(*Inbound)
+	require.NoError(t, i.Start(adapter.StartStateStart))
+	require.NoError(t, i.Start(adapter.StartStatePostStart))
+	t.Cleanup(func() { i.Close() })
+	require.Equal(t, detourPending, i.detour.Load())
+
+	// Even with a stream server, nothing is served.
+	ib2, err := NewInbound(managerCtx(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h2"), "h2", inboundOptions(func(o *lopt.GlamourInboundOptions) {
+		o.StateDir = t.TempDir()
+		o.Listen = &loopback
+		o.Key = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	}))
+	require.NoError(t, err)
+	i2 := ib2.(*Inbound)
+	require.NoError(t, i2.Start(adapter.StartStateStart))
+	require.NoError(t, i2.Start(adapter.StartStatePostStart))
+	t.Cleanup(func() { i2.Close() })
+	require.Equal(t, detourOK, i2.detour.Load(), "with a manager, the detour checks out")
+}
+
+// The retry's interval is read as it is started, by its caller, not by its
+// goroutine later, so changing serverRetry meanwhile, as a test's cleanup
+// does, neither races it nor changes it.
+func TestRetryIntervalCaptured(t *testing.T) {
+	old := serverRetry
+	serverRetry = time.Hour
+	t.Cleanup(func() { serverRetry = old })
+	parent := t.TempDir()
+	loopback := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+	opts := inboundOptions(func(o *lopt.GlamourInboundOptions) {
+		o.StateDir = parent + "/missing/../state" // unresolved: no server yet
+		o.Listen = &loopback
+	})
+	ib, err := NewInbound(managerCtx(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h"), "h", opts)
+	require.NoError(t, err)
+	i := ib.(*Inbound)
+	require.NoError(t, i.Start(adapter.StartStateStart))
+	t.Cleanup(func() { i.Close() })
+	require.Nil(t, i.srv.Load())
+
+	// A retry started at 20 ms keeps to it, though serverRetry says an hour.
+	require.NoError(t, os.Mkdir(parent+"/missing", 0o700))
+	stop := make(chan struct{})
+	defer close(stop)
+	go i.retryServer(stop, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return i.srv.Load() != nil }, 5*time.Second, 10*time.Millisecond)
 }
 
 // Close ends a splice whose peer has half-closed, which leaves the relay

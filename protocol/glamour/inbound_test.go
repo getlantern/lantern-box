@@ -54,6 +54,14 @@ func TestValidateInbound(t *testing.T) {
 			o.Masquerade = lopt.GlamourMasqueradeOptions{Mode: "transparent", Upstreams: []string{"192.0.2.1:8333"}}
 		}, `for mode "dial"`},
 		{func(o *lopt.GlamourInboundOptions) { o.Masquerade.Mode = "bounce" }, "unknown mode"},
+		{func(o *lopt.GlamourInboundOptions) { o.Masquerade.Upstreams = []string{"192.0.2.1:65536"} }, "not a number in 1-65535"},
+		{func(o *lopt.GlamourInboundOptions) {
+			o.Masquerade.Upstreams = []string{"192.0.2.1:8333", "192.0.2.1:0"}
+		}, "not a number in 1-65535"},
+		{func(o *lopt.GlamourInboundOptions) { o.Masquerade.Upstreams = []string{"192.0.2.1:btc"} }, "not a number in 1-65535"},
+		{func(o *lopt.GlamourInboundOptions) {
+			o.Masquerade = lopt.GlamourMasqueradeOptions{Mode: "transparent", Upstream: "10.0.0.2:65536", Mark: 51}
+		}, "not a number in 1-65535"},
 	} {
 		_, _, _, err := validateInbound(inboundOptions(c.edit))
 		require.ErrorContains(t, err, c.want)

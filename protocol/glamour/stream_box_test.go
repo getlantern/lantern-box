@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -283,6 +284,9 @@ func TestRestartOnStateDir(t *testing.T) {
 // A stream server that can't start on an unwritable state_dir is retried,
 // and once the directory is writable, clients are served.
 func TestServerRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod doesn't restrict directories on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root writes to a read-only directory")
 	}
@@ -479,6 +483,9 @@ func TestLiveCreate(t *testing.T) {
 // be searched, neither fails the box nor its start: the inbound splices
 // and retries, and serves once the directory can be reached.
 func TestStateDirUnreadable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod doesn't restrict directories on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root searches any directory")
 	}
@@ -646,6 +653,9 @@ func TestDuplicateDirCase(t *testing.T) {
 // once the parent can be searched it resolves, through the link and "..",
 // and serves from the directory it names.
 func TestStateDirUnresolvedSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod doesn't restrict directories on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root searches any directory")
 	}

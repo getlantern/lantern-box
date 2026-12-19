@@ -7,8 +7,10 @@ import (
 )
 
 const (
+	// TestStreamSpec is a stream spec for tests, at the shortest epoch.
 	TestStreamSpec = testStreamSpec
-	TestKey        = testKey
+	// TestKey is TestStreamSpec's key, base64.
+	TestKey = testKey
 )
 
 // SetServerRetry sets how often a failed stream server is retried, and

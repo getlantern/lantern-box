@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -184,6 +185,11 @@ func newMasquerade(o option.GlamourMasqueradeOptions, dial func(ctx context.Cont
 		if o.Upstream != "" || o.Mark != 0 {
 			return nil, errors.New(`upstream and mark are for mode "transparent"; "dial" takes upstreams`)
 		}
+		for _, u := range o.Upstreams {
+			if err := checkHostPort(u); err != nil {
+				return nil, fmt.Errorf("upstream %q: %w", u, err)
+			}
+		}
 		var seed []byte
 		if o.Seed != "" {
 			var err error
@@ -196,10 +202,27 @@ func newMasquerade(o option.GlamourMasqueradeOptions, dial func(ctx context.Cont
 		if len(o.Upstreams) > 0 || o.Seed != "" {
 			return nil, errors.New(`upstreams and seed are for mode "dial"; "transparent" takes upstream and mark`)
 		}
+		if err := checkHostPort(o.Upstream); err != nil {
+			return nil, fmt.Errorf("upstream %q: %w", o.Upstream, err)
+		}
 		return glamour.NewTransparentMasquerade(glamour.TransparentMasqueradeConfig{Upstream: o.Upstream, Mark: o.Mark})
 	default:
 		return nil, fmt.Errorf("unknown mode %q: want dial or transparent", o.Mode)
 	}
+}
+
+// checkHostPort checks that hp is host:port with a port in 1–65535, which
+// SplitHostPort alone doesn't.
+func checkHostPort(hp string) error {
+	_, port, err := net.SplitHostPort(hp)
+	if err != nil {
+		return err
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return fmt.Errorf("port %q is not a number in 1-65535", port)
+	}
+	return nil
 }
 
 // Start claims the inbound's key and state directory, makes its stream
@@ -229,7 +252,7 @@ func (i *Inbound) start() error {
 	i.claimed = true
 	i.stop = make(chan struct{})
 	if !i.startServerLocked() {
-		go i.retryServer(i.stop)
+		go i.retryServer(i.stop, serverRetry)
 	}
 	if err := i.listener.Start(); err != nil {
 		// sing-box may drop an inbound whose Start fails without closing it.
@@ -265,8 +288,10 @@ func (i *Inbound) startServerLocked() bool {
 	return true
 }
 
-func (i *Inbound) retryServer(stop chan struct{}) {
-	t := time.NewTicker(serverRetry)
+// retryServer retries every, read by its caller, as the package-level
+// interval may change once it runs.
+func (i *Inbound) retryServer(stop chan struct{}, every time.Duration) {
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
@@ -323,7 +348,9 @@ func (i *Inbound) settleDetour(err error) {
 func (i *Inbound) postStart() error {
 	m := service.FromContext[adapter.InboundManager](i.ctx)
 	if m == nil {
-		i.settleDetour(nil)
+		// A box always has one. Without it the detour can't be checked, so
+		// it stays pending, and every connection is spliced.
+		i.logger.Warn("glamour inbound ", i.Tag(), ": no inbound manager to check the detour with, so every connection goes to the masquerade")
 		return nil
 	}
 	done := make(chan error, 1)

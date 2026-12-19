@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -303,6 +304,9 @@ func TestGlamourStream(t *testing.T) {
 // must stay up, splicing every connection to the masquerade from its first
 // byte, a real client's too.
 func TestGlamourStreamServerFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod doesn't restrict directories on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root writes to a read-only directory")
 	}
