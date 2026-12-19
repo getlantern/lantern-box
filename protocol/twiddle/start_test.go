@@ -216,6 +216,37 @@ func (c heldConn) Write(b []byte) (int, error) {
 // waits for the egress's preface, which a held schedule holds back.
 func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux string) *Outbound {
 	t.Helper()
+	return stalledOutbound(t, model, hold, mux, nil)
+}
+
+// openingStall holds a test server's opening until release is closed;
+// handshaking is closed once the server has the first byte of the client's
+// ClientHello, so the client is in its handshake, past its TCP dial.
+type openingStall struct {
+	release     chan struct{}
+	handshaking chan struct{}
+}
+
+// firstByteConn hands back first before reading on.
+type firstByteConn struct {
+	net.Conn
+	first []byte
+}
+
+func (c *firstByteConn) Read(b []byte) (int, error) {
+	if len(c.first) > 0 && len(b) > 0 {
+		n := copy(b, c.first)
+		c.first = c.first[n:]
+		return n, nil
+	}
+	return c.Conn.Read(b)
+}
+
+// stalledOutbound is scheduleOutbound whose server, accepting only one
+// connection, starts the opening only once stall is released. A nil stall
+// starts it at once.
+func stalledOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux string, stall *openingStall) *Outbound {
+	t.Helper()
 	cover, err := tw.CoverFor("www.cloudflare.com")
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +268,16 @@ func scheduleOutbound(t *testing.T, model tw.StartModel, hold *heldWrites, mux s
 		raw, err := listener.Accept()
 		if err != nil {
 			return
+		}
+		if stall != nil {
+			first := make([]byte, 1)
+			if _, err := io.ReadFull(raw, first); err != nil {
+				raw.Close()
+				return
+			}
+			raw = &firstByteConn{Conn: raw, first: first}
+			close(stall.handshaking)
+			<-stall.release
 		}
 		if hold != nil {
 			raw = heldConn{raw, hold}

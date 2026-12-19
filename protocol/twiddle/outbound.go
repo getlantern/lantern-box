@@ -80,6 +80,22 @@ type Outbound struct {
 	tm         *tmSession
 	tmConn     *tw.Conn
 	tmDraining map[*tmSession]struct{}
+	// opening is the tunnel opening under way, for either mux, or nil. Dials
+	// wait for it without holding sessMu. Guarded by sessMu.
+	opening *tunnelOpening
+}
+
+// tunnelOpening is one tunnel opening, which every dial needing a tunnel
+// meanwhile waits for. done is closed once it has finished, with err set
+// before: nil when it installed its tunnel, which sess or tm, and conn,
+// then hold for the dials that waited.
+type tunnelOpening struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	err    error
+	sess   *yamux.Session
+	tm     *tmSession
+	conn   *tw.Conn
 }
 
 const (
@@ -316,29 +332,101 @@ func (o *Outbound) dialTunnel(ctx context.Context, destination M.Socksaddr) (net
 }
 
 func (o *Outbound) ensureSession(ctx context.Context) (*yamux.Session, *tw.Conn, error) {
-	o.sessMu.Lock()
-	defer o.sessMu.Unlock()
-	// Close nils the session, so without this a dial arriving afterwards would
-	// read that as "no tunnel yet" and build a fresh one -- an outbound that
-	// quietly resurrects itself, holding a connection nothing will ever close.
-	if o.closed {
-		return nil, nil, net.ErrClosed
+	for {
+		o.sessMu.Lock()
+		// Close nils the session, so without this a dial arriving afterwards
+		// would read that as "no tunnel yet" and build a fresh one -- an
+		// outbound that quietly resurrects itself, holding a connection nothing
+		// will ever close.
+		if o.closed {
+			o.sessMu.Unlock()
+			return nil, nil, net.ErrClosed
+		}
+		if o.sess != nil && !o.sess.IsClosed() {
+			sess, conn := o.sess, o.conn
+			o.sessMu.Unlock()
+			return sess, conn, nil
+		}
+		op := o.opening
+		if op == nil {
+			if err := ctx.Err(); err != nil {
+				o.sessMu.Unlock()
+				return nil, nil, err
+			}
+			o.logger.TraceContext(ctx, "opening twiddle tunnel to ", o.server, ":", o.port)
+			op = o.startOpening(ctx, func(op *tunnelOpening, conn *tw.Conn, raw net.Conn) error {
+				sess, err := yamux.Client(newMuxConn(conn, raw), muxConfig())
+				if err != nil {
+					return fmt.Errorf("twiddle: mux: %w", err)
+				}
+				o.sess, o.conn = sess, conn
+				op.sess, op.conn = sess, conn
+				return nil
+			})
+		}
+		o.sessMu.Unlock()
+		if err := awaitOpening(ctx, op); err != nil {
+			return nil, nil, err
+		}
+		// Taking the opening's tunnel even if it has failed since lets the
+		// dial's own retry bound how many tunnels it opens.
+		o.sessMu.Lock()
+		closed, sess, conn := o.closed, o.sess, o.conn
+		o.sessMu.Unlock()
+		switch {
+		case closed:
+			return nil, nil, net.ErrClosed
+		case sess != nil && !sess.IsClosed():
+			return sess, conn, nil
+		case op.sess != nil:
+			return op.sess, op.conn, nil
+		}
 	}
-	if o.sess != nil && !o.sess.IsClosed() {
-		return o.sess, o.conn, nil
+}
+
+// startOpening starts a tunnel opening, which install, called with sessMu
+// held, turns into the outbound's session for its mux. Call with sessMu held.
+//
+// The opening runs on its own, its dial and its handshake each bounded by
+// o.timeout, and both by Close, but not by the context of the dial that
+// started it: the opening spends a single-use ticket, so a dial that gives up
+// must not cut it off, and the dials waiting for it would lose it too.
+func (o *Outbound) startOpening(ctx context.Context, install func(*tunnelOpening, *tw.Conn, net.Conn) error) *tunnelOpening {
+	octx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	op := &tunnelOpening{done: make(chan struct{}), cancel: cancel}
+	o.opening = op
+	go func() {
+		conn, raw, err := o.openTunnel(octx)
+		cancel()
+		o.sessMu.Lock()
+		o.opening = nil
+		switch {
+		case o.closed:
+			err = net.ErrClosed
+		case err != nil:
+		default:
+			err = install(op, conn, raw)
+		}
+		op.err = err
+		close(op.done)
+		o.sessMu.Unlock()
+		if err != nil && conn != nil {
+			go closeBounded(conn, raw)
+		}
+	}()
+	return op
+}
+
+// awaitOpening waits for op, which Close ends by cancelling its dial and
+// closing its socket, or for ctx. A dial that gives up leaves the opening to
+// finish for whoever dials next.
+func awaitOpening(ctx context.Context, op *tunnelOpening) error {
+	select {
+	case <-op.done:
+		return op.err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	o.logger.TraceContext(ctx, "opening twiddle tunnel to ", o.server, ":", o.port)
-	conn, raw, err := o.openTunnel(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	sess, err := yamux.Client(newMuxConn(conn, raw), muxConfig())
-	if err != nil {
-		_ = conn.Close()
-		return nil, nil, fmt.Errorf("twiddle: mux: %w", err)
-	}
-	o.sess, o.conn = sess, conn
-	return sess, conn, nil
 }
 
 // waitStartForUntimedDial waits until conn's start schedule has ended, for a
@@ -355,22 +443,30 @@ func waitStartForUntimedDial(ctx context.Context, conn *tw.Conn) error {
 }
 
 // openTunnel dials the egress and runs twiddle's opening, with a credential
-// of its own, and returns the twiddle conn and the socket under it. Call with
-// sessMu held.
+// of its own, and returns the twiddle conn and the socket under it. Only one
+// runs at a time, as o.opening, so a burst of dials spends one ticket.
 func (o *Outbound) openTunnel(ctx context.Context) (*tw.Conn, net.Conn, error) {
 	cred := o.takeCredential()
 	if cred == nil {
 		return nil, nil, fmt.Errorf("twiddle: no unused ticket; refusing to reuse")
 	}
-	raw, err := o.dialer.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddrHostPort(o.server, o.port))
+	dctx, dcancel := context.WithTimeout(ctx, o.timeout)
+	raw, err := o.dialer.DialContext(dctx, N.NetworkTCP, M.ParseSocksaddrHostPort(o.server, o.port))
+	dcancel()
 	if err != nil {
 		o.putCredential(cred)
 		return nil, nil, fmt.Errorf("twiddle: TCP dial failed: %w", err)
 	}
+	// Its own o.timeout, so a slow dial cannot waste the ticket; Close cuts it.
 	raw.SetDeadline(time.Now().Add(o.timeout))
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	cfg := o.cfg
 	cfg.Credential = cred
 	conn, next, err := tw.Client(raw, cfg)
+	if !stop() {
+		// Closed under it: closing conn too could block on a write.
+		err = ctx.Err()
+	}
 	if err != nil {
 		raw.Close()
 		return nil, nil, fmt.Errorf("twiddle: opening failed: %w", err)
@@ -535,28 +631,57 @@ func rejectedTmux(err error) bool {
 }
 
 func (o *Outbound) ensureTmSession(ctx context.Context) (*tmSession, *tw.Conn, error) {
-	o.sessMu.Lock()
-	defer o.sessMu.Unlock()
-	if o.closed {
-		return nil, nil, net.ErrClosed
+	for {
+		o.sessMu.Lock()
+		if o.closed {
+			o.sessMu.Unlock()
+			return nil, nil, net.ErrClosed
+		}
+		if o.muxState.Load() == muxYamux {
+			o.sessMu.Unlock()
+			return nil, nil, errTmuxFallback
+		}
+		if o.tm != nil && !o.tm.IsClosed() && !o.tm.goingAway() {
+			tm, conn := o.tm, o.tmConn
+			o.sessMu.Unlock()
+			return tm, conn, nil
+		}
+		if o.tm != nil && !o.tm.IsClosed() {
+			o.drainTm(o.tm)
+		}
+		o.tm, o.tmConn = nil, nil
+		op := o.opening
+		if op == nil {
+			if err := ctx.Err(); err != nil {
+				o.sessMu.Unlock()
+				return nil, nil, err
+			}
+			o.logger.TraceContext(ctx, "opening twiddle tmux tunnel to ", o.server, ":", o.port)
+			// No muxState check: only negSem's holder, or a tmux outbound,
+			// opens for tmux, and it falls back to yamux only after this.
+			op = o.startOpening(ctx, func(op *tunnelOpening, conn *tw.Conn, raw net.Conn) error {
+				o.tm, o.tmConn = newTmSession(conn, conn, graceCloser{Conn: conn, raw: raw}, true, tmClient{}), conn
+				op.tm, op.conn = o.tm, conn
+				return nil
+			})
+		}
+		o.sessMu.Unlock()
+		if err := awaitOpening(ctx, op); err != nil {
+			return nil, nil, err
+		}
+		// As in ensureSession.
+		o.sessMu.Lock()
+		closed, tm, conn := o.closed, o.tm, o.tmConn
+		o.sessMu.Unlock()
+		switch {
+		case closed:
+			return nil, nil, net.ErrClosed
+		case tm != nil && !tm.IsClosed() && !tm.goingAway():
+			return tm, conn, nil
+		case op.tm != nil:
+			return op.tm, op.conn, nil
+		}
 	}
-	if o.muxState.Load() == muxYamux {
-		return nil, nil, errTmuxFallback
-	}
-	if o.tm != nil && !o.tm.IsClosed() && !o.tm.goingAway() {
-		return o.tm, o.tmConn, nil
-	}
-	if o.tm != nil && !o.tm.IsClosed() {
-		o.drainTm(o.tm)
-	}
-	o.tm, o.tmConn = nil, nil
-	o.logger.TraceContext(ctx, "opening twiddle tmux tunnel to ", o.server, ":", o.port)
-	conn, raw, err := o.openTunnel(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	o.tm, o.tmConn = newTmSession(conn, conn, graceCloser{Conn: conn, raw: raw}, true, tmClient{}), conn
-	return o.tm, conn, nil
 }
 
 // retireTmSession is retireSession for tmux.
@@ -569,8 +694,8 @@ func (o *Outbound) retireTmSession(s *tmSession, closeIt bool) {
 	o.tm, o.tmConn = nil, nil
 	if closeIt {
 		o.sessMu.Unlock()
-		// Outside the lock, as in retireSession.
-		_ = s.Close()
+		// In the background, as in retireSession.
+		go s.Close()
 		return
 	}
 	defer o.sessMu.Unlock()
@@ -637,9 +762,9 @@ func (o *Outbound) retireSession(sess *yamux.Session, closeIt bool) {
 	o.sess, o.conn = nil, nil
 	if closeIt {
 		o.sessMu.Unlock()
-		// Outside the lock: a close can wait up to socketCloseGrace, and
-		// dials must not wait behind it.
-		sess.Close()
+		// In the background: a close can wait up to socketCloseGrace, and
+		// neither the dial retiring it nor any other should wait behind it.
+		go sess.Close()
 		return
 	}
 	defer o.sessMu.Unlock()
@@ -658,8 +783,8 @@ func (o *Outbound) retireSession(sess *yamux.Session, closeIt bool) {
 }
 
 // takeCredential claims one unused ticket. It never reuses: a parallel burst
-// with one ticket opens one tunnel (via ensureSession's lock) and the rest
-// ride streams. An exhausted pool fails rather than emitting the same PSK
+// with one ticket opens one tunnel (one o.opening at a time, for either mux)
+// and the rest ride streams. An exhausted pool fails rather than emitting the same PSK
 // identity on two connections.
 func (o *Outbound) takeCredential() *tw.Credential {
 	o.mu.Lock()
@@ -717,6 +842,9 @@ func (o *Outbound) Network() []string { return []string{N.NetworkTCP, N.NetworkU
 func (o *Outbound) Close() error {
 	o.sessMu.Lock()
 	o.closed = true
+	if o.opening != nil {
+		o.opening.cancel()
+	}
 	live := o.sess
 	o.sess, o.conn = nil, nil
 	// Sessions left to drain are still ours to tear down: shutdown is the point
