@@ -5,10 +5,11 @@ import (
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/getlantern/semconv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	otellog "go.opentelemetry.io/otel/log"
 )
 
 func TestParseCrash(t *testing.T) {
@@ -141,9 +142,9 @@ func TestCrashSignatureIgnoresValues(t *testing.T) {
 
 func TestCrashAttributes(t *testing.T) {
 	attrs := crashAttributes(readTestdata(t, "crash-vless-vision.txt"))
-	got := map[string]otellog.Value{}
+	got := map[string]attribute.Value{}
 	for _, kv := range attrs {
-		got[kv.Key] = kv.Value
+		got[string(kv.Key)] = kv.Value
 	}
 	assert.Equal(t, "runtime_panic", got[string(semconv.CrashTypeKey)].AsString())
 	assert.Equal(t, "runtime error: slice bounds out of range [:172] with capacity 128",
@@ -152,14 +153,14 @@ func TestCrashAttributes(t *testing.T) {
 		got[string(semconv.CodeFunctionNameKey)].AsString())
 	assert.Equal(t, "github.com/sagernet/sing-vmess@v0.2.8-0.20250909125414-3aed155119a1/vless/vision.go",
 		got[string(semconv.CodeFilePathKey)].AsString())
-	assert.Equal(t, otellog.KindInt64, got[string(semconv.CodeLineNumberKey)].Kind())
+	assert.Equal(t, attribute.INT64, got[string(semconv.CodeLineNumberKey)].Type())
 	assert.Equal(t, int64(259), got[string(semconv.CodeLineNumberKey)].AsInt64())
 	assert.Equal(t,
 		"panic: runtime error: slice bounds out of range [:N] with capacity N @ github.com/sagernet/sing-vmess/vless.(*VisionConn).filterTLS",
 		got[string(semconv.CrashSignatureKey)].AsString())
 
 	assert.Equal(t,
-		[]otellog.KeyValue{otellog.String(string(semconv.CrashTypeKey), "runtime_panic")},
+		[]attribute.KeyValue{attribute.String(string(semconv.CrashTypeKey), "runtime_panic")},
 		crashAttributes("not a crash"),
 		"unparseable dumps still report the crash type")
 }

@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	semconv "github.com/getlantern/semconv"
 	"github.com/sagernet/sing-box/log"
 	E "github.com/sagernet/sing/common/exceptions"
 	sdkotel "go.opentelemetry.io/otel"
@@ -17,7 +18,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "github.com/getlantern/semconv"
 )
 
 // Enabled checks if an OTLP endpoint is configured via standard OTEL_EXPORTER_OTLP_* env vars.
@@ -43,8 +43,7 @@ func InitGlobalMeterProvider(attrs ...attribute.KeyValue) (func(), error) {
 	}
 
 	mp := sdkmetric.NewMeterProvider(
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exp)),
-		sdkmetric.WithResource(buildResource(attrs...)),
+		append(meterProviderOptions(attrs...), sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exp)))...,
 	)
 	sdkotel.SetMeterProvider(mp)
 
@@ -55,6 +54,19 @@ func InitGlobalMeterProvider(attrs ...attribute.KeyValue) (func(), error) {
 			log.Error(E.Cause(err, "shutting down meter provider"))
 		}
 	}, nil
+}
+
+// meterProviderOptions are the meter provider's options apart from its reader.
+func meterProviderOptions(attrs ...attribute.KeyValue) []sdkmetric.Option {
+	return []sdkmetric.Option{
+		sdkmetric.WithResource(buildResource(attrs...)),
+		// No limit on attribute sets per instrument, as before the SDK's
+		// default of 2000 (v1.44). proxy.io carries client.device_id, so a
+		// busy proxy exceeds 2000 sets in one delta interval, and the excess
+		// would be folded into one otel.metric.overflow series without the
+		// device, country or ASN, while totals still looked right.
+		sdkmetric.WithCardinalityLimit(0),
+	}
 }
 
 func InitGlobalTracerProvider(attrs ...attribute.KeyValue) (func(), error) {

@@ -106,7 +106,7 @@ func sendCrashLog(
 	record.SetTimestamp(time.Now())
 	record.SetSeverity(otellog.SeverityFatal)
 	record.SetSeverityText("FATAL")
-	record.SetBody(otellog.StringValue(crashLog))
+	record.SetBody(attribute.StringValue(crashLog))
 	record.AddAttributes(crashAttributes(crashLog)...)
 
 	logger.Emit(ctx, record)
@@ -117,8 +117,8 @@ func sendCrashLog(
 // plus whatever parseCrash could extract, so crashes can be grouped and
 // alerted on without searching the dump body (which holds every goroutine,
 // so a body search matches frames from goroutines that did not crash).
-func crashAttributes(crashLog string) []otellog.KeyValue {
-	attrs := []otellog.KeyValue{logString(semconv.CrashTypeKey, "runtime_panic")}
+func crashAttributes(crashLog string) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{logString(semconv.CrashTypeKey, "runtime_panic")}
 	c := parseCrash(crashLog)
 	for _, kv := range []struct {
 		key   attribute.Key
@@ -134,13 +134,13 @@ func crashAttributes(crashLog string) []otellog.KeyValue {
 		}
 	}
 	if c.line > 0 {
-		attrs = append(attrs, otellog.Int(string(semconv.CodeLineNumberKey), c.line))
+		attrs = append(attrs, attribute.Int(string(semconv.CodeLineNumberKey), c.line))
 	}
 	return attrs
 }
 
-func logString(key attribute.Key, value string) otellog.KeyValue {
-	return otellog.String(string(key), value)
+func logString(key attribute.Key, value string) attribute.KeyValue {
+	return attribute.String(string(key), value)
 }
 
 // maxMessageLen caps the panic message, which can embed an arbitrary value.
