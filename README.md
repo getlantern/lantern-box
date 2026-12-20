@@ -699,11 +699,39 @@ The stock sing-box [hysteria2](https://sing-box.sagernet.org/configuration/outbo
 
 | Option | Default | Effect |
 |---|---|---|
-| `pre_initial_junk` | `false` | Sends one random 8–64 byte datagram on each new UDP flow, including each port hop, before the QUIC Initial. |
+| `pre_initial_junk` | `false` | Sends one random 8–64 byte datagram on each new UDP flow, including each port hop, before the QUIC Initial, as the socket is dialed. It can't be set together with `shaping`: glamour's `pre-initial-junk` spec sends the same junk, so add its prelude to the spec instead. |
+| `shaping` | none | Shapes the QUIC datagrams with a [glamour](https://github.com/getlantern/glamour) spec: `{"spec": "<spec as a JSON string>", "key": "<base64>"}`, the same shape as the glamour outbound's `spec` and `key`. |
 
 **Why `pre_initial_junk` works:** China's GFW decrypts QUIC Initials and blocks by SNI. It assumes the first datagram of a UDP flow is the Initial, and when it can't parse that datagram it stops inspecting the flow, so the real Initial goes through uninspected (GFW Report, [Exposing and Circumventing SNI-based QUIC Censorship of the Great Firewall of China](https://gfw.report/publications/usenixsecurity25/en/), USENIX Security 2025, §7). The server drops the junk without replying: it's a long-header packet under 1200 bytes with an unknown version, so quic-go discards it before version negotiation.
 
 **When to use it:** A censor that inspects QUIC by SNI, like China's since April 2024. It stacks with hysteria2's own ECH (`tls.ech`) and with quic-go's default SNI slicing. Leave salamander `obfs` off, because obfs already hides the Initial.
+
+**`shaping`:** glamour wraps each UDP socket sing-quic dials, under sing-quic's own `obfs`, so the stack on the wire is QUIC, then `obfs` if set, then glamour, then UDP. Each port hop is a new socket, so a new flow with its own `flow_start` preludes. The spec can inject datagrams around QUIC's (preludes and `quic.datagram` rules) and rewrite the frames inside the client's own Initials (`initial` and `quic.initial` rules: CRYPTO cuts, including one inside the SNI, reordering, PINGs, PADDING placement). With `obfs` set, glamour sees obfuscated datagrams, so the outbound refuses a spec that rewrites Initials (an `initial` section or `quic.initial` rules) there.
+
+The server is a stock hysteria2 inbound, so the outbound takes only specs it can undo:
+
+- `client_only` specs, which a stock server ignores or accepts as they are;
+- `stock_compatible` specs, such as glamour's `salamander-compat`, whose framing the inbound's own `obfs` undoes. The spec does the obfs, so leave the outbound's `obfs` unset, and give the spec's key (for Salamander, the base64 of the password) as `key`.
+
+It refuses `engine` specs, which need a server running the spec, and specs with a `stream` section or `tls.client_hello` or `dns.query` rules. Of a spec's `transport` knobs it applies only `quic.initial_packet_size` and `quic.disable_path_mtu_discovery`, and it refuses a spec that sets any other client knob; the `server` knobs are the inbound's, and the outbound ignores them. With `shaping` set, QUIC opens with the Initial size glamour asks for (1232 bytes, less what an Initial rewrite may add, so the shaped Initial still fits an IPv6-minimum path), and path MTU discovery stays off: glamour hides the socket from quic-go so nothing goes out unshaped, and quic-go would then assume Don't Fragment is set when it isn't. Without `shaping`, including with `pre_initial_junk`, QUIC keeps its own Initial size and path MTU discovery.
+
+A spec the outbound refuses, or one that doesn't compile, disables that outbound: the box still starts, and every dial through the outbound fails with the reason, so it never dials unshaped. `lantern-box check` refuses the config instead.
+
+```json
+{
+  "type": "hysteria2x",
+  "tag": "hy2x-shaped",
+  "server": "YOUR_SERVER_IP",
+  "server_port": 65535,
+  "password": "YOUR_PASSWORD",
+  "shaping": {
+    "spec": "{\"shaping\":1,\"initial\":{\"crypto\":{\"pieces\":{\"uniform\":[2,4]},\"split_sni\":true,\"order\":\"shuffle\"},\"ping\":{\"uniform\":[0,2]}}}"
+  },
+  "tls": { "enabled": true, "server_name": "example.com", "insecure": true }
+}
+```
+
+quic-go's own ClientHello slicing (cutting the CRYPTO data inside the SNI) is on, and its Chrome parroting is off, whatever the options say: `hysteria2x` doesn't pass `disable_chrome_parrot` to sing-quic, and quic-go turns slicing off only through the process-wide `QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING=true` environment variable.
 
 The outbound is only registered in `with_quic` builds, the same as sing-box's hysteria2. A build without the tag doesn't advertise `hysteria2x`, so a Lantern server never assigns it a `hysteria2x` config.
 
