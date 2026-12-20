@@ -32,4 +32,9 @@ func TestCheckRefusesBadHysteria2XShaping(t *testing.T) {
 	require.ErrorContains(t, check(write(`"shaping":{"spec":"{\"shaping\":1,\"initial\":{\"header\":{\"reserved_bits\":3}}}"}`)),
 		"outbound hy: spec class engine")
 	require.ErrorContains(t, check(write(`"shaping":{"spec":"{\"shaping\":1,"}`)), "outbound hy: compiling spec")
+	// sing-box drops an empty object as it decodes, which would leave the
+	// outbound unshaped.
+	require.ErrorContains(t, check(write(`"shaping":{}`)), "outbound hy: missing spec")
+	require.ErrorContains(t, check(write(`"pre_initial_junk":true,"shaping":{}`)), "outbound hy: pre_initial_junk and shaping are exclusive")
+	require.NoError(t, check(write(`"shaping":null`)))
 }

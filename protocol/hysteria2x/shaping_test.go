@@ -3,6 +3,7 @@ package hysteria2x
 import (
 	"bytes"
 	"encoding/base64"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -71,7 +72,7 @@ func TestCompileShaping(t *testing.T) {
 				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
 				Shaping:                  &option.Hysteria2XShapingOptions{Spec: builtinSpec(t, "initial-split")},
 			},
-			err: "spec rewrites Initials",
+			err: "spec rewrites Initials or injects on a ClientHello",
 		},
 		{
 			name: "quic.initial rule under obfs",
@@ -79,8 +80,25 @@ func TestCompileShaping(t *testing.T) {
 				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
 				Shaping:                  &option.Hysteria2XShapingOptions{Spec: `{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":2}}]}]}`},
 			},
-			err: "spec rewrites Initials",
+			err: "spec rewrites Initials or injects on a ClientHello",
 		},
+		{
+			name: "client_hello prelude under obfs",
+			options: option.Hysteria2XOutboundOptions{
+				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
+				Shaping:                  &option.Hysteria2XShapingOptions{Spec: builtinSpec(t, "quicprelude-default")},
+			},
+			err: "injects on a ClientHello",
+		},
+		{
+			name: "client_hello predicate under obfs",
+			options: option.Hysteria2XOutboundOptions{
+				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
+				Shaping:                  &option.Hysteria2XShapingOptions{Spec: `{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"client_hello":true}},"do":[{"inject":{"size":16,"content":{"random":{}}}}]}]}`},
+			},
+			err: "injects on a ClientHello",
+		},
+		{name: "client_hello prelude", options: shapingOpts(builtinSpec(t, "quicprelude-default"), "")},
 		{
 			name: "prelude under obfs",
 			options: option.Hysteria2XOutboundOptions{
@@ -158,7 +176,7 @@ func TestPreInitialJunkGolden(t *testing.T) {
 	const flows = 4000
 	seen := map[int]bool{}
 	oldSeen := map[int]bool{}
-	var highBits, oldHighBits int
+	var ones, bits, oldOnes, oldBits int
 	for range flows {
 		rc := &recordConn{}
 		conn, err := s.prog.WrapConn(rc, glamour.Env{Role: glamour.RoleClient})
@@ -177,18 +195,26 @@ func TestPreInitialJunkGolden(t *testing.T) {
 		require.Equal(t, initial, rc.sent[1])
 		require.Equal(t, short, rc.sent[2])
 		seen[len(junk)] = true
-		highBits += popcount(junk[1:])
+		ones += popcount(junk[1:])
+		bits += 8 * (len(junk) - 1)
 
 		old, err := quicjunk.New()
 		require.NoError(t, err)
 		oldSeen[len(old)] = true
-		oldHighBits += popcount(old[1:])
+		oldOnes += popcount(old[1:])
+		oldBits += 8 * (len(old) - 1)
 	}
 	// Both draw every length in [8, 64].
 	require.Len(t, seen, 57)
 	require.Equal(t, oldSeen, seen)
-	// Both fill the rest uniformly: about half the bits set, within 2%.
-	require.InDelta(t, oldHighBits, highBits, 0.02*float64(oldHighBits))
+	// Both fill the rest uniformly: each sets half its bits, within five
+	// standard deviations of a fair coin over the bits it drew.
+	for _, c := range []struct {
+		name       string
+		ones, bits int
+	}{{"glamour", ones, bits}, {"quicjunk", oldOnes, oldBits}} {
+		require.InDelta(t, 0.5, float64(c.ones)/float64(c.bits), 5*0.5/math.Sqrt(float64(c.bits)), c.name)
+	}
 }
 
 func popcount(b []byte) int {

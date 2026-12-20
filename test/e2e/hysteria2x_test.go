@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -34,7 +35,10 @@ import (
 // connection. Without it the first datagram must be the Initial. The junk
 // leaves QUIC's own Initial size alone.
 func TestHysteria2XPreInitialJunk(t *testing.T) {
-	var unshapedInitial int
+	baseline := runHysteria2X(t, "", `"pre_initial_junk": false`).firstDatagrams(1)
+	require.Len(t, baseline, 1)
+	require.True(t, isQUICv1Initial(baseline[0]))
+	unshapedInitial := len(baseline[0])
 	for _, junk := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pre_initial_junk=%t", junk), func(t *testing.T) {
 			relay := runHysteria2X(t, "", fmt.Sprintf(`"pre_initial_junk": %t`, junk))
@@ -50,7 +54,6 @@ func TestHysteria2XPreInitialJunk(t *testing.T) {
 					"the server must stay silent until the client's Initial; a reply to the junk is a recognizable datagram on the flow")
 			} else {
 				require.True(t, isQUICv1Initial(first[0]), "without junk the Initial comes first")
-				unshapedInitial = len(first[0])
 			}
 		})
 	}
@@ -86,6 +89,27 @@ func TestHysteria2XShaping(t *testing.T) {
 	require.GreaterOrEqual(t, len(first[2]), hint, "QUIC must size the Initial by the spec's QUIC hints")
 	require.LessOrEqual(t, len(first[2]), 1232, "the rewritten Initial must fit a 1232-byte path")
 	require.Equal(t, 0, relay.serverDatagramsBeforeClient(3))
+}
+
+// TestHysteria2XShapingUnderSalamander runs a client_only spec under the
+// outbound's own Salamander obfs. Salamander's salt goes on above glamour,
+// so every datagram on the wire, the Initial included, must still fit a
+// 1232-byte path.
+func TestHysteria2XShapingUnderSalamander(t *testing.T) {
+	spec, err := glamour.BuiltinJSON("pre-initial-junk")
+	require.NoError(t, err)
+	specJSON, err := stdjson.Marshal(string(spec))
+	require.NoError(t, err)
+	obfs := `"obfs": {"type": "salamander", "password": "obfs-pw"},`
+	relay := runHysteria2X(t, obfs, obfs+` "shaping": {"spec": `+string(specJSON)+`}`)
+	sent := relay.allDatagrams()
+	require.Greater(t, len(sent), 2)
+	largest := 0
+	for _, d := range sent {
+		largest = max(largest, len(d))
+	}
+	require.LessOrEqual(t, largest, 1232)
+	require.Equal(t, 1232, len(sent[1]), "the Initial, under Salamander, fills the 1232 bytes")
 }
 
 // TestHysteria2XStockCompatibleShaping runs a hysteria2x client with
@@ -248,6 +272,12 @@ func startRecordingUDPRelay(t *testing.T, serverPort uint16) *recordingUDPRelay 
 		}
 	}()
 	return r
+}
+
+func (r *recordingUDPRelay) allDatagrams() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.sent)
 }
 
 func (r *recordingUDPRelay) firstDatagrams(n int) [][]byte {

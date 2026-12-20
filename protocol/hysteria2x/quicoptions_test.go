@@ -7,10 +7,12 @@ import (
 	"net"
 	"testing"
 
+	O "github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
 	"github.com/stretchr/testify/require"
+
+	"github.com/getlantern/lantern-box/option"
 )
 
 // The QUIC options leave room for what the spec adds to an Initial, honour
@@ -28,6 +30,20 @@ func TestShapingQUICOptions(t *testing.T) {
 	require.Less(t, s.quicOptions().InitialPacketSize, 1232, "an Initial rewrite reserves room to grow")
 
 	s, err = compileShaping(shapingOpts(`{"shaping":1,"transport":{"quic":{"initial_packet_size":1210}}}`, ""))
+	require.NoError(t, err)
+	require.Equal(t, 1210, s.quicOptions().InitialPacketSize)
+
+	// Salamander's salt goes on above glamour, so the default leaves room
+	// for it too; a size the spec sets is QUIC's own, and stays.
+	obfs := func(spec string) option.Hysteria2XOutboundOptions {
+		o := shapingOpts(spec, "")
+		o.Obfs = &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}
+		return o
+	}
+	s, err = compileShaping(obfs(builtinSpec(t, "pre-initial-junk")))
+	require.NoError(t, err)
+	require.Equal(t, 1224, s.quicOptions().InitialPacketSize)
+	s, err = compileShaping(obfs(`{"shaping":1,"transport":{"quic":{"initial_packet_size":1210}}}`))
 	require.NoError(t, err)
 	require.Equal(t, 1210, s.quicOptions().InitialPacketSize)
 }

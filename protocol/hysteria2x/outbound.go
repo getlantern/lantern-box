@@ -170,15 +170,21 @@ func (h *Outbound) Close() error {
 }
 
 // quicOptions are the QUIC options the program needs (glamour DESIGN §6).
-// The initial packet size leaves room for what the spec adds to an Initial.
+// The initial packet size leaves room for what the spec adds to an Initial,
+// and, unless the spec sets the size itself, for the outbound's own obfs,
+// which glamour doesn't see, so the datagram still fits 1232 bytes.
 // Path MTU discovery stays off: a glamour.Conn hides its socket from
 // quic-go on purpose, and quic-go then assumes Don't Fragment is set, which
 // for a spec without framing it isn't, so probes would be fragmented,
 // look successful and grow packets past what the path carries.
 func (s shaping) quicOptions() qtls.QUICOptions {
 	t := s.prog.Transport(false)
+	size := t.InitialPacketSize
+	if !s.explicitSize {
+		size = max(size-s.obfsOverhead, 1200)
+	}
 	return qtls.QUICOptions{
-		InitialPacketSize:       t.InitialPacketSize,
+		InitialPacketSize:       size,
 		DisablePathMTUDiscovery: t.DisablePathMTUDiscovery,
 	}
 }
