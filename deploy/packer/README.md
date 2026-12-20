@@ -327,24 +327,18 @@ Lightsail can't import images and Packer has no Lightsail builder, so the image 
 lantern-cloud's Lightsail provider launches from the newest available `lantern-box-*`
 snapshot in a region. `lightsail-publish.sh prune` keeps the newest three available per region and deletes failed ones.
 
-CI reads `LIGHTSAIL_AWS_ACCESS_KEY_ID` and `LIGHTSAIL_AWS_SECRET_ACCESS_KEY`. The key needs:
+CI reads `LIGHTSAIL_AWS_ACCESS_KEY_ID` and `LIGHTSAIL_AWS_SECRET_ACCESS_KEY`, the key of the
+IAM user `lantern-box-lightsail-image`. Its policy:
 
 ```json
 {
   "Version": "2012-10-17",
-  "Statement": [{
-    "Effect": "Allow",
-    "Action": [
-      "lightsail:ImportKeyPair", "lightsail:GetKeyPairs", "lightsail:DeleteKeyPair",
-      "lightsail:CreateInstances", "lightsail:GetInstance", "lightsail:GetInstances",
-      "lightsail:StopInstance", "lightsail:DeleteInstance",
-      "lightsail:CreateInstanceSnapshot", "lightsail:GetInstanceSnapshot",
-      "lightsail:GetInstanceSnapshots", "lightsail:DeleteInstanceSnapshot",
-      "lightsail:CopySnapshot", "lightsail:TagResource"
-    ],
-    "Resource": "*"
-  }]
+  "Statement": [{ "Effect": "Allow", "Action": "lightsail:*", "Resource": "*" }]
 }
 ```
+
+A list of just the calls the script makes is not enough: `CopySnapshot` is refused with
+"This API requires additional Lightsail permissions" even when `lightsail:CopySnapshot` is
+allowed.
 
 Tests: `bash deploy/packer/lightsail-publish.test.sh` (fake `aws` and `ssh`, no network).
