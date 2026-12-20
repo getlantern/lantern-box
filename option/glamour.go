@@ -27,7 +27,10 @@ type GlamourOutboundOptions struct {
 // injected TCP connections (shadowsocks, vless, trojan and the like).
 //
 // Each key, and each state directory, belongs to one glamour inbound: its
-// replay cache must see every opening the key's clients send. One inbound
+// replay cache must see every opening the key's clients send. Keys are
+// compared by the stream key the spec derives from them, so two that
+// derive the same one are a duplicate, as are two inbounds that differ
+// only in classify.epoch_s. One inbound
 // listening on "::" serves IPv4 and IPv6 alike; serving more ports with
 // one key is left for later.
 type GlamourInboundOptions struct {

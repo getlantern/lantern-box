@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getlantern/glamour"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,7 +76,10 @@ func TestStateDirDotDotUnresolved(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(real, "v1"), filepath.Join(base, "current")))
 	p := base + "/new/../current/../cache"
 	require.Equal(t, "", stateDirID(p), "resolved past a missing directory")
-	id := newServerID([]byte("k"), p)
+	prog, err := glamour.CompileJSON([]byte(testStreamSpec), glamour.CompileOptions{})
+	require.NoError(t, err)
+	id, err := newServerID(prog, []byte("k"), p)
+	require.NoError(t, err)
 	require.False(t, id.resolved())
 	require.Equal(t, unresolvedPrefix+p, id.dir)
 

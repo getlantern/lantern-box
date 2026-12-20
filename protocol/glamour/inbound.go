@@ -43,11 +43,8 @@ var newStreamServer = func(p *glamour.Program, cfg glamour.StreamServerConfig) (
 	return p.NewStreamServer(cfg)
 }
 
-// dialNet dials a masquerade upstream; tests replace it.
-var dialNet = func(ctx context.Context, network, addr string) (net.Conn, error) {
-	var d net.Dialer
-	return d.DialContext(ctx, network, addr)
-}
+// testDial, set by tests, dials a dial masquerade's upstreams.
+var testDial func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // testDetourChecked, if set, gets the inbound's tag and the result of a
 // detour check that ends after post-start.
@@ -114,12 +111,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		logger:  logger,
 		router:  router,
 		prog:    prog,
-		id:      newServerID(key, options.StateDir),
 	}
-	// The masquerade dials its upstreams through the inbound, which tracks
-	// them, so Close ends every splice, even one left reading the upstream
-	// after the peer half-closed.
-	if masq, err = newMasquerade(options.Masquerade, i.dialUpstream); err != nil {
+	if i.id, err = newServerID(prog, key, options.StateDir); err != nil {
+		return nil, fmt.Errorf("glamour inbound %s: %w", tag, err)
+	}
+	// The masquerade hands each upstream it dials to the inbound, which
+	// tracks it, so Close ends every splice, even one left reading the
+	// upstream after the peer half-closed, in either mode.
+	if masq, err = newMasquerade(options.Masquerade, i.wrapUpstream); err != nil {
 		return nil, fmt.Errorf("glamour inbound %s: masquerade: %w", tag, err)
 	}
 	i.masq = masq
@@ -177,9 +176,9 @@ func validateInbound(options option.GlamourInboundOptions) (*glamour.Program, []
 	return prog, key, masq, nil
 }
 
-// newMasquerade builds the masquerade o describes; a dial masquerade dials
-// its upstreams with dial, if set.
-func newMasquerade(o option.GlamourMasqueradeOptions, dial func(ctx context.Context, network, addr string) (net.Conn, error)) (glamour.StreamMasquerade, error) {
+// newMasquerade builds the masquerade o describes, wrapping each upstream
+// it dials with wrap, if set.
+func newMasquerade(o option.GlamourMasqueradeOptions, wrap func(net.Conn) net.Conn) (glamour.StreamMasquerade, error) {
 	switch o.Mode {
 	case "", "dial":
 		if o.Upstream != "" || o.Mark != 0 {
@@ -197,7 +196,7 @@ func newMasquerade(o option.GlamourMasqueradeOptions, dial func(ctx context.Cont
 				return nil, errors.New("seed is not valid base64")
 			}
 		}
-		return glamour.NewDialMasquerade(glamour.DialMasqueradeConfig{Upstreams: o.Upstreams, Seed: seed, Dial: dial})
+		return glamour.NewDialMasquerade(glamour.DialMasqueradeConfig{Upstreams: o.Upstreams, Seed: seed, Dial: testDial, WrapUpstream: wrap})
 	case "transparent":
 		if len(o.Upstreams) > 0 || o.Seed != "" {
 			return nil, errors.New(`upstreams and seed are for mode "dial"; "transparent" takes upstream and mark`)
@@ -205,10 +204,16 @@ func newMasquerade(o option.GlamourMasqueradeOptions, dial func(ctx context.Cont
 		if err := checkHostPort(o.Upstream); err != nil {
 			return nil, fmt.Errorf("upstream %q: %w", o.Upstream, err)
 		}
-		return glamour.NewTransparentMasquerade(glamour.TransparentMasqueradeConfig{Upstream: o.Upstream, Mark: o.Mark})
+		return glamour.NewTransparentMasquerade(transparentConfig(o, wrap))
 	default:
 		return nil, fmt.Errorf("unknown mode %q: want dial or transparent", o.Mode)
 	}
+}
+
+// transparentConfig is a transparent masquerade's configuration, with its
+// upstreams wrapped by wrap as a dial masquerade's are.
+func transparentConfig(o option.GlamourMasqueradeOptions, wrap func(net.Conn) net.Conn) glamour.TransparentMasqueradeConfig {
+	return glamour.TransparentMasqueradeConfig{Upstream: o.Upstream, Mark: o.Mark, WrapUpstream: wrap}
 }
 
 // checkHostPort checks that hp is host:port with a port in 1–65535, which
@@ -430,18 +435,15 @@ func (i *Inbound) Close() error {
 	return err
 }
 
-// dialUpstream dials a masquerade upstream and tracks the connection
-// until it closes, so Close can close it.
-func (i *Inbound) dialUpstream(ctx context.Context, network, addr string) (net.Conn, error) {
-	c, err := dialNet(ctx, network, addr)
-	if err != nil {
-		return nil, err
-	}
+// wrapUpstream is the masquerade's WrapUpstream hook: it tracks each
+// upstream the masquerade dials until it closes, so Close can close it.
+// Once Close has run it returns nil, which fails the splice.
+func (i *Inbound) wrapUpstream(c net.Conn) net.Conn {
 	up := &trackedConn{Conn: c, i: i}
 	if !i.track(up) {
-		return nil, net.ErrClosed
+		return nil
 	}
-	return up, nil
+	return up
 }
 
 // trackedConn leaves the inbound's tracking when it closes, and half-closes
