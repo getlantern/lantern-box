@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -158,6 +159,7 @@ func seedStateKey(t *testing.T, dir, b64 string) {
 type glamourInbound struct {
 	tag, dir, upstream, key, detour string
 	port                            uint16
+	spec                            string // TestStreamSpec if empty
 }
 
 func (g glamourInbound) json() string {
@@ -169,10 +171,14 @@ func (g glamourInbound) json() string {
 	if detour == "" {
 		detour = "proxy-in"
 	}
+	spec := g.spec
+	if spec == "" {
+		spec = lglamour.TestStreamSpec
+	}
 	masq := fmt.Sprintf(`{"upstreams": [%q], "seed": "c2VlZA=="}`, g.upstream)
 	return fmt.Sprintf(`{"type": "glamour", "tag": %q, "listen": "127.0.0.1", "listen_port": %d,
 		"detour": %q, "spec": %q, "key": %q, "state_dir": %q, "masquerade": %s}`,
-		g.tag, g.port, detour, lglamour.TestStreamSpec, key, g.dir, masq)
+		g.tag, g.port, detour, spec, key, g.dir, masq)
 }
 
 // serverConfig is a box whose glamour inbounds hand served streams to an
@@ -699,4 +705,17 @@ func TestDuplicateDirCaseMissing(t *testing.T) {
 	a := glamourInbound{tag: "a", dir: filepath.Join(base, "State"), upstream: "127.0.0.1:1", port: freePort(t)}
 	b := glamourInbound{tag: "b", dir: filepath.Join(base, "STATE"), upstream: "127.0.0.1:1", key: otherKey, port: freePort(t)}
 	require.ErrorContains(t, lglamour.CheckOptions(parseOptions(t, serverConfig(t, a, b))), "same state_dir")
+}
+
+// Two inbounds whose configured keys differ but derive the same stream key
+// are duplicates: kdf raw over SHA-256(K), and kdf sha256-prefix with no
+// info over K.
+func TestDuplicateStreamKeyAlias(t *testing.T) {
+	k := bytes.Repeat([]byte{0x5a}, 32)
+	h := sha256.Sum256(k)
+	prefixSpec := strings.Replace(lglamour.TestStreamSpec, `"key":{"kdf":"raw"}`, `"key":{"kdf":"sha256-prefix"}`, 1)
+	require.NotEqual(t, lglamour.TestStreamSpec, prefixSpec)
+	a := glamourInbound{tag: "a", dir: t.TempDir(), upstream: "127.0.0.1:1", key: base64.StdEncoding.EncodeToString(h[:]), port: freePort(t)}
+	b := glamourInbound{tag: "b", dir: t.TempDir(), upstream: "127.0.0.1:1", key: base64.StdEncoding.EncodeToString(k), spec: prefixSpec, port: freePort(t)}
+	startRefused(t, serverConfig(t, a, b), "same key", "same key")
 }

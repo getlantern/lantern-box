@@ -276,8 +276,8 @@ func TestDialAfterClose(t *testing.T) {
 		}
 	}()
 	release, dialing := make(chan struct{}), make(chan struct{}, 2)
-	old := dialNet
-	dialNet = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	old := testDial
+	testDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		dialing <- struct{}{}
 		<-release
 		var d net.Dialer
@@ -287,7 +287,7 @@ func TestDialAfterClose(t *testing.T) {
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(func() {
 		unblock()
-		dialNet = old
+		testDial = old
 	})
 
 	loopback := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
@@ -347,4 +347,43 @@ func TestDialAfterClose(t *testing.T) {
 		require.NoError(t, err, "the upstream is still open")
 		up.Close()
 	}
+}
+
+// A transparent masquerade's upstreams are tracked as a dial masquerade's
+// are, so Close closes them. Off Linux, and without CAP_NET_ADMIN, it can't
+// splice, and glamour's dial seam for it is unexported, so this drives the
+// hook its configuration carries.
+func TestTransparentUpstreamTracked(t *testing.T) {
+	loopback := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+	opts := inboundOptions(func(o *lopt.GlamourInboundOptions) {
+		o.StateDir = t.TempDir()
+		o.Listen = &loopback
+	})
+	ib, err := NewInbound(managerCtx(), &fakeRouter{routed: make(chan struct{}, 1)}, log.NewNOPFactory().NewLogger("h"), "h", opts)
+	require.NoError(t, err)
+	i := ib.(*Inbound)
+	t.Cleanup(func() { i.Close() })
+	require.NoError(t, i.Start(adapter.StartStateStart))
+
+	cfg := transparentConfig(lopt.GlamourMasqueradeOptions{Mode: "transparent", Upstream: "10.0.0.2:8333", Mark: 51}, i.wrapUpstream)
+	require.NotNil(t, cfg.WrapUpstream, "the transparent masquerade's upstreams aren't wrapped")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+	up, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { up.Close() })
+	node, err := ln.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { node.Close() })
+	wrapped := cfg.WrapUpstream(up)
+	require.NotNil(t, wrapped)
+	_, ok := wrapped.(interface{ CloseWrite() error })
+	require.True(t, ok, "the wrapper keeps CloseWrite")
+
+	require.NoError(t, i.Close())
+	node.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.ReadAll(node)
+	require.NoError(t, err, "the upstream is still open after Close")
+	require.Nil(t, cfg.WrapUpstream(up), "an upstream wrapped after Close fails its splice")
 }

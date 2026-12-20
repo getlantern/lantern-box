@@ -1,7 +1,6 @@
 package glamour
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+
+	"github.com/getlantern/glamour"
 )
 
 // unresolvedPrefix marks the claim key of a state directory whose path
@@ -29,15 +30,25 @@ type serverID struct {
 	// resolves, unresolvedPrefix and raw, which no server is made on.
 	dir string
 	raw string // the absolute spelling, uncleaned, resolved again on retry
-	key string // a hash of the key, so the key is never kept or logged
+	// key is glamour's StreamKeyID: equal for any two configurations whose
+	// stream openings check out under the same tag key, whatever kdf and
+	// secret derive it, and one-way, so the key is never kept or logged.
+	// It doesn't depend on classify.epoch_s, so two inbounds that differ
+	// only there are duplicates too.
+	key string
 }
 
-func newServerID(key []byte, stateDir string) serverID {
-	h := sha256.Sum256(key)
-	id := serverID{raw: rawAbs(stateDir), key: hex.EncodeToString(h[:])}
+// newServerID names the server for the stream key prog derives from key,
+// on stateDir.
+func newServerID(prog *glamour.Program, key []byte, stateDir string) (serverID, error) {
+	keyID, err := prog.StreamKeyID(glamour.Env{Key: key})
+	if err != nil {
+		return serverID{}, err
+	}
+	id := serverID{raw: rawAbs(stateDir), key: hex.EncodeToString(keyID)}
 	id.dir = unresolvedPrefix + id.raw
 	id.resolve()
-	return id
+	return id, nil
 }
 
 // resolved reports whether dir names a directory.
