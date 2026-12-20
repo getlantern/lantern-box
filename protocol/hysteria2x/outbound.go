@@ -206,6 +206,10 @@ func (d *shapingDialer) DialContext(ctx context.Context, network string, destina
 	if err != nil {
 		return nil, err
 	}
+	// quic-go sizes the socket's buffers when it can see the socket, and
+	// sing-quic does when it wraps it in its obfs; a glamour.Conn hides it
+	// from both, so it is sized here, for the first socket and each hop.
+	qtls.SetDesiredBufferSizes(conn)
 	shaped, err := d.prog.WrapConn(conn, glamour.Env{Key: d.key, Role: glamour.RoleClient})
 	if err != nil {
 		conn.Close()
