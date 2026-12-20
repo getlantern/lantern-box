@@ -22,7 +22,6 @@ import (
 	"github.com/getlantern/lantern-box/internal/memtune"
 	lbotel "github.com/getlantern/lantern-box/otel"
 	"github.com/getlantern/lantern-box/peerrules"
-	"github.com/getlantern/lantern-box/protocol/hysteria2x"
 	"github.com/getlantern/lantern-box/protocol/unbounded/exit"
 	"github.com/getlantern/lantern-box/tracker/clientcontext"
 	"github.com/getlantern/lantern-box/tracker/datacap"
@@ -78,9 +77,6 @@ func readConfig(path string) (context.Context, option.Options, error) {
 	}
 	options, err := json.UnmarshalExtendedContext[option.Options](globalCtx, content)
 	if err != nil {
-		return nil, option.Options{}, fmt.Errorf("parsing config file: %w", err)
-	}
-	if err := hysteria2x.RestoreEmptyShaping(content, &options); err != nil {
 		return nil, option.Options{}, fmt.Errorf("parsing config file: %w", err)
 	}
 	ctx, stripped := peerrules.CheckDirectExit(globalCtx, &options)

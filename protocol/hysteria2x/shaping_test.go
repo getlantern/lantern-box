@@ -25,7 +25,7 @@ func builtinSpec(t *testing.T, name string) string {
 }
 
 func shapingOpts(spec, key string) option.Hysteria2XOutboundOptions {
-	return option.Hysteria2XOutboundOptions{Shaping: &option.Hysteria2XShapingOptions{Spec: spec, Key: key}}
+	return option.Hysteria2XOutboundOptions{Shaping: spec, ShapingKey: key}
 }
 
 func TestCompileShaping(t *testing.T) {
@@ -44,12 +44,13 @@ func TestCompileShaping(t *testing.T) {
 		{
 			name: "both set",
 			options: option.Hysteria2XOutboundOptions{PreInitialJunk: true,
-				Shaping: &option.Hysteria2XShapingOptions{Spec: builtinSpec(t, "initial-split")}},
+				Shaping: builtinSpec(t, "initial-split")},
 			err: "pre_initial_junk and shaping are exclusive",
 		},
 		{name: "engine initial", options: shapingOpts(builtinSpec(t, "initial-decoy"), key), err: "spec class engine"},
 		{name: "engine framing", options: shapingOpts(builtinSpec(t, "utp-bt"), key), err: "spec class engine"},
-		{name: "missing spec", options: shapingOpts("", ""), err: "missing spec"},
+		{name: "empty spec", options: shapingOpts("", "")},
+		{name: "key without spec", options: shapingOpts("", key), err: "shaping_key without shaping"},
 		{name: "bad spec", options: shapingOpts(`{"shaping":2}`, ""), err: "compiling spec"},
 		{name: "bad key", options: shapingOpts(builtinSpec(t, "salamander-compat"), "not base64!"), err: "key is not valid base64"},
 		{name: "missing key", options: shapingOpts(builtinSpec(t, "salamander-compat"), ""), err: "needs a key"},
@@ -57,7 +58,7 @@ func TestCompileShaping(t *testing.T) {
 			name: "stock_compatible with obfs",
 			options: option.Hysteria2XOutboundOptions{
 				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
-				Shaping:                  &option.Hysteria2XShapingOptions{Spec: builtinSpec(t, "salamander-compat"), Key: key},
+				Shaping:                  builtinSpec(t, "salamander-compat"), ShapingKey: key,
 			},
 			err: "remove obfs",
 		},
@@ -70,7 +71,7 @@ func TestCompileShaping(t *testing.T) {
 			name: "initial rewrite under obfs",
 			options: option.Hysteria2XOutboundOptions{
 				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
-				Shaping:                  &option.Hysteria2XShapingOptions{Spec: builtinSpec(t, "initial-split")},
+				Shaping:                  builtinSpec(t, "initial-split"),
 			},
 			err: "spec rewrites Initials or injects on a ClientHello",
 		},
@@ -78,7 +79,7 @@ func TestCompileShaping(t *testing.T) {
 			name: "quic.initial rule under obfs",
 			options: option.Hysteria2XOutboundOptions{
 				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
-				Shaping:                  &option.Hysteria2XShapingOptions{Spec: `{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":2}}]}]}`},
+				Shaping:                  `{"shaping":1,"rules":[{"on":{"unit":"quic.initial","dir":"out"},"do":[{"split":{"field":"crypto","pieces":2}}]}]}`,
 			},
 			err: "spec rewrites Initials or injects on a ClientHello",
 		},
@@ -86,7 +87,7 @@ func TestCompileShaping(t *testing.T) {
 			name: "client_hello prelude under obfs",
 			options: option.Hysteria2XOutboundOptions{
 				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
-				Shaping:                  &option.Hysteria2XShapingOptions{Spec: builtinSpec(t, "quicprelude-default")},
+				Shaping:                  builtinSpec(t, "quicprelude-default"),
 			},
 			err: "injects on a ClientHello",
 		},
@@ -94,7 +95,7 @@ func TestCompileShaping(t *testing.T) {
 			name: "client_hello predicate under obfs",
 			options: option.Hysteria2XOutboundOptions{
 				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
-				Shaping:                  &option.Hysteria2XShapingOptions{Spec: `{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"client_hello":true}},"do":[{"inject":{"size":16,"content":{"random":{}}}}]}]}`},
+				Shaping:                  `{"shaping":1,"rules":[{"on":{"unit":"quic.datagram","dir":"out","where":{"client_hello":true}},"do":[{"inject":{"size":16,"content":{"random":{}}}}]}]}`,
 			},
 			err: "injects on a ClientHello",
 		},
@@ -103,7 +104,7 @@ func TestCompileShaping(t *testing.T) {
 			name: "prelude under obfs",
 			options: option.Hysteria2XOutboundOptions{
 				Hysteria2OutboundOptions: O.Hysteria2OutboundOptions{Obfs: &O.Hysteria2Obfs{Type: "salamander", Password: "pw"}},
-				Shaping:                  &option.Hysteria2XShapingOptions{Spec: builtinSpec(t, "pre-initial-junk")},
+				Shaping:                  builtinSpec(t, "pre-initial-junk"),
 			},
 		},
 		{name: "chrome parrot", options: shapingOpts(`{"shaping":1,"transport":{"chrome_parrot":true}}`, ""), err: "transport knobs"},
@@ -117,7 +118,7 @@ func TestCompileShaping(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, tc.options.Shaping != nil, s.prog != nil)
+			require.Equal(t, tc.options.Shaping != "", s.prog != nil)
 		})
 	}
 }
@@ -129,7 +130,7 @@ func TestCheckOptions(t *testing.T) {
 	}}
 	require.NoError(t, CheckOptions(options))
 	options.Outbounds = append(options.Outbounds, O.Outbound{Type: constant.TypeHysteria2X, Tag: "bad",
-		Options: &option.Hysteria2XOutboundOptions{Shaping: &option.Hysteria2XShapingOptions{Spec: builtinSpec(t, "utp-bt"), Key: "a2V5"}}})
+		Options: &option.Hysteria2XOutboundOptions{Shaping: builtinSpec(t, "utp-bt"), ShapingKey: "a2V5"}})
 	require.ErrorContains(t, CheckOptions(options), "outbound bad: spec class engine")
 }
 

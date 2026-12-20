@@ -76,7 +76,7 @@ func TestHysteria2XShaping(t *testing.T) {
 	specJSON, err := stdjson.Marshal(spec)
 	require.NoError(t, err)
 
-	relay := runHysteria2X(t, "", `"shaping": {"spec": `+string(specJSON)+`}`)
+	relay := runHysteria2X(t, "", `"shaping": `+string(specJSON))
 	first := relay.firstDatagrams(3)
 	require.Len(t, first, 3)
 	want, err := hex.DecodeString(prelude)
@@ -101,7 +101,7 @@ func TestHysteria2XShapingUnderSalamander(t *testing.T) {
 	specJSON, err := stdjson.Marshal(string(spec))
 	require.NoError(t, err)
 	obfs := `"obfs": {"type": "salamander", "password": "obfs-pw"},`
-	relay := runHysteria2X(t, obfs, obfs+` "shaping": {"spec": `+string(specJSON)+`}`)
+	relay := runHysteria2X(t, obfs, obfs+` "shaping": `+string(specJSON))
 	sent := relay.allDatagrams()
 	require.Greater(t, len(sent), 2)
 	largest := 0
@@ -121,7 +121,7 @@ func TestHysteria2XStockCompatibleShaping(t *testing.T) {
 	specJSON, err := stdjson.Marshal(string(spec))
 	require.NoError(t, err)
 	relay := runHysteria2X(t, `"obfs": {"type": "salamander", "password": "obfs-pw"},`,
-		`"shaping": {"spec": `+string(specJSON)+`, "key": "`+base64.StdEncoding.EncodeToString([]byte("obfs-pw"))+`"}`)
+		`"shaping": `+string(specJSON)+`, "shaping_key": "`+base64.StdEncoding.EncodeToString([]byte("obfs-pw"))+`"`)
 	first := relay.firstDatagrams(1)
 	require.Len(t, first, 1)
 	require.False(t, isQUICv1Initial(first[0]), "Salamander must hide the Initial")
@@ -140,7 +140,7 @@ func TestHysteria2XBadShapingDisablesOutbound(t *testing.T) {
 		return mustOptions(boxCtx, t, fmt.Sprintf(`{
 			"log": {"level": "panic"},
 			"outbounds": [{"type": "hysteria2x", "tag": "hy", "server": "127.0.0.1", "server_port": %d,
-				"password": "pw", "shaping": {"spec": %s, "key": "a2V5"},
+				"password": "pw", "shaping": %s, "shaping_key": "a2V5",
 				"tls": {"enabled": true, "server_name": "example.com", "insecure": true}}]
 		}`, port("udp"), specJSON))
 	})

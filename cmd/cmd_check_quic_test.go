@@ -25,16 +25,17 @@ func TestCheckRefusesBadHysteria2XShaping(t *testing.T) {
 		require.NoError(t, os.WriteFile(p, []byte(cfg), 0o600))
 		return p
 	}
+	split := `"{\"shaping\":1,\"initial\":{\"crypto\":{\"pieces\":2}}}"`
+	salamander := `"{\"shaping\":1,\"key\":{\"kdf\":\"raw\"},\"framing\":{\"stages\":[{\"header\":[{\"name\":\"salt\",\"bytes\":8,\"kind\":\"random\"}]},{\"cipher\":\"blake2b256-xor\",\"salt\":\"salt\"}]}}"`
 	require.NoError(t, check(write(`"pre_initial_junk":true`)))
-	require.NoError(t, check(write(`"shaping":{"spec":"{\"shaping\":1,\"initial\":{\"crypto\":{\"pieces\":2}}}"}`)))
-	require.ErrorContains(t, check(write(`"pre_initial_junk":true,"shaping":{"spec":"{\"shaping\":1,\"initial\":{\"crypto\":{\"pieces\":2}}}"}`)),
+	require.NoError(t, check(write(`"shaping":`+split)))
+	require.NoError(t, check(write(`"shaping":`+salamander+`,"shaping_key":"a2V5"`)))
+	require.NoError(t, check(write(`"shaping":""`)))
+	require.ErrorContains(t, check(write(`"shaping":`+salamander)), "outbound hy: glamour: spec needs a key")
+	require.ErrorContains(t, check(write(`"shaping_key":"a2V5"`)), "outbound hy: shaping_key without shaping")
+	require.ErrorContains(t, check(write(`"pre_initial_junk":true,"shaping":`+split)),
 		"outbound hy: pre_initial_junk and shaping are exclusive")
-	require.ErrorContains(t, check(write(`"shaping":{"spec":"{\"shaping\":1,\"initial\":{\"header\":{\"reserved_bits\":3}}}"}`)),
+	require.ErrorContains(t, check(write(`"shaping":"{\"shaping\":1,\"initial\":{\"header\":{\"reserved_bits\":3}}}"`)),
 		"outbound hy: spec class engine")
-	require.ErrorContains(t, check(write(`"shaping":{"spec":"{\"shaping\":1,"}`)), "outbound hy: compiling spec")
-	// sing-box drops an empty object as it decodes, which would leave the
-	// outbound unshaped.
-	require.ErrorContains(t, check(write(`"shaping":{}`)), "outbound hy: missing spec")
-	require.ErrorContains(t, check(write(`"pre_initial_junk":true,"shaping":{}`)), "outbound hy: pre_initial_junk and shaping are exclusive")
-	require.NoError(t, check(write(`"shaping":null`)))
+	require.ErrorContains(t, check(write(`"shaping":"{\"shaping\":1,"`)), "outbound hy: compiling spec")
 }

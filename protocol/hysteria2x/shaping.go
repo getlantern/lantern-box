@@ -8,7 +8,6 @@ import (
 
 	"github.com/getlantern/glamour"
 	sbOption "github.com/sagernet/sing-box/option"
-	sjson "github.com/sagernet/sing/common/json"
 
 	"github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
@@ -36,17 +35,20 @@ const salamanderOverhead = 8
 // refuses what a hysteria2x outbound against a stock hysteria2 inbound
 // can't run.
 func compileShaping(options option.Hysteria2XOutboundOptions) (shaping, error) {
-	if options.Shaping == nil {
+	if options.Shaping == "" {
+		if options.ShapingKey != "" {
+			return shaping{}, errors.New("shaping_key without shaping: the spec it keys is missing")
+		}
 		return shaping{}, nil
 	}
 	if options.PreInitialJunk {
 		return shaping{}, errors.New("pre_initial_junk and shaping are exclusive: pre_initial_junk is glamour's pre-initial-junk spec, so add its prelude to the shaping spec instead")
 	}
-	prog, err := lbglamour.CompileSpec(options.Shaping.Spec)
+	prog, err := lbglamour.CompileSpec(options.Shaping)
 	if err != nil {
 		return shaping{}, err
 	}
-	key, err := lbglamour.DecodeKey(options.Shaping.Key)
+	key, err := lbglamour.DecodeKey(options.ShapingKey)
 	if err != nil {
 		return shaping{}, err
 	}
@@ -142,38 +144,6 @@ func (f specFacts) needsQUICHeader(prog *glamour.Program) bool {
 
 func present(raw json.RawMessage) bool {
 	return len(raw) > 0 && string(raw) != "null"
-}
-
-// RestoreEmptyShaping marks, in options decoded from raw, each hysteria2x
-// outbound whose raw config has a shaping object that decoding lost.
-// sing-box drops empty objects as it decodes an outbound's options, so
-// "shaping": {} would otherwise read as no shaping at all, and the
-// outbound would run unshaped; marked, it fails as a missing spec. A
-// config read without this, as box.New takes options already decoded,
-// still loses it.
-func RestoreEmptyShaping(raw []byte, options *sbOption.Options) error {
-	cfg, err := sjson.UnmarshalExtended[struct {
-		Outbounds []struct {
-			Type    string          `json:"type"`
-			Shaping json.RawMessage `json:"shaping"`
-		} `json:"outbounds"`
-	}](raw)
-	if err != nil {
-		return err
-	}
-	if len(cfg.Outbounds) != len(options.Outbounds) {
-		return fmt.Errorf("config has %d outbounds, its options %d", len(cfg.Outbounds), len(options.Outbounds))
-	}
-	for i, ob := range cfg.Outbounds {
-		if ob.Type != constant.TypeHysteria2X || !present(ob.Shaping) {
-			continue
-		}
-		o, ok := options.Outbounds[i].Options.(*option.Hysteria2XOutboundOptions)
-		if ok && o.Shaping == nil {
-			o.Shaping = &option.Hysteria2XShapingOptions{}
-		}
-	}
-	return nil
 }
 
 // CheckOptions validates the shaping of every hysteria2x outbound in

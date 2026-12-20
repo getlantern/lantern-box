@@ -15,25 +15,28 @@ import (
 	"github.com/stretchr/testify/require"
 
 	box "github.com/getlantern/lantern-box"
-	"github.com/getlantern/lantern-box/protocol/hysteria2x"
+	lbOption "github.com/getlantern/lantern-box/option"
 )
 
-// An empty shaping object, which sing-box's decoding drops, reaches the
-// outbound as a missing spec once RestoreEmptyShaping has seen the raw
-// config, so box.New builds the outbound disabled rather than unshaped.
-func TestEmptyShapingDisablesOutbound(t *testing.T) {
+const shapingSpec = `{\"shaping\":1,\"key\":{\"kdf\":\"raw\"},\"framing\":{\"stages\":[{\"header\":[{\"name\":\"salt\",\"bytes\":8,\"kind\":\"random\"}]},{\"cipher\":\"blake2b256-xor\",\"salt\":\"salt\"}]}}`
+
+func hysteria2XConfig(extra string) []byte {
+	return []byte(fmt.Sprintf(`{"log": {"level": "panic"}, "outbounds": [{"type": "direct", "tag": "d"},
+		{"type": "hysteria2x", "tag": "hy", "server": "127.0.0.1", "server_port": 443, "password": "pw", %s,
+		"tls": {"enabled": true, "server_name": "example.com"}}]}`, extra))
+}
+
+// A config box.New takes, decoded from real JSON, disables the outbound
+// for a key without a spec and for junk with a spec.
+func TestShapingRefusedThroughBoxNew(t *testing.T) {
 	for extra, want := range map[string]string{
-		`"shaping": {}`: "missing spec",
-		`"pre_initial_junk": true, "shaping": {}`: "pre_initial_junk and shaping are exclusive",
+		`"shaping_key": "a2V5"`: "shaping_key without shaping",
+		`"pre_initial_junk": true, "shaping": "` + shapingSpec + `", "shaping_key": "a2V5"`: "pre_initial_junk and shaping are exclusive",
 	} {
 		t.Run(extra, func(t *testing.T) {
 			ctx := box.BaseContext()
-			raw := []byte(fmt.Sprintf(`{"log": {"level": "panic"}, "outbounds": [{"type": "direct", "tag": "d"},
-				{"type": "hysteria2x", "tag": "hy", "server": "127.0.0.1", "server_port": 443, "password": "pw", %s,
-				"tls": {"enabled": true, "server_name": "example.com"}}]}`, extra))
-			opts, err := json.UnmarshalExtendedContext[option.Options](ctx, raw)
+			opts, err := json.UnmarshalExtendedContext[option.Options](ctx, hysteria2XConfig(extra))
 			require.NoError(t, err)
-			require.NoError(t, hysteria2x.RestoreEmptyShaping(raw, &opts))
 			b, err := sbox.New(sbox.Options{Context: ctx, Options: opts})
 			require.NoError(t, err)
 			t.Cleanup(func() { b.Close() })
@@ -44,4 +47,19 @@ func TestEmptyShapingDisablesOutbound(t *testing.T) {
 			require.ErrorContains(t, err, want)
 		})
 	}
+}
+
+// lantern-cloud decodes client options and encodes them again; the spec
+// and key must come through.
+func TestShapingSurvivesReencoding(t *testing.T) {
+	ctx := box.BaseContext()
+	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, hysteria2XConfig(`"shaping": "`+shapingSpec+`", "shaping_key": "a2V5"`))
+	require.NoError(t, err)
+	encoded, err := json.MarshalContext(ctx, opts)
+	require.NoError(t, err)
+	again, err := json.UnmarshalExtendedContext[option.Options](ctx, encoded)
+	require.NoError(t, err)
+	o := again.Outbounds[1].Options.(*lbOption.Hysteria2XOutboundOptions)
+	require.JSONEq(t, `{"shaping":1,"key":{"kdf":"raw"},"framing":{"stages":[{"header":[{"name":"salt","bytes":8,"kind":"random"}]},{"cipher":"blake2b256-xor","salt":"salt"}]}}`, o.Shaping)
+	require.Equal(t, "a2V5", o.ShapingKey)
 }

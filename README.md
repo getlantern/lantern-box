@@ -700,7 +700,8 @@ The stock sing-box [hysteria2](https://sing-box.sagernet.org/configuration/outbo
 | Option | Default | Effect |
 |---|---|---|
 | `pre_initial_junk` | `false` | Sends one random 8–64 byte datagram on each new UDP flow, including each port hop, before the QUIC Initial, as the socket is dialed. It can't be set together with `shaping`: glamour's `pre-initial-junk` spec sends the same junk, so add its prelude to the spec instead. |
-| `shaping` | none | Shapes the QUIC datagrams with a [glamour](https://github.com/getlantern/glamour) spec: `{"spec": "<spec as a JSON string>", "key": "<base64>"}`, the same shape as the glamour outbound's `spec` and `key`. |
+| `shaping` | `""` | Shapes the QUIC datagrams with a [glamour](https://github.com/getlantern/glamour) spec, **as a JSON string**. Empty means no shaping. |
+| `shaping_key` | `""` | The spec's key, base64, for a spec that needs one. Setting it without `shaping` is an error. |
 
 **Why `pre_initial_junk` works:** China's GFW decrypts QUIC Initials and blocks by SNI. It assumes the first datagram of a UDP flow is the Initial, and when it can't parse that datagram it stops inspecting the flow, so the real Initial goes through uninspected (GFW Report, [Exposing and Circumventing SNI-based QUIC Censorship of the Great Firewall of China](https://gfw.report/publications/usenixsecurity25/en/), USENIX Security 2025, §7). The server drops the junk without replying: it's a long-header packet under 1200 bytes with an unknown version, so quic-go discards it before version negotiation.
 
@@ -711,11 +712,11 @@ The stock sing-box [hysteria2](https://sing-box.sagernet.org/configuration/outbo
 The server is a stock hysteria2 inbound, so the outbound takes only specs it can undo:
 
 - `client_only` specs, which a stock server ignores or accepts as they are;
-- `stock_compatible` specs, such as glamour's `salamander-compat`, whose framing the inbound's own `obfs` undoes. The spec does the obfs, so leave the outbound's `obfs` unset, and give the spec's key (for Salamander, the base64 of the password) as `key`.
+- `stock_compatible` specs, such as glamour's `salamander-compat`, whose framing the inbound's own `obfs` undoes. The spec does the obfs, so leave the outbound's `obfs` unset, and give the spec's key (for Salamander, the base64 of the password) as `shaping_key`.
 
 It refuses `engine` specs, which need a server running the spec, and specs with a `stream` section or `tls.client_hello` or `dns.query` rules. Of a spec's `transport` knobs it applies only `quic.initial_packet_size` and `quic.disable_path_mtu_discovery`, and it refuses a spec that sets any other client knob; the `server` knobs are the inbound's, and the outbound ignores them. With `shaping` set, QUIC opens with the Initial size glamour asks for (1232 bytes, less what an Initial rewrite may add, and less Salamander's 8-byte salt when `obfs` is set, so the datagram still fits an IPv6-minimum path; a spec's own `transport.quic.initial_packet_size` is QUIC's size as given, and the salt goes on top of it), and path MTU discovery stays off: glamour hides the socket from quic-go so nothing goes out unshaped, and quic-go would then assume Don't Fragment is set when it isn't. Without `shaping`, including with `pre_initial_junk`, QUIC keeps its own Initial size and path MTU discovery.
 
-A spec the outbound refuses, or one that doesn't compile or is missing, disables that outbound: the box still starts, and every dial through the outbound fails with the reason, so it never dials unshaped. `lantern-box check` refuses the config instead. sing-box drops an empty object as it decodes a config, so `"shaping": {}` would read as no shaping; lantern-box's `check` and `run` look for it in the raw config and treat it as a missing spec. A program that decodes the config itself should call `hysteria2x.RestoreEmptyShaping` with the raw config before `box.New`.
+A spec the outbound refuses, or one that doesn't compile, disables that outbound: the box still starts, and every dial through the outbound fails with the reason, so it never dials unshaped. So does a `shaping_key` without `shaping`, the trace of a spec gone missing. `lantern-box check` refuses the config instead. The two are flat strings rather than an object because sing-box drops empty objects whenever it decodes and re-encodes options, as lantern-cloud does, which could leave a config with no spec and no sign one was meant.
 
 ```json
 {
@@ -724,9 +725,7 @@ A spec the outbound refuses, or one that doesn't compile or is missing, disables
   "server": "YOUR_SERVER_IP",
   "server_port": 65535,
   "password": "YOUR_PASSWORD",
-  "shaping": {
-    "spec": "{\"shaping\":1,\"initial\":{\"crypto\":{\"pieces\":{\"uniform\":[2,4]},\"split_sni\":true,\"order\":\"shuffle\"},\"ping\":{\"uniform\":[0,2]}}}"
-  },
+  "shaping": "{\"shaping\":1,\"initial\":{\"crypto\":{\"pieces\":{\"uniform\":[2,4]},\"split_sni\":true,\"order\":\"shuffle\"},\"ping\":{\"uniform\":[0,2]}}}",
   "tls": { "enabled": true, "server_name": "example.com", "insecure": true }
 }
 ```
