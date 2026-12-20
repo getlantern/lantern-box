@@ -155,14 +155,14 @@ func validateInbound(options option.GlamourInboundOptions) (*glamour.Program, []
 	if options.StateDir == "" {
 		return nil, nil, nil, errors.New("missing state_dir: the replay cache must survive a restart, on a durable volume")
 	}
-	prog, err := compileSpec(options.Spec)
+	prog, err := CompileSpec(options.Spec)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if !prog.HasStream() {
 		return nil, nil, nil, errors.New("spec has no stream section")
 	}
-	key, err := decodeKey(options.Key)
+	key, err := DecodeKey(options.Key)
 	if err != nil {
 		return nil, nil, nil, err
 	}
