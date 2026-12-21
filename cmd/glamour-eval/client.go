@@ -194,6 +194,9 @@ func (j Job) Run(srv *net.UDPAddr) (r Result) {
 	if err := checkBytes(j.Bytes); err != nil {
 		return Result{Stage: StageArgs, Error: err.Error()}
 	}
+	if err := checkTimeouts(j.Timeout, j.Late); err != nil {
+		return Result{Stage: StageArgs, Error: err.Error()}
+	}
 	if _, err := parseCert(j.CertPEM); err != nil {
 		return Result{Stage: StageArgs, Error: "--cert: " + err.Error()}
 	}
@@ -342,6 +345,9 @@ func closeWithin(c io.Closer, d time.Duration) {
 // glamour-loop.
 func runClient(j Job, targets []*net.UDPAddr, out io.Writer) (bool, error) {
 	enc := stdjson.NewEncoder(out)
+	if err := checkTimeouts(j.Timeout, j.Late); err != nil {
+		return false, enc.Encode(Result{Stage: StageArgs, Error: err.Error()})
+	}
 	if _, err := parseCert(j.CertPEM); err != nil {
 		return false, enc.Encode(Result{Stage: StageArgs, Error: "--cert: " + err.Error()})
 	}

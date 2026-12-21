@@ -87,6 +87,9 @@ func main() {
 	if err := checkBytes(*n); err != nil {
 		exit(2, err)
 	}
+	if err := checkTimeouts(*timeout, Late{After: *lateAfter, Timeout: *lateTimeout}); err != nil {
+		exit(2, err)
+	}
 	ports, err := parsePorts(*portList)
 	if err != nil {
 		exit(2, err)
@@ -218,6 +221,9 @@ func listenUDP(addr string) (*net.UDPConn, error) {
 // with a certificate made for the job's SNI.
 func Loopback(j Job) Result {
 	if err := checkBytes(j.Bytes); err != nil {
+		return Result{Stage: StageArgs, Error: err.Error()}
+	}
+	if err := checkTimeouts(j.Timeout, j.Late); err != nil {
 		return Result{Stage: StageArgs, Error: err.Error()}
 	}
 	certPEM, keyPEM, err := selfSigned(j.SNI)

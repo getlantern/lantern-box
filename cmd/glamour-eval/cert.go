@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"math/big"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -78,13 +79,68 @@ func serverCert(certPath, keyPath, name string) (certPEM, keyPEM []byte, err err
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
-		return nil, nil, err
-	}
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	if err := writePair(certPath, certPEM, keyPath, keyPEM); err != nil {
 		return nil, nil, err
 	}
 	return certPEM, keyPEM, nil
+}
+
+// writePair writes a new certificate and key, both or neither: each goes
+// to a temporary file beside its target and is renamed into place, and on
+// a failure whatever this call created is removed, so a retry doesn't find
+// half a pair. Neither target exists when it is called.
+func writePair(certPath string, certPEM []byte, keyPath string, keyPEM []byte) (err error) {
+	var created []string
+	defer func() {
+		if err != nil {
+			for _, p := range created {
+				os.Remove(p)
+			}
+		}
+	}()
+	keyTmp, err := writeTemp(keyPath, keyPEM, 0o600)
+	if keyTmp != "" {
+		created = append(created, keyTmp)
+	}
+	if err != nil {
+		return err
+	}
+	certTmp, err := writeTemp(certPath, certPEM, 0o644)
+	if certTmp != "" {
+		created = append(created, certTmp)
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(keyTmp, keyPath); err != nil {
+		return err
+	}
+	created = append(created, keyPath)
+	if err := os.Rename(certTmp, certPath); err != nil {
+		return err
+	}
+	return nil
+}
+
+// writeTemp writes data to a new temporary file in path's directory, with
+// perm, and returns its name, which is set once the file exists.
+func writeTemp(path string, data []byte, perm os.FileMode) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(perm)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return name, err
 }
 
 // checkCert reports whether certPEM is a certificate for name, valid now,

@@ -135,6 +135,21 @@ const (
 	MaxBytes = 100_000
 )
 
+// checkTimeouts refuses a run timeout, or a late exchange's, that would
+// fail every run at once: a failure the coordinator would read as the
+// censor's.
+func checkTimeouts(timeout time.Duration, late Late) error {
+	switch {
+	case timeout <= 0:
+		return fmt.Errorf("--timeout must be above 0, not %v", timeout)
+	case late.After < 0:
+		return fmt.Errorf("--late-after must not be negative, not %v", late.After)
+	case late.After > 0 && late.Timeout <= 0:
+		return fmt.Errorf("--late-timeout must be above 0 with --late-after, not %v", late.Timeout)
+	}
+	return nil
+}
+
 func checkBytes(n int) error {
 	if n < MinBytes || n > MaxBytes {
 		return fmt.Errorf("a transfer is %d to %d bytes (§17.7), not %d", MinBytes, MaxBytes, n)

@@ -270,6 +270,44 @@ func writeExpired(t *testing.T, certPath, keyPath, name string) {
 	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder}), 0o600))
 }
 
+// A failed generation leaves neither file, so the next start makes a new
+// pair rather than finding half of one.
+func TestServerCertWritesBothOrNeither(t *testing.T) {
+	dir := t.TempDir()
+	certDir := filepath.Join(dir, "missing")
+	cert, key := filepath.Join(certDir, "c.pem"), filepath.Join(dir, "k.pem")
+	_, _, err := serverCert(cert, key, "blocked.example")
+	require.Error(t, err)
+	left, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, left, "nothing of the failed attempt is left")
+	require.NoError(t, os.Mkdir(certDir, 0o700))
+	c, k, err := serverCert(cert, key, "blocked.example")
+	require.NoError(t, err)
+	onDisk, err := os.ReadFile(cert)
+	require.NoError(t, err)
+	require.Equal(t, c, onDisk)
+	onDisk, err = os.ReadFile(key)
+	require.NoError(t, err)
+	require.Equal(t, k, onDisk)
+	st, err := os.Stat(key)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+	left, err = os.ReadDir(certDir)
+	require.NoError(t, err)
+	require.Len(t, left, 1, "no temporary file is left")
+}
+
+func TestCheckTimeouts(t *testing.T) {
+	require.NoError(t, checkTimeouts(time.Second, Late{}))
+	require.NoError(t, checkTimeouts(time.Second, Late{After: time.Second, Timeout: time.Second}))
+	require.NoError(t, checkTimeouts(time.Second, Late{Timeout: 0}), "no late exchange, no late timeout needed")
+	require.ErrorContains(t, checkTimeouts(0, Late{}), "--timeout")
+	require.ErrorContains(t, checkTimeouts(-time.Second, Late{}), "--timeout")
+	require.ErrorContains(t, checkTimeouts(time.Second, Late{After: time.Second}), "--late-timeout")
+	require.ErrorContains(t, checkTimeouts(time.Second, Late{After: -time.Second, Timeout: time.Second}), "--late-after")
+}
+
 func TestParsePorts(t *testing.T) {
 	got, err := parsePorts("24101, 24102")
 	require.NoError(t, err)

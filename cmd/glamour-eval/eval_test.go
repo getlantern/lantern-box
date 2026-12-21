@@ -300,6 +300,44 @@ func TestLoopbackClosesItsSockets(t *testing.T) {
 	require.LessOrEqual(t, openFDs(), before+3, "ten loopbacks left sockets open")
 }
 
+// A zero timeout, or a zero late timeout with a late exchange, would fail
+// every run at once as the censor's drop would: the job, a run and the
+// command refuse it as an argument.
+func TestZeroTimeoutsAreArgs(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 1)
+	for name, mod := range map[string]func(*Job){
+		"timeout":      func(j *Job) { j.Timeout = 0 },
+		"late timeout": func(j *Job) { j.Late = Late{After: time.Second} },
+	} {
+		j := job([]byte(emptySpec))
+		j.CertPEM = s.certPEM
+		mod(&j)
+		var out bytes.Buffer
+		ok, err := runClient(j, []*net.UDPAddr{s.addrs[0], s.addrs[0]}, &out)
+		require.NoError(t, err)
+		require.False(t, ok)
+		rs := parseResults(t, out.String())
+		require.Len(t, rs, 1, "%s: the job fails once, before its runs", name)
+		require.Equal(t, StageArgs, rs[0].Stage, name)
+		require.Zero(t, rs[0].WireBytes, name)
+		require.Equal(t, StageArgs, j.Run(s.addrs[0]).Stage, name)
+		require.Equal(t, StageArgs, Loopback(j).Stage, name)
+	}
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "spec.json")
+	require.NoError(t, os.WriteFile(spec, []byte(emptySpec), 0o600))
+	for _, args := range [][]string{{"--timeout", "0s"}, {"--late-after", "1s", "--late-timeout", "0s"}} {
+		cmd := exec.Command(os.Args[0], append([]string{"client", "--spec", spec, "--server", "127.0.0.1:9", "--sni", sni,
+			"--cert", filepath.Join(dir, "none.pem")}, args...)...)
+		cmd.Env = append(os.Environ(), "GLAMOUR_EVAL_CHILD=1")
+		stderr, err := cmd.CombinedOutput()
+		var ee *exec.ExitError
+		require.ErrorAs(t, err, &ee)
+		require.Equal(t, 2, ee.ExitCode(), string(stderr))
+		require.Contains(t, string(stderr), "timeout must be above 0")
+	}
+}
+
 // A spec hysteria2x refuses fails the job at once, with one compile-stage
 // line naming why, as a spec that doesn't compile does in glamour-loop,
 // and the server refuses it at its spec's side.
