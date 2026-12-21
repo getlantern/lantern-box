@@ -20,10 +20,10 @@ var (
 // every datagram the client tries to send, and the largest one's size,
 // before the write, apart from the bytes and datagrams the socket accepted.
 //
-// Its totals are complete and bounded: Close stops admitting writes, then
-// closes the socket, which releases any write blocked on it, and totals
-// waits only for writes admitted before Close to return. No lock is held
-// across a socket write. It hides the socket from what is above it, as
+// Its totals are complete and bounded: Close stops admitting reads and
+// writes, then closes the socket, which releases any blocked on it, and
+// totals waits only for those admitted before Close to return. No lock is
+// held across a socket read or write. It hides the socket from what is above it, as
 // glamour does, so nothing reads or writes around it.
 type counter struct {
 	net.Conn
@@ -96,10 +96,22 @@ func (c *counter) write(b []byte, probe bool) (int, error) {
 	return n, err
 }
 
+// Read counts what the socket received. Like a write, a read is admitted
+// only while the counter is open, and totals waits for it to return, so a
+// read in flight at Close is counted.
 func (c *counter) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	c.inflight++
+	c.mu.Unlock()
 	n, err := c.Conn.Read(b)
 	c.mu.Lock()
 	c.t.in += int64(n)
+	c.inflight--
+	c.cond().Broadcast()
 	c.mu.Unlock()
 	return n, err
 }
@@ -117,8 +129,9 @@ func (c *counter) Close() error {
 	return c.Conn.Close()
 }
 
-// totals waits for the writes admitted so far to return, then reports
-// them. Called after Close, it covers every write admitted before Close.
+// totals waits for the reads and writes admitted so far to return, then
+// reports them. Called after Close, it covers every one admitted before
+// Close.
 func (c *counter) totals() totals {
 	c.mu.Lock()
 	defer c.mu.Unlock()

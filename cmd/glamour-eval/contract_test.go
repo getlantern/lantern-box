@@ -308,6 +308,46 @@ func TestCheckTimeouts(t *testing.T) {
 	require.ErrorContains(t, checkTimeouts(time.Second, Late{After: -time.Second, Timeout: time.Second}), "--late-after")
 }
 
+// heldRead is a socket whose reads block until release, then return n
+// bytes, and whose Close doesn't release them.
+type heldRead struct {
+	net.Conn
+	started chan struct{}
+	release chan int
+}
+
+func (h *heldRead) Read(b []byte) (int, error) {
+	close(h.started)
+	return <-h.release, nil
+}
+
+func (h *heldRead) Close() error { return nil }
+
+// A read in flight at Close is counted: the snapshot waits for it.
+func TestCounterWaitsForAReadInFlight(t *testing.T) {
+	h := &heldRead{started: make(chan struct{}), release: make(chan int)}
+	c := newCounter(h, false)
+	go c.Read(make([]byte, 100))
+	<-h.started
+	c.Close()
+	_, err := c.Read(make([]byte, 1))
+	require.ErrorIs(t, err, net.ErrClosed, "no read is admitted after Close")
+	got := make(chan totals, 1)
+	go func() { got <- c.totals() }()
+	select {
+	case <-got:
+		t.Fatal("the snapshot didn't wait for the read in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	h.release <- 42
+	select {
+	case tot := <-got:
+		require.EqualValues(t, 42, tot.in)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the snapshot never returned")
+	}
+}
+
 func TestParsePorts(t *testing.T) {
 	got, err := parsePorts("24101, 24102")
 	require.NoError(t, err)
