@@ -314,7 +314,7 @@ func TestUnpinnableCert(t *testing.T) {
 	for _, cert := range []string{"", "not a certificate", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
 		string(own) + string(own), string(own) + string(s.certPEM),
 		"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n" + string(own),
-		"junk\n" + string(own)} {
+		"junk\n" + string(own), " " + string(own)} {
 		j := job([]byte(emptySpec))
 		j.CertPEM = []byte(cert)
 		var out bytes.Buffer

@@ -107,14 +107,16 @@ func checkCert(certPEM []byte, name string) error {
 // key the client pins is never in doubt; an empty one fails here, before
 // any traffic.
 func parseCert(certPEM []byte) (*x509.Certificate, error) {
-	trimmed := bytes.TrimSpace(certPEM)
-	block, rest := pem.Decode(trimmed)
+	begin := bytes.Index(certPEM, []byte("-----BEGIN CERTIFICATE-----"))
+	block, rest := pem.Decode(certPEM)
 	switch {
 	case block == nil || block.Type != "CERTIFICATE":
 		return nil, errors.New("no PEM certificate to pin")
-	case !bytes.HasPrefix(trimmed, []byte("-----BEGIN CERTIFICATE-----")):
+	case begin < 0 || len(bytes.TrimSpace(certPEM[:begin])) > 0 || (begin > 0 && certPEM[begin-1] != '\n'):
+		// The marker must begin a line with only blank lines before it,
+		// as the server's TLS loader requires of the same file.
 		return nil, errors.New("something before the certificate to pin, perhaps a damaged one")
-	case len(bytes.TrimSpace(rest)) > 0 || bytes.Count(trimmed, []byte("-----BEGIN")) != 1:
+	case len(bytes.TrimSpace(rest)) > 0 || bytes.Count(certPEM, []byte("-----BEGIN")) != 1:
 		return nil, errors.New("more than the one certificate to pin")
 	}
 	return x509.ParseCertificate(block.Bytes)
