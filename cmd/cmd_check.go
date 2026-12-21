@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/getlantern/lantern-box/protocol/glamour"
+	"github.com/getlantern/lantern-box/protocol/hysteria2x"
 )
 
 var checkCmd = &cobra.Command{
@@ -37,8 +38,12 @@ func check(configPath string) error {
 	}
 	// A bad glamour spec only disables its outbound when a box starts, and
 	// glamour inbounds that conflict fail only at Start, so box.New below
-	// accepts both; a check refuses them.
+	// accepts both; a check refuses them. The same goes for a hysteria2x
+	// outbound's shaping.
 	if err := glamour.CheckOptions(options); err != nil {
+		return err
+	}
+	if err := hysteria2x.CheckOptions(options); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(boxCtx)

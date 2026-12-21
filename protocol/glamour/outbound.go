@@ -96,11 +96,11 @@ func validate(options option.GlamourOutboundOptions) (*glamour.Program, []byte, 
 	if options.Detour != "" {
 		return nil, nil, errors.New("detour is unsupported: the glamour outbound dials the network itself")
 	}
-	prog, err := compileSpec(options.Spec)
+	prog, err := CompileSpec(options.Spec)
 	if err != nil {
 		return nil, nil, err
 	}
-	key, err := decodeKey(options.Key)
+	key, err := DecodeKey(options.Key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -115,7 +115,8 @@ func validate(options option.GlamourOutboundOptions) (*glamour.Program, []byte, 
 	return prog, key, nil
 }
 
-func compileSpec(spec string) (*glamour.Program, error) {
+// CompileSpec compiles a glamour spec given as a JSON string.
+func CompileSpec(spec string) (*glamour.Program, error) {
 	if spec == "" {
 		return nil, errors.New("missing spec")
 	}
@@ -126,8 +127,8 @@ func compileSpec(spec string) (*glamour.Program, error) {
 	return prog, nil
 }
 
-// decodeKey decodes a base64 key. Its error never quotes the key.
-func decodeKey(s string) ([]byte, error) {
+// DecodeKey decodes a base64 key. Its error never quotes the key.
+func DecodeKey(s string) ([]byte, error) {
 	key, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
 		return nil, errors.New("key is not valid base64")
