@@ -9,6 +9,10 @@
 #   VERSION=1.2.3 REGIONS=eu-central-1,ap-northeast-1 lightsail-publish.sh build
 #   REGIONS=eu-central-1,ap-northeast-1 lightsail-publish.sh prune
 #
+# REGIONS=all means every region get-regions lists that this account can use,
+# with LIGHTSAIL_BUILD_REGION (default eu-central-1) first. get-regions also lists
+# opt-in regions the account hasn't enabled and regions Lightsail is still setting
+# up; those are skipped with a warning.
 # build: the first region in REGIONS is the build region.
 # prune: in each region, keeps the newest KEEP (default 3) lantern-box snapshots and
 #        deletes build instances and key pairs a killed run left (older than 6 hours).
@@ -44,6 +48,8 @@ log() { echo "==> $*" >&2; }
 die() { echo "::error::$*" >&2; exit 1; }
 
 REGION_LIST=()
+# REGIONS_ALL is set by parse_regions: whether REGIONS selected discovery.
+REGIONS_ALL=false
 parse_regions() {
   local r
   IFS=',' read -ra REGION_LIST <<<"${REGIONS:-}"
@@ -52,7 +58,32 @@ parse_regions() {
     [ -n "${REGION_LIST[$r]}" ] || unset 'REGION_LIST[r]'
   done
   REGION_LIST=("${REGION_LIST[@]}")
-  [ "${#REGION_LIST[@]}" -gt 0 ] || die "REGIONS is required (comma-separated Lightsail regions)"
+  [ "${#REGION_LIST[@]}" -gt 0 ] || die "REGIONS is required (comma-separated Lightsail regions, or all)"
+  REGIONS_ALL=false
+  [ "${REGION_LIST[*]}" = all ] || return 0
+  REGIONS_ALL=true
+  local first="${LIGHTSAIL_BUILD_REGION:-eu-central-1}" listed
+  listed=$(ls_aws get-regions --region "$first" | jq -r '.regions[].name') ||
+    die "could not list Lightsail regions"
+  REGION_LIST=()
+  grep -qxF -- "$first" <<<"$listed" && REGION_LIST=("$first")
+  for r in $listed; do
+    [ "$r" = "$first" ] && continue
+    if region_usable "$r"; then REGION_LIST+=("$r"); fi
+  done
+}
+
+# region_usable <region>: fails only when Lightsail answers that this account
+# can't use the region; any other error keeps it, so a real failure surfaces later.
+region_usable() {
+  local err
+  err=$(ls_aws get-key-pairs --region "$1" 2>&1 >/dev/null) && return 0
+  case "$err" in
+    *UnrecognizedClientException* | *RegionSetupInProgressException* | *OptInRequired*)
+      echo "::warning::skipping Lightsail region $1: not usable by this account (${err##*: })" >&2
+      return 1 ;;
+  esac
+  return 0
 }
 
 # TZ=UTC: the CLI prints timestamps in the local zone, and prune parses and
@@ -164,6 +195,8 @@ build() {
   : "${VERSION:?VERSION is required (image label, e.g. 1.2.3)}"
   timeout --version >/dev/null 2>&1 || die "needs GNU timeout (coreutils)"
   parse_regions
+  ! $REGIONS_ALL || [ "${REGION_LIST[0]:-}" = "${LIGHTSAIL_BUILD_REGION:-eu-central-1}" ] ||
+    die "build region ${LIGHTSAIL_BUILD_REGION:-eu-central-1} is not a Lightsail region for this account"
   local regions=("${REGION_LIST[@]}")
   BUILD_REGION="${regions[0]}"
   local name build

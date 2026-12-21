@@ -320,12 +320,15 @@ Lightsail can't import images and Packer has no Lightsail builder, so the image 
    cloud-init state, machine-id, SSH host keys and the build key go.
 3. Stop the instance, snapshot it as `lantern-box-<version>-<UTC timestamp>-<random>`
    (periods in the version become `-`), and copy
-   the snapshot to every region in the workflow's `LIGHTSAIL_REGIONS`. The build
+   the snapshot to every region in the workflow's `LIGHTSAIL_REGIONS`: `all`, every
+   region Lightsail lists that the account can use (opt-in regions it hasn't enabled, and
+   regions Lightsail is still setting up, are skipped with a warning). The build
    instance and its key pair are deleted when the script exits, best effort; the next
    `prune` run removes any older than 6 hours that a killed run or failed delete left.
 
 lantern-cloud's Lightsail provider launches from the newest available `lantern-box-*`
-snapshot in a region. `lightsail-publish.sh prune` keeps the newest three available per region and deletes failed ones.
+snapshot in a region. `lightsail-publish.sh prune` keeps the newest `KEEP` available per region (1 in CI, so each region holds
+the previous image and the new one after a build) and deletes failed ones.
 
 CI reads `LIGHTSAIL_AWS_ACCESS_KEY_ID` and `LIGHTSAIL_AWS_SECRET_ACCESS_KEY`, the key of the
 IAM user `lantern-box-lightsail-image`. Its policy:
