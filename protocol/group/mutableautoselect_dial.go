@@ -210,7 +210,12 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 		if err != nil {
 			return none, err
 		}
-		return k.dial(ctx, origin.out)
+		conn, err := k.dial(ctx, origin.out)
+		if err == nil && s.isClosed() {
+			conn.Close()
+			return none, net.ErrClosed
+		}
+		return conn, err
 	}
 	// A trial due goes first: the probes a release waits on can't decide.
 	trial, ok := s.takeTrial(network)

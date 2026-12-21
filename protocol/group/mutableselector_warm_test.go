@@ -13,6 +13,10 @@ import (
 	"github.com/getlantern/lantern-box/option"
 )
 
+type selectorTestDNSRouter struct{ adapter.DNSRouter }
+
+func (selectorTestDNSRouter) ClearCache() {}
+
 type warmableOutbound struct {
 	*mockOutbound
 	warmups int
@@ -27,11 +31,13 @@ func TestMutableSelectorWarmsOnlyActiveSelection(t *testing.T) {
 			second := &warmableOutbound{mockOutbound: &mockOutbound{tag: "second"}}
 			mgr := newSyncOutboundManager(first, second)
 			ctx := service.ContextWith[adapter.OutboundManager](t.Context(), mgr)
+			ctx = service.ContextWith[adapter.DNSRouter](ctx, selectorTestDNSRouter{})
 			logger := log.NewNOPFactory().Logger()
 			out, err := NewMutableSelector(ctx, nil, logger, "manual", option.MutableSelectorOutboundOptions{Outbounds: []string{"first", "second"}})
 			require.NoError(t, err)
 			s := out.(*MutableSelector)
-			service.MustRegisterPtr(ctx, clashmode.NewManager(ctx, logger, mode, []string{"auto", "manual"}))
+			modes := clashmode.NewManager(ctx, logger, mode, []string{"auto", "manual"})
+			service.MustRegisterPtr(ctx, modes)
 
 			for _, stage := range adapter.ListStartStages {
 				require.NoError(t, adapter.LegacyStart(s, stage))
@@ -50,6 +56,10 @@ func TestMutableSelectorWarmsOnlyActiveSelection(t *testing.T) {
 				assert.Zero(t, first.warmups)
 				require.True(t, s.SelectOutbound("second"))
 				assert.Zero(t, second.warmups)
+				modes.SetMode("manual")
+				require.True(t, s.SelectOutbound("first"))
+				assert.Equal(t, 1, replacement.warmups)
+				assert.Zero(t, second.warmups, "switching modes must not warm the previous selection")
 				return
 			}
 			assert.Equal(t, 1, first.warmups)

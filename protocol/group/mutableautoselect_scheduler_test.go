@@ -456,7 +456,7 @@ func TestSchedulerSkippedConfirmationPreservesMeasurement(t *testing.T) {
 		obs["a"].dial = func(context.Context) (net.Conn, error) { return nil, adapter.ErrProbeSkipped }
 		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "b")
 		synctest.Wait()
-		require.Greater(t, state.skipSequence, previous.sequence)
+		require.Greater(t, state.skip.sequence, previous.sequence)
 		require.Same(t, previous, state.outcome)
 		require.False(t, state.confirmationPending)
 		require.Zero(t, state.firstConfirmFailedAt)
@@ -514,6 +514,51 @@ func TestSchedulerSkippedReplacementEndsConfirmation(t *testing.T) {
 		require.Empty(t, s.pendingConfirmedFailure.tag)
 		require.Zero(t, s.outageSince)
 	})
+}
+
+func TestSchedulerProbesPreviouslySkippedReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, obs := newConfirmationTestMUR(t, "a", "b")
+		obs["a"].dial = denyDial
+		obs["b"].dial = func(context.Context) (net.Conn, error) { return nil, adapter.ErrProbeSkipped }
+		requestTestProbes(s, []string{"b"}, probeForced)
+		synctest.Wait()
+
+		time.Sleep(time.Second)
+		obs["b"].dial = func(context.Context) (net.Conn, error) { return probeResponderConn(), nil }
+		s.requestFailureConfirmation(s.originAt("a", s.networkGeneration.Load()), "")
+		synctest.Wait()
+		require.Equal(t, "b", s.Now())
+		require.Empty(t, s.pendingConfirmedFailure.tag)
+	})
+}
+
+func TestSchedulerSkipScope(t *testing.T) {
+	for _, change := range []string{"new failure", "new network", "new URL"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, obs := newSchedulerTest(t, "b")
+				obs["b"].dial = func(context.Context) (net.Conn, error) { return nil, adapter.ErrProbeSkipped }
+				since := time.Now()
+				requestTestProbes(s, []string{"b"}, probeForced)
+				synctest.Wait()
+				require.False(t, s.needsReplacementProbeLocked("b", since))
+				require.False(t, s.canProbeForReleaseLocked("b", since))
+
+				switch change {
+				case "new failure":
+					time.Sleep(time.Second)
+					since = time.Now()
+				case "new network":
+					s.advanceNetworkLocked()
+				case "new URL":
+					s.defaultURL = "http://new.test/"
+				}
+				require.True(t, s.needsReplacementProbeLocked("b", since))
+				require.True(t, s.canProbeForReleaseLocked("b", since))
+			})
+		})
+	}
 }
 
 func TestSchedulerSkippedProbeDoesNotCountAsUserFailure(t *testing.T) {

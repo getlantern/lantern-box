@@ -60,6 +60,13 @@ type probeOutcome struct {
 	lastResort bool
 }
 
+type probeSkip struct {
+	sequence   uint64
+	started    time.Time
+	generation uint64
+	url        string
+}
+
 type probeAttempt struct {
 	sequence     uint64
 	tag          string
@@ -158,6 +165,18 @@ func (s *MutableAutoSelect) scopeCurrentLocked(tag, url string, generation uint6
 
 func (s *MutableAutoSelect) outcomeCurrentLocked(tag string, outcome *probeOutcome) bool {
 	return s.scopeCurrentLocked(tag, outcome.url, outcome.generation, outcome.lastResort)
+}
+
+// skippedSinceLocked counts skips only on the same network, even for last resorts.
+func (s *MutableAutoSelect) skippedSinceLocked(tag string, sequence uint64) bool {
+	state := s.members[tag]
+	return state != nil && state.skip.sequence > sequence &&
+		s.scopeCurrentLocked(tag, state.skip.url, state.skip.generation, false)
+}
+
+// skippedForReleaseLocked limits a skip to the failure that requested the probe.
+func (s *MutableAutoSelect) skippedForReleaseLocked(tag string, since time.Time) bool {
+	return s.skippedSinceLocked(tag, 0) && !s.members[tag].skip.started.Before(since)
 }
 
 // currentOutcomeLocked returns tag's latest probe outcome if it is current
@@ -356,7 +375,12 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 			state.firstConfirmFailedAt = time.Time{}
 		}
 		s.probeSequence++
-		state.skipSequence = s.probeSequence
+		state.skip = probeSkip{
+			sequence:   s.probeSequence,
+			started:    attempt.started,
+			generation: attempt.generation,
+			url:        attempt.url,
+		}
 		s.tryPendingConfirmedSwitchLocked()
 		s.reselectUDPLocked()
 		return
@@ -438,7 +462,7 @@ func (s *MutableAutoSelect) recordProbeOutcomeLocked(tag string, outcome *probeO
 	s.probeSequence++
 	outcome.sequence = s.probeSequence
 	outcome.completed = time.Now()
-	s.members[tag].skipSequence = 0
+	s.members[tag].skip = probeSkip{}
 	s.members[tag].outcome = outcome
 	forgiven := !outcome.success && s.startedInOutageLocked(outcome.started)
 	s.mutateHistoryLocked(tag, func(h *localHistory, now time.Time) bool {
@@ -527,7 +551,7 @@ func (s *MutableAutoSelect) waiterFinishedLocked(waiter *probeWaiter) bool {
 		if state == nil || state.membershipID != member.membershipID || s.stuckProbeLocked(state.outbound) {
 			continue
 		}
-		if state.skipSequence > waiter.sequence && state.need == probeNotNeeded {
+		if s.skippedSinceLocked(tag, waiter.sequence) && state.need == probeNotNeeded {
 			continue
 		}
 		outcome := state.outcome
@@ -590,20 +614,33 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 	if s.isClosed() || s.paused() || s.waiterScopeChangedLocked(waiter) {
 		return
 	}
-	waiter.counted = true
 	reachable := 0
+	var skipped, attempted bool
 	// The waiter's members decide when to stop waiting, but any current
 	// member counts, so one added or re-added meanwhile isn't overlooked.
 	for _, tag := range s.tags {
 		state := s.members[tag]
-		if state == nil || state.outcome == nil || s.behaviorOf(state.outbound).lastResort || s.stuckProbeLocked(state.outbound) {
+		if state == nil {
 			continue
 		}
-		outcome := state.outcome
+		if s.stuckProbeLocked(state.outbound) {
+			attempted = true
+			continue
+		}
 		member, inSnapshot := waiter.members[tag]
-		acceptedFresh := inSnapshot && member.membershipID == state.membershipID && outcome == member.fresh
-		if (acceptedFresh || outcome.sequence > waiter.sequence) && s.outcomeCurrentLocked(tag, outcome) && waiter.successWithinBudget(outcome) {
-			reachable++
+		sameMember := inSnapshot && member.membershipID == state.membershipID
+		outcome := s.currentOutcomeLocked(tag)
+		switch {
+		case outcome != nil && (outcome.sequence > waiter.sequence || sameMember && outcome == member.fresh):
+			attempted = true
+			if !s.behaviorOf(state.outbound).lastResort && waiter.successWithinBudget(outcome) {
+				reachable++
+			}
+		case state.need == probeNotNeeded && s.skippedSinceLocked(tag, waiter.sequence):
+			skipped = true
+		case sameMember:
+			// The ladder budget expired before this member answered.
+			attempted = true
 		}
 	}
 	// A hard-demoted or stuck last resort ranks demoteHard, and its probe
@@ -622,6 +659,10 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 			reachable++
 		}
 	}
+	if reachable == 0 && skipped && !attempted {
+		return
+	}
+	waiter.counted = true
 	if waiter.source == "ladder" {
 		s.logger.Info("ladder complete: reachable=" + strconv.Itoa(reachable))
 	} else {
@@ -785,8 +826,11 @@ func (s *MutableAutoSelect) probeTCPReplacementsLocked(tag string, since time.Ti
 // needsReplacementProbeLocked reports whether a replacement still needs a fresh result.
 // An idle member cannot settle the switch with another background probe.
 func (s *MutableAutoSelect) needsReplacementProbeLocked(tag string, since time.Time) bool {
-	state := s.members[tag]
-	return state != nil && state.skipSequence == 0 && (state.outcome == nil || state.outcome.completed.Before(since))
+	if s.members[tag] == nil || s.skippedForReleaseLocked(tag, since) {
+		return false
+	}
+	outcome := s.currentOutcomeLocked(tag)
+	return outcome == nil || outcome.completed.Before(since)
 }
 
 func (s *MutableAutoSelect) probeReplacementsLocked(pool []rankedCandidate, since time.Time) bool {

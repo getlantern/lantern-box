@@ -354,12 +354,14 @@ type urlTestGroup struct {
 	// awaitingProbe maps a replaced member's tag to the new outbound while its
 	// first probe is in flight, so selection keeps it despite having no history.
 	awaitingProbe isync.TypedMap[string, A.Outbound]
-	started       bool
-	isAlive       bool
-	idleTimer     *time.Timer
-	lastActive    common.TypedValue[time.Time]
-	pauseC        chan struct{}
-	cancel        context.CancelFunc
+	// Skipped members remain dialable but cannot outrank a measured route.
+	skipped    isync.TypedMap[string, A.Outbound]
+	started    bool
+	isAlive    bool
+	idleTimer  *time.Timer
+	lastActive common.TypedValue[time.Time]
+	pauseC     chan struct{}
+	cancel     context.CancelFunc
 }
 
 func newURLTestGroup(
@@ -512,6 +514,7 @@ func (g *urlTestGroup) Replace(tags []string) (n int, err error) {
 		g.outbounds.Store(tag, outbound)
 		g.history.DeleteURLTestHistory(tag)
 		g.awaitingProbe.Delete(tag)
+		g.skipped.Delete(tag)
 		// A nested group probes its own members.
 		if _, isGroup := outbound.(A.OutboundGroup); !isGroup && g.started {
 			g.awaitingProbe.Store(tag, outbound)
@@ -560,6 +563,7 @@ func (g *urlTestGroup) SetURLOverrides(overrides map[string]string) {
 			continue
 		}
 		g.urlOverrides[tag] = u
+		g.skipped.Delete(tag)
 		// Otherwise a tag tested within the interval is skipped and never
 		// probes its new URL.
 		g.history.DeleteURLTestHistory(tag)
@@ -589,6 +593,7 @@ func (g *urlTestGroup) Remove(tags []string) (n int, err error) {
 		delete(g.urlOverrides, tag)
 		g.history.DeleteURLTestHistory(tag)
 		g.awaitingProbe.Delete(tag)
+		g.skipped.Delete(tag)
 		n++
 	}
 	g.tags = g.tags[:0]
@@ -752,18 +757,10 @@ func (g *urlTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 				g.logger.Debug("dropping result for overridden URL", "tag", realTag)
 				return nil, nil
 			}
+			g.recordProbeLocked(member, realTag, t, err)
 			if err != nil {
-				if !errors.Is(err, adapter.ErrProbeSkipped) {
-					g.logger.Debug("outbound unavailable", "tag", realTag, "error", err)
-				}
-				g.history.DeleteURLTestHistory(realTag)
 				return nil, nil
 			}
-			g.logger.Debug("outbound available", "tag", realTag, "delay_ms", t)
-			g.history.StoreURLTestHistory(realTag, &A.URLTestHistory{
-				Time:  time.Now(),
-				Delay: t,
-			})
 			resultAccess.Lock()
 			result[tag] = t
 			resultAccess.Unlock()
@@ -802,23 +799,33 @@ func (g *urlTestGroup) probeReplacement(tag string, member A.Outbound, testURL s
 		return
 	}
 	g.awaitingProbe.CompareAndDelete(tag, member)
-	if err != nil {
-		if !errors.Is(err, adapter.ErrProbeSkipped) {
-			g.logger.Debug("replaced outbound unavailable", "tag", tag, "error", err)
-		}
-		g.history.DeleteURLTestHistory(tag)
-	} else {
-		g.logger.Debug("replaced outbound available", "tag", tag, "delay_ms", t)
-		g.history.StoreURLTestHistory(tag, &A.URLTestHistory{Time: time.Now(), Delay: t})
-	}
+	g.recordProbeLocked(member, tag, t, err)
 	g.selection.Unlock()
 	g.updateSelected()
+}
+
+// recordProbeLocked invalidates stale latency on a skip without treating the member as failed.
+func (g *urlTestGroup) recordProbeLocked(member A.Outbound, tag string, delay uint16, err error) {
+	if errors.Is(err, adapter.ErrProbeSkipped) {
+		g.skipped.Store(member.Tag(), member)
+		g.history.DeleteURLTestHistory(tag)
+		return
+	}
+	g.skipped.Delete(member.Tag())
+	if err != nil {
+		g.logger.Debug("outbound unavailable", "tag", tag, "error", err)
+		g.history.DeleteURLTestHistory(tag)
+		return
+	}
+	g.logger.Debug("outbound available", "tag", tag, "delay_ms", delay)
+	g.history.StoreURLTestHistory(tag, &A.URLTestHistory{Time: time.Now(), Delay: delay})
 }
 
 // markFailedAndReselect drops the URL-test history for outbound and recomputes
 // the selection.
 func (g *urlTestGroup) markFailedAndReselect(outbound A.Outbound) {
 	g.awaitingProbe.CompareAndDelete(outbound.Tag(), outbound)
+	g.skipped.CompareAndDelete(outbound.Tag(), outbound)
 	g.history.DeleteURLTestHistory(realTag(outbound))
 	g.updateSelected()
 }
@@ -848,12 +855,13 @@ func (g *urlTestGroup) updateSelectedLocked() {
 
 // pickBestOutbound returns the lowest-latency outbound supporting network,
 // preferring current within tolerance. Outbounds whose realTag is in excluded
-// are skipped (excluded may be nil). Falls back to any non-current candidate
-// when no outbound has URL-test history.
+// are skipped (excluded may be nil). Without a measurement, a skipped
+// member takes precedence over one that may have failed.
 func (g *urlTestGroup) pickBestOutbound(network string, current A.Outbound, excluded map[string]bool) A.Outbound {
 	var (
 		minDelay    uint16
 		minOutbound A.Outbound
+		idle        A.Outbound
 	)
 	if current != nil && !excluded[realTag(current)] && slices.Contains(current.Network(), network) {
 		if history := g.history.LoadURLTestHistory(realTag(current)); history != nil {
@@ -874,6 +882,9 @@ func (g *urlTestGroup) pickBestOutbound(network string, current A.Outbound, excl
 		}
 		history := g.history.LoadURLTestHistory(rTag)
 		if history == nil {
+			if skipped, ok := g.skipped.Load(outbound.Tag()); ok && skipped == outbound && (idle == nil || outbound == current) {
+				idle = outbound
+			}
 			continue
 		}
 		if minDelay == 0 || minDelay > history.Delay+g.tolerance {
@@ -883,6 +894,9 @@ func (g *urlTestGroup) pickBestOutbound(network string, current A.Outbound, excl
 	}
 	if minOutbound != nil {
 		return minOutbound
+	}
+	if idle != nil {
+		return idle
 	}
 	// Reaching this loop means no candidate has URL-test history. Skip current:
 	// any other choice is no worse, and avoids re-picking an outbound just
@@ -1000,8 +1014,11 @@ func urlTestGET(ctx context.Context, link string, detour N.Dialer) (uint16, erro
 	if err != nil {
 		return 0, err
 	}
-	io.Copy(io.Discard, resp.Body)
+	_, err = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
+	if errors.Is(err, adapter.ErrProbeSkipped) {
+		return 0, adapter.ErrProbeSkipped
+	}
 	return uint16(time.Since(start) / time.Millisecond), nil
 }
 

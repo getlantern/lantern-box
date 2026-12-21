@@ -148,6 +148,38 @@ func TestURLTestGroupSkippedAttempts(t *testing.T) {
 	}
 }
 
+func TestURLTestGroupSkippedSoleMemberRemainsDialable(t *testing.T) {
+	mode := retryModes[0]
+	child, members := newRetryRig(mode, t.Context(), map[string]uint16{"ub": 10}, "ub")
+	out := members["ub"]
+	out.dial = func(ctx context.Context) (net.Conn, error) {
+		if lbAdapter.IsBackgroundProbe(ctx) {
+			return nil, lbAdapter.ErrProbeSkipped
+		}
+		return &net.IPConn{}, nil
+	}
+	child.group.url = "http://probe.test/"
+	child.group.outboundMgr = newSyncOutboundManager(out)
+	child.group.updateSelected()
+	parent, _ := newRetryRig(mode, t.Context(), map[string]uint16{child.Tag(): 10}, child.Tag())
+	parent.group.outbounds.Store(child.Tag(), child)
+	mode.setSelected(parent.group, child)
+
+	child.group.CheckOutbounds(true)
+	require.Equal(t, "ub", child.Now())
+	require.Nil(t, child.group.history.LoadURLTestHistory("ub"))
+	child.group.awaitingProbe.Store("ub", out)
+	child.group.probeReplacement("ub", out, child.group.url)
+	require.Equal(t, "ub", child.Now())
+	conn, err := mode.invoke(parent, t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, conn)
+
+	out.dial = denyDial
+	child.group.CheckOutbounds(true)
+	require.Empty(t, child.Now())
+}
+
 func TestURLTestGroupSkippedProbeYieldsToMeasuredMember(t *testing.T) {
 	out := &mockOutbound{tag: "ub", dial: func(ctx context.Context) (net.Conn, error) {
 		assert.True(t, lbAdapter.IsBackgroundProbe(ctx))
