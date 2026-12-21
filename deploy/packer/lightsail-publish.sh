@@ -48,6 +48,8 @@ log() { echo "==> $*" >&2; }
 die() { echo "::error::$*" >&2; exit 1; }
 
 REGION_LIST=()
+# REGIONS_ALL is set by parse_regions: whether REGIONS selected discovery.
+REGIONS_ALL=false
 parse_regions() {
   local r
   IFS=',' read -ra REGION_LIST <<<"${REGIONS:-}"
@@ -57,7 +59,9 @@ parse_regions() {
   done
   REGION_LIST=("${REGION_LIST[@]}")
   [ "${#REGION_LIST[@]}" -gt 0 ] || die "REGIONS is required (comma-separated Lightsail regions, or all)"
+  REGIONS_ALL=false
   [ "${REGION_LIST[*]}" = all ] || return 0
+  REGIONS_ALL=true
   local first="${LIGHTSAIL_BUILD_REGION:-eu-central-1}" listed
   listed=$(ls_aws get-regions --region "$first" | jq -r '.regions[].name') ||
     die "could not list Lightsail regions"
@@ -191,7 +195,7 @@ build() {
   : "${VERSION:?VERSION is required (image label, e.g. 1.2.3)}"
   timeout --version >/dev/null 2>&1 || die "needs GNU timeout (coreutils)"
   parse_regions
-  [ "${REGIONS:-}" != all ] || [ "${REGION_LIST[0]}" = "${LIGHTSAIL_BUILD_REGION:-eu-central-1}" ] ||
+  ! $REGIONS_ALL || [ "${REGION_LIST[0]:-}" = "${LIGHTSAIL_BUILD_REGION:-eu-central-1}" ] ||
     die "build region ${LIGHTSAIL_BUILD_REGION:-eu-central-1} is not a Lightsail region for this account"
   local regions=("${REGION_LIST[@]}")
   BUILD_REGION="${regions[0]}"

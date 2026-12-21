@@ -310,6 +310,13 @@ has "$CALLS" "get-instance-snapshots --region eu-west-1"; expect "prune visits e
 run env REGIONS=all FAKE_REGIONS="us-east-1 eu-west-1" VERSION=1.2.3 bash "$PUBLISH" build
 expect "a build region Lightsail doesn't list fails" "$(failed)" "rc=$RC"
 lacks "$CALLS" "import-key-pair"; expect "before creating anything" $? "$CALLS"
+for sel in " all " "all," ",all"; do
+  run env REGIONS="$sel" FAKE_REGIONS="us-east-1 eu-west-1" VERSION=1.2.3 bash "$PUBLISH" build
+  expect "REGIONS='$sel' still requires the build region" "$(failed)" "rc=$RC"
+  lacks "$CALLS" "import-key-pair"; expect "REGIONS='$sel' creates nothing" $? "$CALLS"
+done
+run env REGIONS=" all " FAKE_REGIONS="us-east-1 eu-central-1" VERSION=1.2.3 bash "$PUBLISH" build
+has "$CALLS" "create-instances --region eu-central-1"; expect "REGIONS=' all ' builds in the build region" $? "$CALLS"
 run env REGIONS=all FAKE_REGIONS_FAIL=1 VERSION=1.2.3 bash "$PUBLISH" build
 expect "a failed region listing fails the build" "$(failed)" "rc=$RC"
 

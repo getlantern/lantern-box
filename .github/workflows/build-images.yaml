@@ -192,7 +192,7 @@ jobs:
     needs: prepare
     steps:
       - name: Checkout
-        if: contains(needs.prepare.outputs.matrix, 'oracle-oci') || contains(needs.prepare.outputs.matrix, 'alicloud-ecs') || contains(needs.prepare.outputs.matrix, 'lightsail')
+        if: contains(needs.prepare.outputs.matrix, 'oracle-oci') || contains(needs.prepare.outputs.matrix, 'alicloud-ecs')
         uses: actions/checkout@v6
 
       - name: Prune old Linode images
@@ -235,18 +235,6 @@ jobs:
               exit 1
             fi
           fi
-
-      - name: Prune old Lightsail snapshots
-        if: ${{ !cancelled() && contains(needs.prepare.outputs.matrix, 'lightsail') }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.LIGHTSAIL_AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.LIGHTSAIL_AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: eu-central-1
-          REGIONS: ${{ env.LIGHTSAIL_REGIONS }}
-          # Prune runs before the build, so each region keeps this snapshot plus
-          # the new one: deleting a bad new snapshot rolls back to it.
-          KEEP: 1
-        run: bash deploy/packer/lightsail-publish.sh prune
 
       - name: Prune old gcore images
         if: ${{ !cancelled() && contains(needs.prepare.outputs.matrix, 'gcore') }}
@@ -876,6 +864,7 @@ jobs:
         run: bash deploy/packer/gcore-storage.sh cleanup
 
       - name: Verify Lightsail credentials
+        id: ls_creds
         if: matrix.builder == 'lightsail'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.LIGHTSAIL_AWS_ACCESS_KEY_ID }}
@@ -886,8 +875,24 @@ jobs:
             exit 1
           fi
 
-      - name: Build Lightsail snapshot
+      # Here, not in the prune job: this job's concurrency group serializes it with
+      # other runs' Lightsail builds, so a prune never deletes the image a build in
+      # progress relies on as its rollback.
+      - name: Prune old Lightsail snapshots
         if: matrix.builder == 'lightsail'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.LIGHTSAIL_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.LIGHTSAIL_AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: eu-central-1
+          REGIONS: ${{ env.LIGHTSAIL_REGIONS }}
+          # Runs before the build, so each region keeps this snapshot plus the
+          # new one: deleting a bad new snapshot rolls back to it.
+          KEEP: 1
+        run: bash deploy/packer/lightsail-publish.sh prune
+
+      - name: Build Lightsail snapshot
+        # A failed prune still lets the build run; the job still ends red.
+        if: ${{ !cancelled() && matrix.builder == 'lightsail' && steps.ls_creds.outcome == 'success' }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.LIGHTSAIL_AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.LIGHTSAIL_AWS_SECRET_ACCESS_KEY }}
