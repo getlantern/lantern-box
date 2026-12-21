@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -292,7 +293,9 @@ func TestServerCertWritesBothOrNeither(t *testing.T) {
 	require.Equal(t, k, onDisk)
 	st, err := os.Stat(key)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+	if runtime.GOOS != "windows" { // Windows reports writable files as 0666
+		require.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+	}
 	left, err = os.ReadDir(certDir)
 	require.NoError(t, err)
 	require.Len(t, left, 1, "no temporary file is left")
@@ -384,7 +387,9 @@ func TestServerCert(t *testing.T) {
 	require.NoError(t, checkCert(c1, "blocked.example"))
 	st, err := os.Stat(key)
 	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+	if runtime.GOOS != "windows" { // Windows reports writable files as 0666
+		require.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+	}
 	c2, k2, err := serverCert(cert, key, "blocked.example")
 	require.NoError(t, err)
 	require.Equal(t, c1, c2)
