@@ -67,10 +67,10 @@ func (j Job) outboundJSON(srv *net.UDPAddr) ([]byte, error) {
 		return nil, fmt.Errorf("--cert: %w", err)
 	}
 	tlsOpts := map[string]any{
-		"enabled":                        true,
-		"server_name":                    j.SNI,
+		"enabled":                       true,
+		"server_name":                   j.SNI,
 		"certificate_public_key_sha256": []string{base64.StdEncoding.EncodeToString(pin)},
-		"curve_preferences": curves,
+		"curve_preferences":             curves,
 	}
 	if j.Timeout > 0 {
 		tlsOpts["handshake_timeout"] = j.Timeout.String()

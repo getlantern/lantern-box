@@ -19,7 +19,19 @@ type ArrivalLog struct {
 	w      io.Writer
 	report io.Writer
 	err    error
+	// lost gets the error when the report itself can't be written: the
+	// coordinator would never learn the batch is void, so the server must
+	// stop instead.
+	lost chan error
 }
+
+// newArrivalLog logs to w and reports a failure on report.
+func newArrivalLog(w, report io.Writer) *ArrivalLog {
+	return &ArrivalLog{w: w, report: report, lost: make(chan error, 1)}
+}
+
+// Lost receives the error if the log's failure couldn't be reported.
+func (l *ArrivalLog) Lost() <-chan error { return l.lost }
 
 // ArrivalsErrorPrefix starts the line a server prints when its arrival log
 // fails (circumvolve's coordinator.ARRIVALS_ERROR).
@@ -55,7 +67,17 @@ func (l *ArrivalLog) record(b []byte, from net.Addr, port int) {
 	if err != nil && l.err == nil {
 		l.err = err
 		if l.report != nil {
-			fmt.Fprintf(l.report, "%s%v\n", ArrivalsErrorPrefix, err)
+			line := fmt.Sprintf("%s%v\n", ArrivalsErrorPrefix, err)
+			n, rerr := io.WriteString(l.report, line)
+			if rerr == nil && n < len(line) {
+				rerr = io.ErrShortWrite
+			}
+			if rerr != nil && l.lost != nil {
+				select {
+				case l.lost <- fmt.Errorf("reporting the arrival log's failure (%v): %w", err, rerr):
+				default:
+				}
+			}
 		}
 	}
 }

@@ -139,7 +139,7 @@ func main() {
 			if err != nil {
 				exit(1, err)
 			}
-			log = &ArrivalLog{w: f, report: os.Stdout}
+			log = newArrivalLog(f, os.Stdout)
 		}
 		var bound []string
 		for _, a := range addrs {
@@ -159,7 +159,11 @@ func main() {
 		if _, err := fmt.Println(readyLine(bound)); err != nil {
 			exit(outputFailed, err)
 		}
-		select {}
+		var lost <-chan error // nil, which never receives, without a log
+		if log != nil {
+			lost = log.Lost()
+		}
+		exit(outputFailed, <-lost)
 	case "client":
 		if *certPath == "" {
 			exit(2, fmt.Errorf("the client needs --cert, the server's certificate to pin"))

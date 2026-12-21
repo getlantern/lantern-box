@@ -3,9 +3,9 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
-	"crypto/sha256"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -107,11 +107,14 @@ func checkCert(certPEM []byte, name string) error {
 // key the client pins is never in doubt; an empty one fails here, before
 // any traffic.
 func parseCert(certPEM []byte) (*x509.Certificate, error) {
-	block, rest := pem.Decode(certPEM)
-	if block == nil || block.Type != "CERTIFICATE" {
+	trimmed := bytes.TrimSpace(certPEM)
+	block, rest := pem.Decode(trimmed)
+	switch {
+	case block == nil || block.Type != "CERTIFICATE":
 		return nil, errors.New("no PEM certificate to pin")
-	}
-	if len(bytes.TrimSpace(rest)) > 0 {
+	case !bytes.HasPrefix(trimmed, []byte("-----BEGIN CERTIFICATE-----")):
+		return nil, errors.New("something before the certificate to pin, perhaps a damaged one")
+	case len(bytes.TrimSpace(rest)) > 0 || bytes.Count(trimmed, []byte("-----BEGIN")) != 1:
 		return nil, errors.New("more than the one certificate to pin")
 	}
 	return x509.ParseCertificate(block.Bytes)

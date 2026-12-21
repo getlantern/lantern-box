@@ -147,6 +147,15 @@ func TestArrivalLogReportsWriteFailures(t *testing.T) {
 		require.Equal(t, 1, strings.Count(got, ArrivalsErrorPrefix), got)
 		require.True(t, strings.HasPrefix(got, "arrivals-error "), got)
 	}
+	// A report that can't be written either reaches the server's loop.
+	l := newArrivalLog(failingWriter{}, failingWriter{})
+	l.record([]byte("one"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, 1)
+	select {
+	case err := <-l.Lost():
+		require.ErrorContains(t, err, "disk full")
+	default:
+		t.Fatal("a lost report wasn't signalled")
+	}
 	ok := &ArrivalLog{w: &syncBuffer{}, report: &syncBuffer{}}
 	ok.record([]byte("x"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}, 1)
 	require.NoError(t, ok.Err())
