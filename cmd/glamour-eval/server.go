@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,8 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	box "github.com/getlantern/lantern-box"
+	lbOption "github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/hysteria2x"
 )
 
 // normalize stands where the hysteria2x inbound's Initial normalizer will
@@ -67,6 +70,17 @@ func serverObfs(prog *glamour.Program, key []byte) (stockObfs, error) {
 	return stockObfs{}, fmt.Errorf("spec class %s needs the hysteria2x inbound's Initial normalizer, which isn't built: glamour-eval's server is a stock hysteria2 inbound, so only client_only and stock_compatible specs run", prog.Class())
 }
 
+// clientRuns reports why the hysteria2x outbound, glamour-eval's client,
+// would refuse prog, by the outbound's own check, so a server never says
+// ready for a spec no run could dial.
+func clientRuns(prog *glamour.Program, key []byte) error {
+	opts := lbOption.Hysteria2XOutboundOptions{Shaping: string(prog.CanonicalJSON())}
+	if len(key) > 0 {
+		opts.ShapingKey = base64.StdEncoding.EncodeToString(key)
+	}
+	return hysteria2x.CheckShaping(opts)
+}
+
 // Serve runs a stock hysteria2 inbound for prog on pc, with an echo
 // service behind it, presenting certPEM. It is the sing-quic service that
 // sing-box's hysteria2 inbound runs, with its defaults, started on a socket
@@ -75,6 +89,9 @@ func serverObfs(prog *glamour.Program, key []byte) (stockObfs, error) {
 func Serve(prog *glamour.Program, key, certPEM, keyPEM []byte, pc net.PacketConn) (io.Closer, error) {
 	obfs, err := serverObfs(prog, key)
 	if err != nil {
+		return nil, &StageError{StageServe, err}
+	}
+	if err := clientRuns(prog, key); err != nil {
 		return nil, &StageError{StageServe, err}
 	}
 	npc, err := normalize(prog, key, pc)

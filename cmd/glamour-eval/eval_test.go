@@ -26,9 +26,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -266,9 +268,36 @@ func TestEchoMustMatch(t *testing.T) {
 // The loopback mode runs one transfer to a server in the process.
 func TestLoopback(t *testing.T) {
 	requireDone(t, Loopback(job([]byte(emptySpec))), false)
+	unkeyed := job([]byte(emptySpec))
+	unkeyed.Key = nil
+	requireDone(t, Loopback(unkeyed), false)
 	r := Loopback(job(builtin(t, "initial-decoy")))
 	require.Equal(t, StageCompile, r.Stage)
 	require.Contains(t, r.Error, "spec class engine")
+}
+
+// Loopback closes the socket it listens on, so repeated calls in one
+// process don't leak them.
+func TestLoopbackClosesItsSockets(t *testing.T) {
+	openFDs := func() int {
+		n := 0
+		var st syscall.Stat_t
+		for fd := range 4096 {
+			if syscall.Fstat(fd, &st) == nil {
+				n++
+			}
+		}
+		return n
+	}
+	requireDone(t, Loopback(job([]byte(emptySpec))), false)
+	// A leaked socket is closed only by its finalizer, so the collector
+	// stays off while the sockets are counted.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	before := openFDs()
+	for range 10 {
+		requireDone(t, Loopback(job([]byte(emptySpec))), false)
+	}
+	require.LessOrEqual(t, openFDs(), before+3, "ten loopbacks left sockets open")
 }
 
 // A spec hysteria2x refuses fails the job at once, with one compile-stage
@@ -279,9 +308,12 @@ func TestRefusedSpec(t *testing.T) {
 		string(builtin(t, "initial-decoy")):                      "spec class engine",
 		`{"shaping":1,"bogus":1}`:                                "unknown field",
 		`{"shaping":1,"transport":{"quic":{"versions":["v2"]}}}`: "transport knobs",
+		"":       "empty spec",
+		" \n\t ": "empty spec",
 	} {
 		var out bytes.Buffer
 		j := job([]byte(spec))
+		j.Key = nil // --key '', valid for an unkeyed spec
 		j.CertPEM, _, _ = selfSigned(sni)
 		ok, err := runClient(j, []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 9}, {IP: net.IPv4(127, 0, 0, 1), Port: 10}}, &out)
 		require.NoError(t, err)
@@ -302,6 +334,33 @@ func TestRefusedSpec(t *testing.T) {
 	_, err = Serve(prog, harnessSecret, certPEM, keyPEM, pc)
 	require.Equal(t, StageServe, stageOf(err, ""))
 	require.ErrorContains(t, err, "normalizer")
+
+	// The server refuses what the client's outbound refuses, by its check.
+	prog, err = glamour.CompileJSON([]byte(`{"shaping":1,"transport":{"quic":{"versions":["v2"]}}}`), glamour.CompileOptions{})
+	require.NoError(t, err)
+	_, err = Serve(prog, harnessSecret, certPEM, keyPEM, pc)
+	require.Equal(t, StageServe, stageOf(err, ""))
+	require.ErrorContains(t, err, "transport knobs")
+}
+
+// The server command refuses such a spec at the serve stage, with the
+// reason on stdout, and exits 1 without saying it's ready.
+func TestServerRefusesWhatTheClientWould(t *testing.T) {
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "spec.json")
+	require.NoError(t, os.WriteFile(spec, []byte(`{"shaping":1,"transport":{"quic":{"versions":["v2"]}}}`), 0o600))
+	cmd := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:0", "--sni", sni,
+		"--cert", filepath.Join(dir, "c.pem"), "--cert-key", filepath.Join(dir, "k.pem"))
+	cmd.Env = append(os.Environ(), "GLAMOUR_EVAL_CHILD=1")
+	out, err := cmd.Output()
+	var ee *exec.ExitError
+	require.ErrorAs(t, err, &ee)
+	require.Equal(t, 1, ee.ExitCode())
+	require.NotContains(t, string(out), "ready")
+	rs := parseResults(t, string(out))
+	require.Len(t, rs, 1, string(out))
+	require.Equal(t, StageServe, rs[0].Stage)
+	require.Contains(t, rs[0].Error, "transport knobs")
 }
 
 // A certificate file the client can't pin from, empty, not PEM, or with
@@ -311,7 +370,10 @@ func TestUnpinnableCert(t *testing.T) {
 	s := startServer(t, []byte(emptySpec), 1)
 	own, _, err := selfSigned(sni)
 	require.NoError(t, err)
-	for _, cert := range []string{"", "not a certificate", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+	// The key block's markers are built at run time, so secret scanners
+	// don't take the placeholder for a key.
+	keyBlock := "-----BEGIN " + "PRIVATE KEY-----\nAAAA\n-----END " + "PRIVATE KEY-----\n"
+	for _, cert := range []string{"", "not a certificate", keyBlock,
 		string(own) + string(own), string(own) + string(s.certPEM),
 		"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n" + string(own),
 		"junk\n" + string(own), " " + string(own)} {

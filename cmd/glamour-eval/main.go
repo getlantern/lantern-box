@@ -152,6 +152,9 @@ func main() {
 				wrapped = log.Wrap(pc)
 			}
 			if _, err := Serve(prog, key, certPEM, keyPEM, wrapped); err != nil {
+				if err := printResult(os.Stdout, Result{Stage: stageOf(err, StageListen), Error: err.Error()}); err != nil {
+					exit(outputFailed, err)
+				}
 				exit(1, err)
 			}
 			bound = append(bound, pc.LocalAddr().String())
@@ -233,9 +236,11 @@ func Loopback(j Job) Result {
 	if err != nil {
 		return Result{Stage: StageListen, Error: err.Error()}
 	}
+	// The service doesn't close a socket it was handed, so pc is closed
+	// here, after it.
+	defer pc.Close()
 	srv, err := Serve(prog, j.Key, certPEM, keyPEM, pc)
 	if err != nil {
-		pc.Close()
 		return Result{Stage: stageOf(err, StageListen), Error: err.Error()}
 	}
 	defer srv.Close()

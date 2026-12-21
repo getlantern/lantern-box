@@ -62,6 +62,12 @@ type Job struct {
 // others would widen; the harness takes any certificate file, so it pins
 // the key, pinSHA256).
 func (j Job) outboundJSON(srv *net.UDPAddr) ([]byte, error) {
+	// An empty shaping is the outbound's no shaping at all, which would
+	// report a run of no spec as the spec's; the unshaped control is
+	// {"shaping":1}.
+	if len(bytes.TrimSpace(j.Spec)) == 0 {
+		return nil, errors.New(`empty spec: the unshaped control is {"shaping":1}`)
+	}
 	pin, err := pinSHA256(j.CertPEM)
 	if err != nil {
 		return nil, fmt.Errorf("--cert: %w", err)
