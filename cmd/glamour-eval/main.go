@@ -103,14 +103,18 @@ func main() {
 	switch os.Args[1] {
 	case "loopback":
 		r := Loopback(job)
-		printResult(os.Stdout, r)
+		if err := printResult(os.Stdout, r); err != nil {
+			exit(outputFailed, err)
+		}
 		if r.Stage != StageDone {
 			os.Exit(1)
 		}
 	case "server":
 		prog, err := glamour.CompileJSON(b, glamour.CompileOptions{})
 		if err != nil {
-			printResult(os.Stdout, Result{Stage: StageCompile, Error: err.Error()})
+			if err := printResult(os.Stdout, Result{Stage: StageCompile, Error: err.Error()}); err != nil {
+				exit(outputFailed, err)
+			}
 			os.Exit(1)
 		}
 		certPEM, keyPEM, err := serverCert(*certPath, *keyPath, *sni)
@@ -151,7 +155,9 @@ func main() {
 			}
 			bound = append(bound, pc.LocalAddr().String())
 		}
-		fmt.Println(readyLine(bound))
+		if _, err := fmt.Println(readyLine(bound)); err != nil {
+			exit(outputFailed, err)
+		}
 		select {}
 	case "client":
 		if *certPath == "" {
@@ -172,7 +178,11 @@ func main() {
 		if len(ports) == 0 && *runs < 1 {
 			exit(2, fmt.Errorf("--runs must be at least 1"))
 		}
-		if !runClient(job, targets(addr, ports, *runs), os.Stdout) {
+		ok, err := runClient(job, targets(addr, ports, *runs), os.Stdout)
+		if err != nil {
+			exit(outputFailed, fmt.Errorf("writing results: %w", err))
+		}
+		if !ok {
 			os.Exit(1)
 		}
 	default:
@@ -202,16 +212,17 @@ func Loopback(j Job) Result {
 	if err := checkBytes(j.Bytes); err != nil {
 		return Result{Stage: StageArgs, Error: err.Error()}
 	}
+	certPEM, keyPEM, err := selfSigned(j.SNI)
+	if err != nil {
+		return Result{Stage: StageListen, Error: err.Error()}
+	}
+	j.CertPEM = certPEM
 	if err := j.Check(); err != nil {
 		return Result{Stage: StageCompile, Error: err.Error()}
 	}
 	prog, err := glamour.CompileJSON(j.Spec, glamour.CompileOptions{})
 	if err != nil {
 		return Result{Stage: StageCompile, Error: err.Error()}
-	}
-	certPEM, keyPEM, err := selfSigned(j.SNI)
-	if err != nil {
-		return Result{Stage: StageListen, Error: err.Error()}
 	}
 	pc, err := listenUDP("127.0.0.1:0")
 	if err != nil {
@@ -223,11 +234,14 @@ func Loopback(j Job) Result {
 		return Result{Stage: stageOf(err, StageListen), Error: err.Error()}
 	}
 	defer srv.Close()
-	j.CertPEM = certPEM
 	return j.Run(pc.LocalAddr().(*net.UDPAddr))
 }
 
-func printResult(w io.Writer, r Result) { json.NewEncoder(w).Encode(r) }
+func printResult(w io.Writer, r Result) error { return json.NewEncoder(w).Encode(r) }
+
+// outputFailed is the exit code when stdout can't take a line: the results
+// are incomplete, which neither 0 nor a failed run's 1 says.
+const outputFailed = 3
 
 // stageOf is the stage err names, or def.
 func stageOf(err error, def string) string {

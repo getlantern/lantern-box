@@ -61,10 +61,14 @@ type Job struct {
 // (glamour DESIGN §8.3): the certificate as the only one trusted, with
 // verification on, for the SNI sent.
 func (j Job) outboundJSON(srv *net.UDPAddr) ([]byte, error) {
+	pin, err := pinPEM(j.CertPEM)
+	if err != nil {
+		return nil, fmt.Errorf("--cert: %w", err)
+	}
 	tlsOpts := map[string]any{
 		"enabled":           true,
 		"server_name":       j.SNI,
-		"certificate":       []string{string(j.CertPEM)},
+		"certificate":       []string{string(pin)},
 		"curve_preferences": curves,
 	}
 	if j.Timeout > 0 {
@@ -325,25 +329,27 @@ func closeWithin(c io.Closer, d time.Duration) {
 
 // runClient checks the job, then makes one run to each target, printing
 // each run's Result as a JSON line on out. It reports whether every run
-// was done. A spec the outbound refuses makes one compile-stage line, as a
-// spec that doesn't compile does in glamour-loop.
-func runClient(j Job, targets []*net.UDPAddr, out io.Writer) bool {
+// was done, and the first error writing out: a result that can't be
+// written is lost, so the job stops there. A spec the outbound refuses
+// makes one compile-stage line, as a spec that doesn't compile does in
+// glamour-loop.
+func runClient(j Job, targets []*net.UDPAddr, out io.Writer) (bool, error) {
 	enc := stdjson.NewEncoder(out)
 	if _, err := parseCert(j.CertPEM); err != nil {
-		enc.Encode(Result{Stage: StageArgs, Error: "--cert: " + err.Error()})
-		return false
+		return false, enc.Encode(Result{Stage: StageArgs, Error: "--cert: " + err.Error()})
 	}
 	if err := j.Check(); err != nil {
-		enc.Encode(Result{Stage: StageCompile, Error: err.Error()})
-		return false
+		return false, enc.Encode(Result{Stage: StageCompile, Error: err.Error()})
 	}
 	ok := true
 	for _, t := range targets {
 		r := j.Run(t)
-		enc.Encode(r)
+		if err := enc.Encode(r); err != nil {
+			return false, err
+		}
 		ok = ok && r.Stage == StageDone
 	}
-	return ok
+	return ok, nil
 }
 
 // targets is one target per port at the server's host, or runs targets at

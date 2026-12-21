@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -100,14 +101,36 @@ func checkCert(certPEM []byte, name string) error {
 	return cert.VerifyHostname(name)
 }
 
-// parseCert reads the first PEM certificate in certPEM. The client pins
-// what it reads: sing-box trusts the system's CAs instead when the
-// certificate it is given is empty, so an empty or unreadable one must
-// fail here, before any traffic.
+// parseCert reads the one certificate certPEM must hold, which the client
+// pins. sing-box makes every certificate it is given a root, and the
+// system's CAs the roots when it is given none, so the pin holds only for
+// exactly one certificate that can't sign others: anything else, an empty
+// file included, fails here, before any traffic. With one such root, Go's
+// verifier accepts only that certificate itself, since a chain through it
+// would need it to be a CA.
 func parseCert(certPEM []byte) (*x509.Certificate, error) {
-	block, _ := pem.Decode(certPEM)
+	block, rest := pem.Decode(certPEM)
 	if block == nil || block.Type != "CERTIFICATE" {
 		return nil, errors.New("no PEM certificate to pin")
 	}
-	return x509.ParseCertificate(block.Bytes)
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return nil, errors.New("more than the one certificate to pin: a second would be trusted too")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	if cert.IsCA {
+		return nil, errors.New("the certificate to pin is a CA, which would vouch for others")
+	}
+	return cert, nil
+}
+
+// pinPEM is the certificate to pin, re-encoded alone.
+func pinPEM(certPEM []byte) ([]byte, error) {
+	cert, err := parseCert(certPEM)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), nil
 }

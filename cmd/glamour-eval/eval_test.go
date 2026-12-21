@@ -5,13 +5,21 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hkdf"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -63,9 +71,14 @@ type testServer struct {
 
 func startServer(t *testing.T, spec []byte, n int) *testServer {
 	t.Helper()
-	prog, err := glamour.CompileJSON(spec, glamour.CompileOptions{})
-	require.NoError(t, err)
 	certPEM, keyPEM, err := selfSigned(sni)
+	require.NoError(t, err)
+	return startServerWith(t, spec, n, certPEM, keyPEM)
+}
+
+func startServerWith(t *testing.T, spec []byte, n int, certPEM, keyPEM []byte) *testServer {
+	t.Helper()
+	prog, err := glamour.CompileJSON(spec, glamour.CompileOptions{})
 	require.NoError(t, err)
 	s := &testServer{certPEM: certPEM, arrivals: &syncBuffer{}, report: &syncBuffer{}}
 	log := &ArrivalLog{w: s.arrivals, report: s.report}
@@ -104,7 +117,8 @@ func (s *testServer) arrived() map[string]Arrival {
 func runJob(t *testing.T, j Job, s *testServer) []Result {
 	t.Helper()
 	var out bytes.Buffer
-	runClient(j, s.addrs, &out)
+	_, err := runClient(j, s.addrs, &out)
+	require.NoError(t, err)
 	return parseResults(t, out.String())
 }
 
@@ -267,7 +281,8 @@ func TestRefusedSpec(t *testing.T) {
 		var out bytes.Buffer
 		j := job([]byte(spec))
 		j.CertPEM, _, _ = selfSigned(sni)
-		ok := runClient(j, []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 9}, {IP: net.IPv4(127, 0, 0, 1), Port: 10}}, &out)
+		ok, err := runClient(j, []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 9}, {IP: net.IPv4(127, 0, 0, 1), Port: 10}}, &out)
+		require.NoError(t, err)
 		require.False(t, ok)
 		rs := parseResults(t, out.String())
 		require.Len(t, rs, 1, out.String())
@@ -295,7 +310,9 @@ func TestUnpinnableCert(t *testing.T) {
 		j := job([]byte(emptySpec))
 		j.CertPEM = []byte(cert)
 		var out bytes.Buffer
-		require.False(t, runClient(j, []*net.UDPAddr{s.addrs[0], s.addrs[0]}, &out))
+		ok, err := runClient(j, []*net.UDPAddr{s.addrs[0], s.addrs[0]}, &out)
+		require.NoError(t, err)
+		require.False(t, ok)
 		rs := parseResults(t, out.String())
 		require.Len(t, rs, 1, "the job fails once, before its runs")
 		require.Equal(t, StageArgs, rs[0].Stage)
@@ -306,6 +323,93 @@ func TestUnpinnableCert(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 	require.Empty(t, s.arrived(), "nothing reached the server")
+}
+
+// issue makes a certificate for sni, signed by parent's key, or
+// self-signed when parent is nil; ca makes it a CA.
+func issue(t *testing.T, parent *x509.Certificate, parentKey crypto.Signer, ca bool) (*x509.Certificate, crypto.Signer, []byte, []byte) {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	require.NoError(t, err)
+	serial, err := cryptorand.Int(cryptorand.Reader, big.NewInt(1<<62))
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{SerialNumber: serial, DNSNames: []string{sni},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: ca, IsCA: ca}
+	if parent == nil {
+		parent, parentKey = tmpl, k
+	}
+	der, err := x509.CreateCertificate(cryptorand.Reader, tmpl, parent, &k.PublicKey, parentKey)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	kder, err := x509.MarshalPKCS8PrivateKey(k)
+	require.NoError(t, err)
+	return cert, k, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder})
+}
+
+// The pin is one certificate and nothing it could vouch for. A CA, or a
+// file holding a CA beside the server's own certificate, is refused before
+// any traffic, though the server's certificate is one the CA issued; and a
+// certificate the pinned one signed doesn't pass for it.
+func TestPinIsStrict(t *testing.T) {
+	ca, caKey, caPEM, _ := issue(t, nil, nil, true)
+	_, _, leafPEM, leafKey := issue(t, ca, caKey, false)
+	s := startServerWith(t, []byte(emptySpec), 1, leafPEM, leafKey)
+	for name, pin := range map[string][]byte{
+		"a CA":                caPEM,
+		"the leaf and its CA": append(append([]byte(nil), leafPEM...), caPEM...),
+		"the leaf twice":      append(append([]byte(nil), leafPEM...), leafPEM...),
+	} {
+		j := job([]byte(emptySpec))
+		j.CertPEM = pin
+		rs := runJob(t, j, s)
+		require.Len(t, rs, 1, name)
+		require.Equal(t, StageArgs, rs[0].Stage, name)
+		require.Zero(t, rs[0].WireBytes, name)
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.Empty(t, s.arrived())
+
+	pinned, pinnedKey, pinnedPEM, _ := issue(t, nil, nil, false)
+	_, _, childPEM, childKey := issue(t, pinned, pinnedKey, false)
+	s = startServerWith(t, []byte(emptySpec), 1, childPEM, childKey)
+	j := job([]byte(emptySpec))
+	j.CertPEM = pinnedPEM
+	r := runJob(t, j, s)[0]
+	require.Equal(t, StageHandshake, r.Stage)
+	require.Contains(t, r.Error, "certificate")
+
+	_, _, ownPEM, ownKey := issue(t, nil, nil, false)
+	s = startServerWith(t, []byte(emptySpec), 1, ownPEM, ownKey)
+	j.CertPEM = ownPEM
+	requireDone(t, runJob(t, j, s)[0], false)
+}
+
+// errWriter fails every write, as a full disk does.
+type errWriter struct{ n int }
+
+func (w *errWriter) Write(p []byte) (int, error) {
+	w.n++
+	return 0, errors.New("no space left on device")
+}
+
+// A result that can't be written fails the job, which stops there, rather
+// than lose it and report success.
+func TestOutputFailureFailsTheJob(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 2)
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	w := &errWriter{}
+	_, err := runClient(j, s.addrs, w)
+	require.ErrorContains(t, err, "no space left")
+	require.Equal(t, 1, w.n, "the job stops at the first lost line")
+
+	j.CertPEM = nil
+	_, err = runClient(j, s.addrs, &errWriter{})
+	require.Error(t, err, "the args line too")
 }
 
 // The client trusts only the pinned certificate, for the SNI it sends.
