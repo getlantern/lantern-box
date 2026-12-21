@@ -9,6 +9,8 @@
 #   VERSION=1.2.3 REGIONS=eu-central-1,ap-northeast-1 lightsail-publish.sh build
 #   REGIONS=eu-central-1,ap-northeast-1 lightsail-publish.sh prune
 #
+# REGIONS=all means every region Lightsail offers this account (get-regions),
+# with LIGHTSAIL_BUILD_REGION (default eu-central-1) first.
 # build: the first region in REGIONS is the build region.
 # prune: in each region, keeps the newest KEEP (default 3) lantern-box snapshots and
 #        deletes build instances and key pairs a killed run left (older than 6 hours).
@@ -52,7 +54,16 @@ parse_regions() {
     [ -n "${REGION_LIST[$r]}" ] || unset 'REGION_LIST[r]'
   done
   REGION_LIST=("${REGION_LIST[@]}")
-  [ "${#REGION_LIST[@]}" -gt 0 ] || die "REGIONS is required (comma-separated Lightsail regions)"
+  [ "${#REGION_LIST[@]}" -gt 0 ] || die "REGIONS is required (comma-separated Lightsail regions, or all)"
+  [ "${REGION_LIST[*]}" = all ] || return 0
+  local first="${LIGHTSAIL_BUILD_REGION:-eu-central-1}" listed
+  listed=$(ls_aws get-regions --region "$first" | jq -r '.regions[].name') ||
+    die "could not list Lightsail regions"
+  REGION_LIST=()
+  grep -qxF -- "$first" <<<"$listed" && REGION_LIST=("$first")
+  for r in $listed; do
+    [ "$r" = "$first" ] || REGION_LIST+=("$r")
+  done
 }
 
 # TZ=UTC: the CLI prints timestamps in the local zone, and prune parses and
@@ -164,6 +175,8 @@ build() {
   : "${VERSION:?VERSION is required (image label, e.g. 1.2.3)}"
   timeout --version >/dev/null 2>&1 || die "needs GNU timeout (coreutils)"
   parse_regions
+  [ "${REGIONS:-}" != all ] || [ "${REGION_LIST[0]}" = "${LIGHTSAIL_BUILD_REGION:-eu-central-1}" ] ||
+    die "build region ${LIGHTSAIL_BUILD_REGION:-eu-central-1} is not a Lightsail region for this account"
   local regions=("${REGION_LIST[@]}")
   BUILD_REGION="${regions[0]}"
   local name build

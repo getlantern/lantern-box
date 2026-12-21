@@ -36,11 +36,9 @@ permissions:
   contents: read
 
 env:
-  # Every region lantern-cloud launches Lightsail boxes in; the first is the build
-  # region. Prune only visits these regions too: before dropping one, delete its
-  # lantern-box-* snapshots, or lantern-cloud keeps launching the last one there
-  # instead of the stock blueprint.
-  LIGHTSAIL_REGIONS: eu-central-1,eu-north-1,eu-west-1,eu-west-2,eu-west-3,ap-northeast-1,ap-northeast-2,ap-southeast-1
+  # Every region Lightsail offers this account, built in eu-central-1 (see
+  # lightsail-publish.sh), so lantern-cloud finds the image wherever it launches.
+  LIGHTSAIL_REGIONS: all
 
 jobs:
   # Determine version and which builders to run
@@ -245,6 +243,9 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.LIGHTSAIL_AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: eu-central-1
           REGIONS: ${{ env.LIGHTSAIL_REGIONS }}
+          # Prune runs before the build, so each region keeps this snapshot plus
+          # the new one: deleting a bad new snapshot rolls back to it.
+          KEEP: 1
         run: bash deploy/packer/lightsail-publish.sh prune
 
       - name: Prune old gcore images

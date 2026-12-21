@@ -26,8 +26,9 @@ trap cleanup EXIT
 # provision.sh ssh call; FAKE_COPY_FAIL=<region> fails copy-snapshot there;
 # FAKE_COPY_DELAY=<secs> slows each copy-snapshot; FAKE_NEVER_AVAILABLE=<region> keeps that region's snapshot pending and
 # FAKE_SNAP_ERROR=<region> fails it; FAKE_SNAPS_JSON, FAKE_INSTANCES_JSON and
-# FAKE_KEYPAIRS_JSON feed prune's listings in every region; deleting the
-# snapshot FAKE_GONE answers NotFoundException.
+# FAKE_KEYPAIRS_JSON feed prune's listings in every region; FAKE_REGIONS
+# (space-separated) is what get-regions lists and FAKE_REGIONS_FAIL=1 fails it;
+# deleting the snapshot FAKE_GONE answers NotFoundException.
 make_fakes() {
   local dir
   dir=$(mktemp -d)
@@ -90,6 +91,8 @@ case "$cmd" in
     [ -f "$d/available-$src" ] || { echo "InvalidInputException: source snapshot is not available" >&2; exit 254; } ;;
   get-instance-snapshots) echo "${FAKE_SNAPS_JSON:-{\"instanceSnapshots\":[]\}}" ;;
   get-instances) echo "${FAKE_INSTANCES_JSON:-{\"instances\":[]\}}" ;;
+  get-regions) [ -z "${FAKE_REGIONS_FAIL:-}" ] || exit 254
+    printf '{"regions":[%s]}' "$(printf '{"name":"%s"},' ${FAKE_REGIONS:-us-east-1 eu-central-1 ap-southeast-1} | sed 's/,$//')" ;;
   get-key-pairs) echo "${FAKE_KEYPAIRS_JSON:-{\"keyPairs\":[]\}}" ;;
 esac
 exit 0
@@ -268,6 +271,26 @@ lacks "$CALLS" "--instance-name lc-vps-x"; expect "never touches route boxes" $?
 has "$CALLS" "--key-pair-name build-lantern-box-oldkey"; expect "deletes a stale build key pair" $? "$CALLS"
 lacks "$CALLS" "--key-pair-name build-lantern-box-newkey"; expect "keeps a running build's key pair" $? "$CALLS"
 lacks "$CALLS" "--key-pair-name someone-else"; expect "never touches other key pairs" $? "$CALLS"
+
+# 4b. REGIONS=all publishes to every region Lightsail lists, building in
+#     LIGHTSAIL_BUILD_REGION, and prune visits them all.
+run env REGIONS=all FAKE_REGIONS="us-east-1 eu-central-1 ap-southeast-5" VERSION=1.2.3 bash "$PUBLISH" build
+expect "REGIONS=all build succeeds" "$RC" "$OUT"
+has "$CALLS" "create-instances --region eu-central-1"; expect "builds in the default build region" $? "$CALLS"
+has "$CALLS" "copy-snapshot --region us-east-1 --source-region eu-central-1"; expect "copies to a listed region" $? "$CALLS"
+has "$CALLS" "copy-snapshot --region ap-southeast-5 --source-region eu-central-1"; expect "copies to every listed region" $? "$CALLS"
+lacks "$CALLS" "copy-snapshot --region eu-central-1"; expect "no copy into the build region" $? "$CALLS"
+run env REGIONS=all LIGHTSAIL_BUILD_REGION=us-east-1 FAKE_REGIONS="us-east-1 eu-central-1" VERSION=1.2.3 bash "$PUBLISH" build
+has "$CALLS" "create-instances --region us-east-1"; expect "LIGHTSAIL_BUILD_REGION picks the build region" $? "$CALLS"
+run env REGIONS=all FAKE_REGIONS="us-east-1 eu-west-1" KEEP=3 bash "$PUBLISH" prune
+expect "prune needs no build region" "$RC" "$OUT"
+has "$CALLS" "get-instance-snapshots --region us-east-1"; expect "prune visits every listed region" $? "$CALLS"
+has "$CALLS" "get-instance-snapshots --region eu-west-1"; expect "prune visits every listed region (2)" $? "$CALLS"
+run env REGIONS=all FAKE_REGIONS="us-east-1 eu-west-1" VERSION=1.2.3 bash "$PUBLISH" build
+expect "a build region Lightsail doesn't list fails" "$(failed)" "rc=$RC"
+lacks "$CALLS" "import-key-pair"; expect "before creating anything" $? "$CALLS"
+run env REGIONS=all FAKE_REGIONS_FAIL=1 VERSION=1.2.3 bash "$PUBLISH" build
+expect "a failed region listing fails the build" "$(failed)" "rc=$RC"
 
 # 5. Bad inputs fail fast.
 run env VERSION="$(printf 'v%.0s' {1..220})" REGIONS=eu-central-1 bash "$PUBLISH" build
