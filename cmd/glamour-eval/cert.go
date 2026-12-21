@@ -85,16 +85,29 @@ func serverCert(certPath, keyPath, name string) (certPEM, keyPEM []byte, err err
 	return certPEM, keyPEM, nil
 }
 
-// checkCert reports whether certPEM is a certificate for name, so a server
-// never presents one the client's pin would refuse for the SNI it sends.
+// checkCert reports whether certPEM is a certificate for name, valid now,
+// so a server never presents one the client's pin would refuse for the
+// SNI it sends.
 func checkCert(certPEM []byte, name string) error {
-	block, _ := pem.Decode(certPEM)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return errors.New("not a PEM certificate")
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
+	cert, err := parseCert(certPEM)
 	if err != nil {
 		return err
 	}
+	if now := time.Now(); now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+		return fmt.Errorf("certificate is valid from %s to %s, not now: delete it and its key, and the server makes a new one, which the client must then pin",
+			cert.NotBefore.Format(time.RFC3339), cert.NotAfter.Format(time.RFC3339))
+	}
 	return cert.VerifyHostname(name)
+}
+
+// parseCert reads the first PEM certificate in certPEM. The client pins
+// what it reads: sing-box trusts the system's CAs instead when the
+// certificate it is given is empty, so an empty or unreadable one must
+// fail here, before any traffic.
+func parseCert(certPEM []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("no PEM certificate to pin")
+	}
+	return x509.ParseCertificate(block.Bytes)
 }

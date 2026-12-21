@@ -183,6 +183,9 @@ func (j Job) Run(srv *net.UDPAddr) (r Result) {
 	if err := checkBytes(j.Bytes); err != nil {
 		return Result{Stage: StageArgs, Error: err.Error()}
 	}
+	if _, err := parseCert(j.CertPEM); err != nil {
+		return Result{Stage: StageArgs, Error: "--cert: " + err.Error()}
+	}
 	start := time.Now()
 	t := newTap(j.Trace)
 	ctx := hysteria2x.ContextWithSocketDialer(box.BaseContext(), t.dialer)
@@ -326,6 +329,10 @@ func closeWithin(c io.Closer, d time.Duration) {
 // spec that doesn't compile does in glamour-loop.
 func runClient(j Job, targets []*net.UDPAddr, out io.Writer) bool {
 	enc := stdjson.NewEncoder(out)
+	if _, err := parseCert(j.CertPEM); err != nil {
+		enc.Encode(Result{Stage: StageArgs, Error: "--cert: " + err.Error()})
+		return false
+	}
 	if err := j.Check(); err != nil {
 		enc.Encode(Result{Stage: StageCompile, Error: err.Error()})
 		return false

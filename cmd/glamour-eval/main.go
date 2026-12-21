@@ -161,6 +161,9 @@ func main() {
 		if err != nil {
 			exit(1, err)
 		}
+		if _, err := parseCert(certPEM); err != nil {
+			exit(2, fmt.Errorf("--cert %s: %w", *certPath, err))
+		}
 		job.CertPEM = certPEM
 		addr, err := net.ResolveUDPAddr("udp", *server)
 		if err != nil {

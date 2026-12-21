@@ -76,15 +76,25 @@ type arrivalConn struct {
 	port int
 }
 
+// maxDatagram holds any UDP payload. The reader's buffer may be smaller:
+// quic-go reads into 1452 bytes, and a spec may inject up to 2048, so the
+// log reads each datagram whole, digests all of it, and then hands the
+// reader what fits, truncated as a short read from a socket is.
+const maxDatagram = 64 << 10
+
+var arrivalBufs = sync.Pool{New: func() any { return new([maxDatagram]byte) }}
+
 func (a *arrivalConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	buf := arrivalBufs.Get().(*[maxDatagram]byte)
+	defer arrivalBufs.Put(buf)
 	for {
-		n, from, err := a.PacketConn.ReadFrom(b)
+		n, from, err := a.PacketConn.ReadFrom(buf[:])
 		if err != nil {
-			return n, from, err
+			return copy(b, buf[:n]), from, err
 		}
-		a.log.record(b[:n], from, a.port)
-		if !isProbe(b[:n]) {
-			return n, from, nil
+		a.log.record(buf[:n], from, a.port)
+		if !isProbe(buf[:n]) {
+			return copy(b, buf[:n]), from, nil
 		}
 	}
 }

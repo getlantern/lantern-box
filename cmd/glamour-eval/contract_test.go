@@ -3,9 +3,15 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -186,6 +192,36 @@ func TestArrivalConnLogsAndDropsProbes(t *testing.T) {
 	}
 }
 
+// A datagram bigger than the reader's buffer, as an injected one may be
+// beside quic-go's 1452 bytes, is logged whole, and the reader gets what
+// fits.
+func TestArrivalConnLogsWholeDatagrams(t *testing.T) {
+	server, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer server.Close()
+	buf := &syncBuffer{}
+	pc := (&ArrivalLog{w: buf}).Wrap(server)
+	client, err := net.Dial("udp", server.LocalAddr().String())
+	require.NoError(t, err)
+	defer client.Close()
+	d := make([]byte, 1900)
+	for i := range d {
+		d[i] = byte(i)
+	}
+	_, err = client.Write(d)
+	require.NoError(t, err)
+	b := make([]byte, 1452)
+	pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	n, _, err := pc.ReadFrom(b)
+	require.NoError(t, err)
+	require.Equal(t, 1452, n)
+	require.Equal(t, d[:1452], b)
+	var a Arrival
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(buf.String())), &a))
+	require.Equal(t, 1900, a.Len)
+	require.Equal(t, datagramID(d), a.ID)
+}
+
 // The counter records each datagram before writing it, and its totals
 // count what the socket accepted.
 func TestCounterTraces(t *testing.T) {
@@ -209,6 +245,20 @@ func TestCounterTraces(t *testing.T) {
 	require.Equal(t, datagramID([]byte("abc")), tot.sent[0].ID)
 	require.True(t, tot.sent[0].OK && tot.sent[1].OK)
 	require.Zero(t, tot.sent[0].TMS)
+}
+
+func writeExpired(t *testing.T, certPath, keyPath, name string) {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{name},
+		NotBefore: time.Now().Add(-48 * time.Hour), NotAfter: time.Now().Add(-24 * time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	require.NoError(t, err)
+	kder, err := x509.MarshalPKCS8PrivateKey(k)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644))
+	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder}), 0o600))
 }
 
 func TestParsePorts(t *testing.T) {
@@ -257,6 +307,11 @@ func TestServerCert(t *testing.T) {
 	require.NoError(t, os.Remove(key))
 	_, _, err = serverCert(cert, key, "blocked.example")
 	require.ErrorContains(t, err, "only one of")
+
+	// A pair past its validity is refused, saying how to replace it.
+	writeExpired(t, cert, key, "blocked.example")
+	_, _, err = serverCert(cert, key, "blocked.example")
+	require.ErrorContains(t, err, "not now: delete it")
 	_, _, err = serverCert("", key, "blocked.example")
 	require.Error(t, err)
 }

@@ -163,6 +163,18 @@ func TestClientToServer(t *testing.T) {
 			j.Trace = Trace{On: true, Probe: true}
 			rs := runJob(t, j, s)
 			require.Len(t, rs, 2)
+			// The server may still be reading the last datagrams.
+			require.Eventually(t, func() bool {
+				arrived := s.arrived()
+				for _, r := range rs {
+					for _, d := range r.Trace {
+						if _, ok := arrived[d.ID]; !ok {
+							return false
+						}
+					}
+				}
+				return true
+			}, 5*time.Second, 20*time.Millisecond, "a datagram the client sent was never logged")
 			arrived := s.arrived()
 			for i, r := range rs {
 				requireDone(t, r, true)
@@ -254,7 +266,7 @@ func TestRefusedSpec(t *testing.T) {
 	} {
 		var out bytes.Buffer
 		j := job([]byte(spec))
-		j.CertPEM = []byte("unused")
+		j.CertPEM, _, _ = selfSigned(sni)
 		ok := runClient(j, []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 9}, {IP: net.IPv4(127, 0, 0, 1), Port: 10}}, &out)
 		require.False(t, ok)
 		rs := parseResults(t, out.String())
@@ -273,6 +285,27 @@ func TestRefusedSpec(t *testing.T) {
 	_, err = Serve(prog, harnessSecret, certPEM, keyPEM, pc)
 	require.Equal(t, StageServe, stageOf(err, ""))
 	require.ErrorContains(t, err, "normalizer")
+}
+
+// A certificate the client can't pin, empty or not PEM, fails the job
+// before any traffic: sing-box would trust the system's CAs instead.
+func TestUnpinnableCert(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 1)
+	for _, cert := range []string{"", "not a certificate", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"} {
+		j := job([]byte(emptySpec))
+		j.CertPEM = []byte(cert)
+		var out bytes.Buffer
+		require.False(t, runClient(j, []*net.UDPAddr{s.addrs[0], s.addrs[0]}, &out))
+		rs := parseResults(t, out.String())
+		require.Len(t, rs, 1, "the job fails once, before its runs")
+		require.Equal(t, StageArgs, rs[0].Stage)
+		require.Contains(t, rs[0].Error, "--cert")
+		require.Zero(t, rs[0].WireBytes)
+		r := j.Run(s.addrs[0])
+		require.Equal(t, StageArgs, r.Stage)
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.Empty(t, s.arrived(), "nothing reached the server")
 }
 
 // The client trusts only the pinned certificate, for the SNI it sends.
