@@ -321,7 +321,8 @@ Lightsail can't import images and Packer has no Lightsail builder, so the image 
 3. Stop the instance, snapshot it as `lantern-box-<version>-<UTC timestamp>-<random>`
    (periods in the version become `-`), and copy
    the snapshot to every region in the workflow's `LIGHTSAIL_REGIONS`: `all`, every
-   region Lightsail offers the account. The build
+   region Lightsail lists that the account can use (opt-in regions it hasn't enabled, and
+   regions Lightsail is still setting up, are skipped with a warning). The build
    instance and its key pair are deleted when the script exits, best effort; the next
    `prune` run removes any older than 6 hours that a killed run or failed delete left.
 

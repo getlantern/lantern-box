@@ -9,8 +9,10 @@
 #   VERSION=1.2.3 REGIONS=eu-central-1,ap-northeast-1 lightsail-publish.sh build
 #   REGIONS=eu-central-1,ap-northeast-1 lightsail-publish.sh prune
 #
-# REGIONS=all means every region Lightsail offers this account (get-regions),
-# with LIGHTSAIL_BUILD_REGION (default eu-central-1) first.
+# REGIONS=all means every region get-regions lists that this account can use,
+# with LIGHTSAIL_BUILD_REGION (default eu-central-1) first. get-regions also lists
+# opt-in regions the account hasn't enabled and regions Lightsail is still setting
+# up; those are skipped with a warning.
 # build: the first region in REGIONS is the build region.
 # prune: in each region, keeps the newest KEEP (default 3) lantern-box snapshots and
 #        deletes build instances and key pairs a killed run left (older than 6 hours).
@@ -62,8 +64,22 @@ parse_regions() {
   REGION_LIST=()
   grep -qxF -- "$first" <<<"$listed" && REGION_LIST=("$first")
   for r in $listed; do
-    [ "$r" = "$first" ] || REGION_LIST+=("$r")
+    [ "$r" = "$first" ] && continue
+    if region_usable "$r"; then REGION_LIST+=("$r"); fi
   done
+}
+
+# region_usable <region>: fails only when Lightsail answers that this account
+# can't use the region; any other error keeps it, so a real failure surfaces later.
+region_usable() {
+  local err
+  err=$(ls_aws get-key-pairs --region "$1" 2>&1 >/dev/null) && return 0
+  case "$err" in
+    *UnrecognizedClientException* | *RegionSetupInProgressException* | *OptInRequired*)
+      echo "::warning::skipping Lightsail region $1: not usable by this account (${err##*: })" >&2
+      return 1 ;;
+  esac
+  return 0
 }
 
 # TZ=UTC: the CLI prints timestamps in the local zone, and prune parses and

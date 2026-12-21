@@ -28,6 +28,8 @@ trap cleanup EXIT
 # FAKE_SNAP_ERROR=<region> fails it; FAKE_SNAPS_JSON, FAKE_INSTANCES_JSON and
 # FAKE_KEYPAIRS_JSON feed prune's listings in every region; FAKE_REGIONS
 # (space-separated) is what get-regions lists and FAKE_REGIONS_FAIL=1 fails it;
+# every call in a FAKE_UNUSABLE region fails as in an opt-in region the account
+# hasn't enabled, and in a FAKE_SETTING_UP region as in one still being set up;
 # deleting the snapshot FAKE_GONE answers NotFoundException.
 make_fakes() {
   local dir
@@ -52,6 +54,14 @@ for ((i = 0; i < ${#args[@]}; i++)); do
         { echo "InvalidInputException: bad name ${args[$((i + 1))]}" >&2; exit 254; } ;;
   esac
 done
+if [[ " ${FAKE_UNUSABLE:-} " == *" $region "* ]]; then
+  echo "An error occurred (UnrecognizedClientException) when calling the $cmd operation: The security token included in the request is invalid." >&2
+  exit 254
+fi
+if [[ " ${FAKE_SETTING_UP:-} " == *" $region "* ]]; then
+  echo "An error occurred (RegionSetupInProgressException) when calling the $cmd operation: Lightsail is setting up this region for your account." >&2
+  exit 254
+fi
 arg() { local j; for ((j = 0; j < ${#args[@]}; j++)); do [ "${args[$j]}" = "$1" ] && echo "${args[$((j + 1))]}"; done; }
 # claim <region> <name>: Lightsail names are unique across resource types in a region.
 claim() {
@@ -280,6 +290,17 @@ has "$CALLS" "create-instances --region eu-central-1"; expect "builds in the def
 has "$CALLS" "copy-snapshot --region us-east-1 --source-region eu-central-1"; expect "copies to a listed region" $? "$CALLS"
 has "$CALLS" "copy-snapshot --region ap-southeast-5 --source-region eu-central-1"; expect "copies to every listed region" $? "$CALLS"
 lacks "$CALLS" "copy-snapshot --region eu-central-1"; expect "no copy into the build region" $? "$CALLS"
+run env REGIONS=all FAKE_REGIONS="us-east-1 eu-central-1 eu-south-2 ap-east-1 ap-southeast-5" \
+  FAKE_UNUSABLE="eu-south-2 ap-southeast-5" FAKE_SETTING_UP=ap-east-1 VERSION=1.2.3 bash "$PUBLISH" build
+expect "unusable regions don't fail the build" "$RC" "$OUT"
+lacks "$CALLS" "copy-snapshot --region eu-south-2"; expect "no copy to a region not enabled" $? "$CALLS"
+lacks "$CALLS" "copy-snapshot --region ap-east-1"; expect "no copy to a region still being set up" $? "$CALLS"
+has "$CALLS" "copy-snapshot --region us-east-1"; expect "usable regions still get the copy" $? "$CALLS"
+has "$OUT" "skipping Lightsail region eu-south-2"; expect "a skipped region is named" $? "$OUT"
+run env REGIONS=all FAKE_REGIONS="us-east-1 eu-central-1 eu-south-2" FAKE_UNUSABLE=eu-south-2 KEEP=3 bash "$PUBLISH" prune
+expect "unusable regions don't fail prune" "$RC" "$OUT"
+run env REGIONS=eu-central-1,eu-south-2 FAKE_UNUSABLE=eu-south-2 KEEP=3 bash "$PUBLISH" prune
+expect "a named unusable region still fails prune" "$(failed)" "rc=$RC"
 run env REGIONS=all LIGHTSAIL_BUILD_REGION=us-east-1 FAKE_REGIONS="us-east-1 eu-central-1" VERSION=1.2.3 bash "$PUBLISH" build
 has "$CALLS" "create-instances --region us-east-1"; expect "LIGHTSAIL_BUILD_REGION picks the build region" $? "$CALLS"
 run env REGIONS=all FAKE_REGIONS="us-east-1 eu-west-1" KEEP=3 bash "$PUBLISH" prune
