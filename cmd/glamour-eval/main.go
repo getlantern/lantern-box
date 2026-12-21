@@ -59,6 +59,7 @@ var harnessSecret = []byte("circumvolve quic-glamour harness secret")
 
 func main() {
 	plainClientHello()
+	ignoreSIGPIPE()
 	if len(os.Args) < 2 {
 		usage()
 	}

@@ -56,19 +56,20 @@ type Job struct {
 }
 
 // outboundJSON is the hysteria2x outbound a run to srv dials through: the
-// production outbound with the spec as its shaping, pinned to the
-// server's certificate the way lantern-cloud's pinServerCert pins a route
-// (glamour DESIGN §8.3): the certificate as the only one trusted, with
-// verification on, for the SNI sent.
+// production outbound with the spec as its shaping, sending the blocked
+// SNI and pinned to the server's key (glamour DESIGN §8.3's pinServerCert
+// pins the certificate as a root instead, which a certificate able to sign
+// others would widen; the harness takes any certificate file, so it pins
+// the key, pinSHA256).
 func (j Job) outboundJSON(srv *net.UDPAddr) ([]byte, error) {
-	pin, err := pinPEM(j.CertPEM)
+	pin, err := pinSHA256(j.CertPEM)
 	if err != nil {
 		return nil, fmt.Errorf("--cert: %w", err)
 	}
 	tlsOpts := map[string]any{
-		"enabled":           true,
-		"server_name":       j.SNI,
-		"certificate":       []string{string(pin)},
+		"enabled":                        true,
+		"server_name":                    j.SNI,
+		"certificate_public_key_sha256": []string{base64.StdEncoding.EncodeToString(pin)},
 		"curve_preferences": curves,
 	}
 	if j.Timeout > 0 {

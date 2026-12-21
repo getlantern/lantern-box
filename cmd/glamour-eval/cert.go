@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
@@ -101,36 +102,36 @@ func checkCert(certPEM []byte, name string) error {
 	return cert.VerifyHostname(name)
 }
 
-// parseCert reads the one certificate certPEM must hold, which the client
-// pins. sing-box makes every certificate it is given a root, and the
-// system's CAs the roots when it is given none, so the pin holds only for
-// exactly one certificate that can't sign others: anything else, an empty
-// file included, fails here, before any traffic. With one such root, Go's
-// verifier accepts only that certificate itself, since a chain through it
-// would need it to be a CA.
+// parseCert reads the one certificate certPEM must hold. A file with no
+// certificate, or more than one, or anything else, is refused, so which
+// key the client pins is never in doubt; an empty one fails here, before
+// any traffic.
 func parseCert(certPEM []byte) (*x509.Certificate, error) {
 	block, rest := pem.Decode(certPEM)
 	if block == nil || block.Type != "CERTIFICATE" {
 		return nil, errors.New("no PEM certificate to pin")
 	}
 	if len(bytes.TrimSpace(rest)) > 0 {
-		return nil, errors.New("more than the one certificate to pin: a second would be trusted too")
+		return nil, errors.New("more than the one certificate to pin")
 	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	if cert.IsCA {
-		return nil, errors.New("the certificate to pin is a CA, which would vouch for others")
-	}
-	return cert, nil
+	return x509.ParseCertificate(block.Bytes)
 }
 
-// pinPEM is the certificate to pin, re-encoded alone.
-func pinPEM(certPEM []byte) ([]byte, error) {
+// pinSHA256 is the SHA-256 of the certificate's public key, as sing-box's
+// certificate_public_key_sha256 computes it for the server's leaf. With it
+// set, sing-box skips Go's chain verification and accepts exactly the
+// server whose leaf has that key: no root pool, so the pinned
+// certificate's version, CA flag and chain don't matter. It checks neither
+// the name nor the dates, so the pin alone decides.
+func pinSHA256(certPEM []byte) ([]byte, error) {
 	cert, err := parseCert(certPEM)
 	if err != nil {
 		return nil, err
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), nil
+	spki, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.Sum256(spki)
+	return h[:], nil
 }

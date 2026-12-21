@@ -14,6 +14,8 @@ import (
 	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
@@ -302,11 +304,15 @@ func TestRefusedSpec(t *testing.T) {
 	require.ErrorContains(t, err, "normalizer")
 }
 
-// A certificate the client can't pin, empty or not PEM, fails the job
+// A certificate file the client can't pin from, empty, not PEM, or with
+// more than one certificate, fails the job
 // before any traffic: sing-box would trust the system's CAs instead.
 func TestUnpinnableCert(t *testing.T) {
 	s := startServer(t, []byte(emptySpec), 1)
-	for _, cert := range []string{"", "not a certificate", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"} {
+	own, _, err := selfSigned(sni)
+	require.NoError(t, err)
+	for _, cert := range []string{"", "not a certificate", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+		string(own) + string(own), string(own) + string(s.certPEM)} {
 		j := job([]byte(emptySpec))
 		j.CertPEM = []byte(cert)
 		var out bytes.Buffer
@@ -350,42 +356,103 @@ func issue(t *testing.T, parent *x509.Certificate, parentKey crypto.Signer, ca b
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder})
 }
 
-// The pin is one certificate and nothing it could vouch for. A CA, or a
-// file holding a CA beside the server's own certificate, is refused before
-// any traffic, though the server's certificate is one the CA issued; and a
-// certificate the pinned one signed doesn't pass for it.
-func TestPinIsStrict(t *testing.T) {
-	ca, caKey, caPEM, _ := issue(t, nil, nil, true)
-	_, _, leafPEM, leafKey := issue(t, ca, caKey, false)
-	s := startServerWith(t, []byte(emptySpec), 1, leafPEM, leafKey)
-	for name, pin := range map[string][]byte{
-		"a CA":                caPEM,
-		"the leaf and its CA": append(append([]byte(nil), leafPEM...), caPEM...),
-		"the leaf twice":      append(append([]byte(nil), leafPEM...), leafPEM...),
-	} {
-		j := job([]byte(emptySpec))
-		j.CertPEM = pin
-		rs := runJob(t, j, s)
-		require.Len(t, rs, 1, name)
-		require.Equal(t, StageArgs, rs[0].Stage, name)
-		require.Zero(t, rs[0].WireBytes, name)
+// v1Cert makes an X.509 v1 certificate, which has no extensions and so no
+// basic constraints: Go would let one in a root pool sign others.
+func v1Cert(t *testing.T) (*x509.Certificate, crypto.Signer, []byte, []byte) {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	require.NoError(t, err)
+	name, err := asn1.Marshal(pkix.Name{CommonName: sni}.ToRDNSequence())
+	require.NoError(t, err)
+	spki, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
+	require.NoError(t, err)
+	alg := pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}}
+	type validity struct{ NotBefore, NotAfter time.Time }
+	tbs, err := asn1.Marshal(struct {
+		Serial   *big.Int
+		Alg      pkix.AlgorithmIdentifier
+		Issuer   asn1.RawValue
+		Validity validity
+		Subject  asn1.RawValue
+		Key      asn1.RawValue
+	}{big.NewInt(7), alg, asn1.RawValue{FullBytes: name},
+		validity{time.Now().Add(-time.Hour).UTC().Truncate(time.Second), time.Now().Add(time.Hour).UTC().Truncate(time.Second)},
+		asn1.RawValue{FullBytes: name}, asn1.RawValue{FullBytes: spki}})
+	require.NoError(t, err)
+	digest := sha256.Sum256(tbs)
+	sig, err := ecdsa.SignASN1(cryptorand.Reader, k, digest[:])
+	require.NoError(t, err)
+	der, err := asn1.Marshal(struct {
+		TBS asn1.RawValue
+		Alg pkix.AlgorithmIdentifier
+		Sig asn1.BitString
+	}{asn1.RawValue{FullBytes: tbs}, alg, asn1.BitString{Bytes: sig, BitLength: 8 * len(sig)}})
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	require.Equal(t, 1, cert.Version)
+	kder, err := x509.MarshalPKCS8PrivateKey(k)
+	require.NoError(t, err)
+	return cert, k, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder})
+}
+
+// The pin is the server's key, exactly. Whatever the pinned certificate is,
+// v3, v1 or a CA, the server whose certificate it is connects, and a server
+// presenting a certificate it signed doesn't, its chain included; nor does
+// one with another key for the same name.
+func TestPinIsTheKey(t *testing.T) {
+	v3, v3Key, v3PEM, v3KeyPEM := issue(t, nil, nil, false)
+	v1, v1Key, v1PEM, v1KeyPEM := v1Cert(t)
+	ca, caKey, caPEM, caKeyPEM := issue(t, nil, nil, true)
+	for name, p := range map[string]struct {
+		cert        *x509.Certificate
+		key         crypto.Signer
+		pem, keyPEM []byte
+	}{"v3": {v3, v3Key, v3PEM, v3KeyPEM}, "v1": {v1, v1Key, v1PEM, v1KeyPEM}, "CA": {ca, caKey, caPEM, caKeyPEM}} {
+		t.Run(name, func(t *testing.T) {
+			j := job([]byte(emptySpec))
+			j.CertPEM = p.pem
+			s := startServerWith(t, []byte(emptySpec), 1, p.pem, p.keyPEM)
+			requireDone(t, runJob(t, j, s)[0], false)
+
+			_, _, childPEM, childKey := issue(t, p.cert, p.key, false)
+			chain := append(append([]byte(nil), childPEM...), p.pem...)
+			s = startServerWith(t, []byte(emptySpec), 1, chain, childKey)
+			r := runJob(t, j, s)[0]
+			require.Equal(t, StageHandshake, r.Stage, "a certificate the pinned one signed")
+			require.Contains(t, r.Error, "unrecognized remote public key")
+
+			_, _, otherPEM, otherKey := issue(t, nil, nil, false)
+			s = startServerWith(t, []byte(emptySpec), 1, otherPEM, otherKey)
+			r = runJob(t, j, s)[0]
+			require.Equal(t, StageHandshake, r.Stage, "another key for the same name")
+			require.Contains(t, r.Error, "unrecognized remote public key")
+		})
 	}
-	time.Sleep(100 * time.Millisecond)
-	require.Empty(t, s.arrived())
+}
 
-	pinned, pinnedKey, pinnedPEM, _ := issue(t, nil, nil, false)
-	_, _, childPEM, childKey := issue(t, pinned, pinnedKey, false)
-	s = startServerWith(t, []byte(emptySpec), 1, childPEM, childKey)
-	j := job([]byte(emptySpec))
-	j.CertPEM = pinnedPEM
-	r := runJob(t, j, s)[0]
-	require.Equal(t, StageHandshake, r.Stage)
-	require.Contains(t, r.Error, "certificate")
-
-	_, _, ownPEM, ownKey := issue(t, nil, nil, false)
-	s = startServerWith(t, []byte(emptySpec), 1, ownPEM, ownKey)
-	j.CertPEM = ownPEM
-	requireDone(t, runJob(t, j, s)[0], false)
+// A closed stdout can't take the results: the command exits 3, not by
+// SIGPIPE.
+func TestClosedStdoutExits3(t *testing.T) {
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "spec.json")
+	require.NoError(t, os.WriteFile(spec, builtin(t, "initial-decoy"), 0o600))
+	cert := filepath.Join(dir, "c.pem")
+	certPEM, _, err := selfSigned(sni)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cert, certPEM, 0o600))
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	r.Close()
+	cmd := exec.Command(os.Args[0], "client", "--spec", spec, "--server", "127.0.0.1:9", "--sni", sni, "--cert", cert)
+	cmd.Env = append(os.Environ(), "GLAMOUR_EVAL_CHILD=1")
+	cmd.Stdout = w
+	err = cmd.Run()
+	w.Close()
+	var ee *exec.ExitError
+	require.ErrorAs(t, err, &ee)
+	require.Equal(t, 3, ee.ExitCode(), "%v", err)
 }
 
 // errWriter fails every write, as a full disk does.
@@ -412,7 +479,9 @@ func TestOutputFailureFailsTheJob(t *testing.T) {
 	require.Error(t, err, "the args line too")
 }
 
-// The client trusts only the pinned certificate, for the SNI it sends.
+// The client trusts only the pinned key. The key pin, like sing-box's,
+// checks neither the certificate's name nor its dates: the SNI the client
+// sends is the censor's to read, and the pin alone decides.
 func TestPinning(t *testing.T) {
 	s := startServer(t, []byte(emptySpec), 1)
 	other, _, err := selfSigned(sni)
@@ -421,13 +490,11 @@ func TestPinning(t *testing.T) {
 	j.CertPEM = other
 	rs := runJob(t, j, s)
 	require.Equal(t, StageHandshake, rs[0].Stage)
-	require.Contains(t, rs[0].Error, "certificate")
+	require.Contains(t, rs[0].Error, "unrecognized remote public key")
 
 	j.CertPEM = s.certPEM
 	j.SNI = "other.example"
-	rs = runJob(t, j, s)
-	require.Equal(t, StageHandshake, rs[0].Stage)
-	require.Contains(t, rs[0].Error, "other.example")
+	requireDone(t, runJob(t, j, s)[0], false)
 }
 
 // dropAfter is a socket that delivers its first n writes and silently
