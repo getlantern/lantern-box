@@ -4,7 +4,7 @@ go 1.26.11
 
 // replace github.com/sagernet/sing => github.com/getlantern/sing v0.7.18-lantern
 
-replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.8
+replace github.com/sagernet/sing-box => github.com/getlantern/sing-box-minimal v1.14.2-lantern.9
 
 // v1.8.7 plus Config.ECHOuterServerName, which sing-box-minimal's uTLS client
 // sets for ech.outer_server_name.
@@ -14,7 +14,10 @@ replace github.com/metacubex/utls => github.com/getlantern/utls-metacubex v1.8.7
 // buffers per ss2022 connection for its whole life, even while idle), merged
 // with upstream's input-validation fixes and full-header checks on UDP,
 // batched ss2022 UDP replies, and a locked per-session XChaCha20 nonce reader.
-replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.6
+// Since sing-box-minimal v1.14.2-lantern.9 the Shadowsocks outbound uses it too,
+// in place of sing-shadowsocks2, whose client draws 2022 UDP nonces unlocked;
+// lantern.7's client matches sing-shadowsocks2's on the wire.
+replace github.com/sagernet/sing-shadowsocks => github.com/getlantern/sing-shadowsocks v0.2.8-lantern.7
 
 // v0.7.1 plus a server-side hysteria2 session idle timeout: clients' QUIC
 // keep-alives otherwise hold every connection open until the client exits.
@@ -332,7 +335,6 @@ require (
 	github.com/sagernet/sing-mux v0.3.8 // indirect
 	github.com/sagernet/sing-openconnect v0.0.0-20260810065514-53aa8058f8df // indirect
 	github.com/sagernet/sing-openvpn v0.0.0-20260729104525-103eb5fe5eb6 // indirect
-	github.com/sagernet/sing-shadowsocks2 v0.2.1 // indirect
 	github.com/sagernet/sing-shadowtls v0.2.1 // indirect
 	github.com/sagernet/sing-snell v0.0.0-20260829071736-20f2eaec77c3 // indirect
 	github.com/sagernet/sing-usbip v0.0.0-20260817040617-28bd42667eca // indirect
