@@ -88,7 +88,9 @@ func serverCert(certPath, keyPath, name string) (certPEM, keyPEM []byte, err err
 // writePair writes a new certificate and key, both or neither: each goes
 // to a temporary file beside its target and is renamed into place, and on
 // a failure whatever this call created is removed, so a retry doesn't find
-// half a pair. Neither target exists when it is called.
+// half a pair. Neither target exists when it is called. The key's 0600
+// mode protects it on unix only: on Windows it takes the directory's ACL,
+// and the harness server runs on the Linux test VPSes.
 func writePair(certPath string, certPEM []byte, keyPath string, keyPEM []byte) (err error) {
 	var created []string
 	defer func() {
