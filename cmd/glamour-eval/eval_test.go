@@ -1,0 +1,706 @@
+//go:build with_quic
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/getlantern/glamour"
+	"github.com/stretchr/testify/require"
+)
+
+const sni = "blocked.example"
+
+func TestMain(m *testing.M) {
+	if os.Getenv("GLAMOUR_EVAL_CHILD") == "1" {
+		// Run as glamour-eval itself, with this process's own arguments,
+		// for tests of the command.
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func builtin(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := glamour.BuiltinJSON(name)
+	require.NoError(t, err)
+	return b
+}
+
+const emptySpec = `{"shaping":1}`
+
+func job(spec []byte) Job {
+	return Job{Spec: spec, Key: harnessSecret, SNI: sni, Bytes: MinBytes, Timeout: 10 * time.Second}
+}
+
+// testServer is a glamour-eval server in this process on n ports of
+// 127.0.0.1, with its arrival log in a buffer.
+type testServer struct {
+	addrs    []*net.UDPAddr
+	certPEM  []byte
+	arrivals *syncBuffer
+	report   *syncBuffer
+	closers  []io.Closer
+}
+
+func startServer(t *testing.T, spec []byte, n int) *testServer {
+	t.Helper()
+	prog, err := glamour.CompileJSON(spec, glamour.CompileOptions{})
+	require.NoError(t, err)
+	certPEM, keyPEM, err := selfSigned(sni)
+	require.NoError(t, err)
+	s := &testServer{certPEM: certPEM, arrivals: &syncBuffer{}, report: &syncBuffer{}}
+	log := &ArrivalLog{w: s.arrivals, report: s.report}
+	for range n {
+		pc, err := listenUDP("127.0.0.1:0")
+		require.NoError(t, err)
+		srv, err := Serve(prog, harnessSecret, certPEM, keyPEM, log.Wrap(pc))
+		require.NoError(t, err)
+		s.closers = append(s.closers, srv, pc)
+		s.addrs = append(s.addrs, pc.LocalAddr().(*net.UDPAddr))
+	}
+	t.Cleanup(s.close)
+	return s
+}
+
+func (s *testServer) close() {
+	for _, c := range s.closers {
+		c.Close()
+	}
+}
+
+func (s *testServer) arrived() map[string]Arrival {
+	out := map[string]Arrival{}
+	for _, line := range strings.Split(strings.TrimSpace(s.arrivals.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var a Arrival
+		if json.Unmarshal([]byte(line), &a) == nil {
+			out[a.ID] = a
+		}
+	}
+	return out
+}
+
+func runJob(t *testing.T, j Job, s *testServer) []Result {
+	t.Helper()
+	var out bytes.Buffer
+	runClient(j, s.addrs, &out)
+	return parseResults(t, out.String())
+}
+
+func parseResults(t *testing.T, out string) []Result {
+	t.Helper()
+	var rs []Result
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var r Result
+		require.NoError(t, json.Unmarshal([]byte(line), &r), line)
+		rs = append(rs, r)
+	}
+	return rs
+}
+
+func requireDone(t *testing.T, r Result, late bool) {
+	t.Helper()
+	require.Equal(t, StageDone, r.Stage, "%+v", r)
+	require.Empty(t, r.Error)
+	require.True(t, r.ByteExact)
+	require.Equal(t, r.BytesSent, r.BytesEchoed)
+	require.GreaterOrEqual(t, r.WireOut, int64(r.BytesSent), "the wire carries at least the payload out")
+	require.GreaterOrEqual(t, r.WireIn, int64(r.BytesSent), "and back")
+	require.Equal(t, r.WireOut+r.WireIn, r.WireBytes)
+	require.Positive(t, r.Datagrams)
+	require.LessOrEqual(t, r.MaxDatagram, int64(1232))
+	require.NotEmpty(t, r.LocalAddr)
+	if late {
+		require.Equal(t, LateBytes, r.LateBytes)
+	} else {
+		require.Zero(t, r.LateBytes)
+	}
+}
+
+// Client to server on loopback: the unshaped control and a client_only
+// spec complete every stage, late exchange included, and the bytes come
+// back. With probes, every datagram the client's socket accepted reached
+// the server's log under the same digest, probes marked, and only the
+// probes are missing from what the server's QUIC saw.
+func TestClientToServer(t *testing.T) {
+	for name, spec := range map[string][]byte{
+		"unshaped control":  []byte(emptySpec),
+		"client_only":       builtin(t, "pre-initial-junk"),
+		"client_only split": builtin(t, "initial-split"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			prog, err := glamour.CompileJSON(spec, glamour.CompileOptions{})
+			require.NoError(t, err)
+			require.Equal(t, glamour.ClientOnly, prog.Class())
+			s := startServer(t, spec, 2)
+			j := job(spec)
+			j.CertPEM = s.certPEM
+			j.Late = Late{After: 300 * time.Millisecond, Timeout: 5 * time.Second}
+			j.Trace = Trace{On: true, Probe: true}
+			rs := runJob(t, j, s)
+			require.Len(t, rs, 2)
+			arrived := s.arrived()
+			for i, r := range rs {
+				requireDone(t, r, true)
+				require.Equal(t, s.addrs[i].String(), r.ServerAddr)
+				require.NotEmpty(t, r.Trace)
+				probes := 0
+				for _, d := range r.Trace {
+					require.True(t, d.OK)
+					a, ok := arrived[d.ID]
+					require.True(t, ok, "datagram %d never logged", d.N)
+					require.Equal(t, d.Len, a.Len)
+					require.Equal(t, d.Probe, a.Probe)
+					require.Equal(t, s.addrs[i].Port, a.Port)
+					require.Equal(t, r.LocalAddr, a.From)
+					if d.Probe {
+						probes++
+					}
+				}
+				require.Positive(t, probes, "a 300 ms wait outlasts the first probe")
+				require.EqualValues(t, len(r.Trace), r.Attempted)
+			}
+			require.Empty(t, s.report.String())
+		})
+	}
+}
+
+// A stock_compatible spec runs against the stock inbound's own obfs,
+// keyed with the spec's key.
+func TestStockCompatible(t *testing.T) {
+	spec := builtin(t, "salamander-compat")
+	s := startServer(t, spec, 1)
+	j := job(spec)
+	j.CertPEM = s.certPEM
+	rs := runJob(t, j, s)
+	require.Len(t, rs, 1)
+	requireDone(t, rs[0], false)
+
+	j.Key = []byte("another key")
+	rs = runJob(t, j, s)
+	require.Equal(t, StageHandshake, rs[0].Stage, "a key the server's obfs doesn't share can't connect")
+}
+
+// An echo that comes back changed fails the run at the transfer, though
+// every byte came back.
+func TestEchoMustMatch(t *testing.T) {
+	old := echoStream
+	echoStream = func(conn net.Conn) error {
+		b := make([]byte, 32<<10)
+		for {
+			n, err := conn.Read(b)
+			if n > 0 {
+				b[0] ^= 1
+				if _, werr := conn.Write(b[:n]); werr != nil {
+					return werr
+				}
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	t.Cleanup(func() { echoStream = old })
+	s := startServer(t, []byte(emptySpec), 1)
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	r := runJob(t, j, s)[0]
+	require.Equal(t, StageTransfer, r.Stage)
+	require.Equal(t, r.BytesSent, r.BytesEchoed)
+	require.False(t, r.ByteExact)
+	require.Contains(t, r.Error, "echo differs")
+}
+
+// The loopback mode runs one transfer to a server in the process.
+func TestLoopback(t *testing.T) {
+	requireDone(t, Loopback(job([]byte(emptySpec))), false)
+	r := Loopback(job(builtin(t, "initial-decoy")))
+	require.Equal(t, StageCompile, r.Stage)
+	require.Contains(t, r.Error, "spec class engine")
+}
+
+// A spec hysteria2x refuses fails the job at once, with one compile-stage
+// line naming why, as a spec that doesn't compile does in glamour-loop,
+// and the server refuses it at its spec's side.
+func TestRefusedSpec(t *testing.T) {
+	for spec, want := range map[string]string{
+		string(builtin(t, "initial-decoy")):                      "spec class engine",
+		`{"shaping":1,"bogus":1}`:                                "unknown field",
+		`{"shaping":1,"transport":{"quic":{"versions":["v2"]}}}`: "transport knobs",
+	} {
+		var out bytes.Buffer
+		j := job([]byte(spec))
+		j.CertPEM = []byte("unused")
+		ok := runClient(j, []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1), Port: 9}, {IP: net.IPv4(127, 0, 0, 1), Port: 10}}, &out)
+		require.False(t, ok)
+		rs := parseResults(t, out.String())
+		require.Len(t, rs, 1, out.String())
+		require.Equal(t, StageCompile, rs[0].Stage)
+		require.Contains(t, rs[0].Error, want)
+		require.Zero(t, rs[0].WireBytes)
+	}
+	prog, err := glamour.CompileJSON(builtin(t, "initial-decoy"), glamour.CompileOptions{})
+	require.NoError(t, err)
+	pc, err := listenUDP("127.0.0.1:0")
+	require.NoError(t, err)
+	defer pc.Close()
+	certPEM, keyPEM, err := selfSigned(sni)
+	require.NoError(t, err)
+	_, err = Serve(prog, harnessSecret, certPEM, keyPEM, pc)
+	require.Equal(t, StageServe, stageOf(err, ""))
+	require.ErrorContains(t, err, "normalizer")
+}
+
+// The client trusts only the pinned certificate, for the SNI it sends.
+func TestPinning(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 1)
+	other, _, err := selfSigned(sni)
+	require.NoError(t, err)
+	j := job([]byte(emptySpec))
+	j.CertPEM = other
+	rs := runJob(t, j, s)
+	require.Equal(t, StageHandshake, rs[0].Stage)
+	require.Contains(t, rs[0].Error, "certificate")
+
+	j.CertPEM = s.certPEM
+	j.SNI = "other.example"
+	rs = runJob(t, j, s)
+	require.Equal(t, StageHandshake, rs[0].Stage)
+	require.Contains(t, rs[0].Error, "other.example")
+}
+
+// dropAfter is a socket that delivers its first n writes and silently
+// drops the rest, as a censor's drop does once it begins.
+type dropAfter struct {
+	net.Conn
+	n    *atomic.Int64
+	cut  *atomic.Bool
+	left int64
+}
+
+func (d *dropAfter) Write(b []byte) (int, error) {
+	if d.cut.Load() || d.n.Add(1) > d.left {
+		return len(b), nil
+	}
+	return d.Conn.Write(b)
+}
+
+func blockSockets(t *testing.T, after int64, cut *atomic.Bool) {
+	t.Helper()
+	old := wrapSocket
+	wrapSocket = func(c net.Conn) net.Conn { return &dropAfter{Conn: c, n: &atomic.Int64{}, cut: cut, left: after} }
+	t.Cleanup(func() { wrapSocket = old })
+}
+
+// A run the censor drops from its first datagram fails at the handshake
+// with a timeout, having sent traffic: what circumvolve's drop_failure
+// asks of the failing control.
+func TestDroppedRunFailsAsADrop(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 1)
+	blockSockets(t, 0, &atomic.Bool{})
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	j.Timeout = 2 * time.Second
+	start := time.Now()
+	rs := runJob(t, j, s)
+	require.Less(t, time.Since(start), 8*time.Second)
+	r := rs[0]
+	require.Equal(t, StageHandshake, r.Stage)
+	require.Positive(t, r.WireOut)
+	err := strings.ToLower(r.Error)
+	require.True(t, strings.Contains(err, "timeout") || strings.Contains(err, "deadline exceeded"), r.Error)
+	require.NotContains(t, err, "refused")
+}
+
+// A block that begins after the transfer fails the late exchange.
+func TestLateBlockFailsTheLateExchange(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 1)
+	cut := &atomic.Bool{}
+	blockSockets(t, 1<<40, cut)
+	old := beforeLate
+	beforeLate = func() { cut.Store(true) }
+	t.Cleanup(func() { beforeLate = old })
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	j.Late = Late{After: 100 * time.Millisecond, Timeout: time.Second}
+	r := runJob(t, j, s)[0]
+	require.Equal(t, StageLate, r.Stage)
+	require.True(t, r.ByteExact)
+	require.Contains(t, r.Error, "late exchange: ")
+	require.Contains(t, strings.ToLower(r.Error), "deadline exceeded")
+}
+
+// A run is one flow: when its connection dies before the late exchange,
+// the exchange fails rather than dial a new socket.
+func TestLateExchangeStaysOnTheRunsFlow(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 1)
+	old := beforeLate
+	beforeLate = s.close
+	t.Cleanup(func() { beforeLate = old })
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	j.Late = Late{After: 500 * time.Millisecond, Timeout: 2 * time.Second}
+	r := runJob(t, j, s)[0]
+	require.Equal(t, StageLate, r.Stage, "%+v", r)
+	require.Equal(t, "late exchange: "+errOneFlow.Error(), r.Error)
+}
+
+// capture records every datagram a run's socket writes.
+type capture struct {
+	net.Conn
+	mu   *sync.Mutex
+	sent *[][]byte
+}
+
+func (c *capture) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	*c.sent = append(*c.sent, bytes.Clone(b))
+	c.mu.Unlock()
+	return c.Conn.Write(b)
+}
+
+// firstClientHello runs spec once and returns the CRYPTO frames of the
+// client's first Initial, decrypted, in the order the packet carries them.
+func firstClientHello(t *testing.T, spec []byte) []cryptoFrame {
+	t.Helper()
+	s := startServer(t, spec, 1)
+	var mu sync.Mutex
+	var sent [][]byte
+	old := wrapSocket
+	wrapSocket = func(c net.Conn) net.Conn { return &capture{Conn: c, mu: &mu, sent: &sent} }
+	defer func() { wrapSocket = old }()
+	j := job(spec)
+	j.CertPEM = s.certPEM
+	requireDone(t, runJob(t, j, s)[0], false)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, d := range sent {
+		if frames, ok := openInitial(d); ok {
+			return frames
+		}
+	}
+	t.Fatal("no client Initial on the wire")
+	return nil
+}
+
+// sniCut reports whether the SNI is cut: whether no single CRYPTO frame
+// carries the whole name.
+func sniCut(frames []cryptoFrame) bool {
+	for _, f := range frames {
+		if bytes.Contains(f.data, []byte(sni)) {
+			return false
+		}
+	}
+	return true
+}
+
+// Under the harness, quic-go's ClientHello scrambling is off, so the first
+// Initial carries the SNI whole, unshaped and under a client_only spec
+// that leaves the Initial alone. Without the switch the same run cuts it,
+// which shows the check sees a cut.
+func TestClientHelloIsNotCut(t *testing.T) {
+	for name, spec := range map[string][]byte{
+		"unshaped control": []byte(emptySpec),
+		"client_only":      builtin(t, "pre-initial-junk"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(plainClientHelloEnv, "")
+			frames := firstClientHello(t, spec)
+			require.True(t, sniCut(frames), "with scrambling on, quic-go cuts the SNI")
+
+			plainClientHello()
+			frames = firstClientHello(t, spec)
+			require.False(t, sniCut(frames), "the harness's ClientHello must carry the SNI whole")
+			require.Zero(t, frames[0].offset, "and in order")
+		})
+	}
+}
+
+// The command, run as glamour-loop is: the server prints its ready line
+// once its ports listen and writes the certificate it made, and the client
+// pins that certificate and prints one result line per port.
+func TestCommand(t *testing.T) {
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "spec with space.json")
+	require.NoError(t, os.WriteFile(spec, []byte(emptySpec), 0o600))
+	cert, key, arrivals := filepath.Join(dir, "c.pem"), filepath.Join(dir, "k.pem"), filepath.Join(dir, "arrivals")
+	ports := []string{freeUDPPort(t), freeUDPPort(t)}
+	plist := strings.Join(ports, ",")
+	srv := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:0", "--ports", plist,
+		"--sni", sni, "--cert", cert, "--cert-key", key, "--arrivals", arrivals)
+	srv.Env = append(os.Environ(), "GLAMOUR_EVAL_CHILD=1")
+	out, err := srv.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	defer srv.Process.Kill()
+	lines := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(out).ReadString('\n')
+		lines <- line
+	}()
+	select {
+	case line := <-lines:
+		require.Equal(t, "ready 127.0.0.1:"+ports[0]+",127.0.0.1:"+ports[1], strings.TrimSpace(line))
+	case <-time.After(20 * time.Second):
+		t.Fatal("no ready line on stdout")
+	}
+	cli := exec.Command(os.Args[0], "client", "--spec", spec, "--server", "127.0.0.1:"+ports[0], "--ports", plist,
+		"--sni", sni, "--cert", cert, "--bytes", "60000", "--late-after", "100ms", "--late-timeout", "5s", "--trace")
+	cli.Env = append(os.Environ(), "GLAMOUR_EVAL_CHILD=1")
+	stdout, err := cli.Output()
+	require.NoError(t, err, string(stdout))
+	rs := parseResults(t, string(stdout))
+	require.Len(t, rs, 2)
+	for i, r := range rs {
+		requireDone(t, r, true)
+		require.Equal(t, "127.0.0.1:"+ports[i], r.ServerAddr)
+		require.Equal(t, 60000, r.BytesSent)
+		require.NotEmpty(t, r.Trace)
+	}
+	logged, err := os.ReadFile(arrivals)
+	require.NoError(t, err)
+	require.Contains(t, string(logged), `"arrival":"`+rs[0].Trace[0].ID+`"`)
+
+	// The command turns SNI cutting off itself, from an environment
+	// without the switch: its first Initial carries the SNI whole.
+	relay := startRelay(t, "127.0.0.1:"+ports[0])
+	cli = exec.Command(os.Args[0], "client", "--spec", spec, "--server", relay.addr, "--sni", sni, "--cert", cert,
+		"--bytes", "50000")
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, plainClientHelloEnv+"=") {
+			cli.Env = append(cli.Env, kv)
+		}
+	}
+	cli.Env = append(cli.Env, "GLAMOUR_EVAL_CHILD=1")
+	stdout, err = cli.Output()
+	require.NoError(t, err, string(stdout))
+	requireDone(t, parseResults(t, string(stdout))[0], false)
+	frames, ok := openInitial(relay.first())
+	require.True(t, ok, "the flow's first datagram is the client's Initial")
+	require.False(t, sniCut(frames), "glamour-eval client must send the SNI whole")
+}
+
+// relay forwards one client flow to a server and keeps the client's first
+// datagram.
+type relay struct {
+	addr string
+	mu   sync.Mutex
+	got  []byte
+}
+
+func (r *relay) first() []byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.got
+}
+
+func startRelay(t *testing.T, server string) *relay {
+	t.Helper()
+	front, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	back, err := net.Dial("udp", server)
+	require.NoError(t, err)
+	t.Cleanup(func() { front.Close(); back.Close() })
+	r := &relay{addr: front.LocalAddr().String()}
+	var client net.Addr
+	var cmu sync.Mutex
+	go func() {
+		b := make([]byte, 65535)
+		for {
+			n, from, err := front.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			cmu.Lock()
+			client = from
+			cmu.Unlock()
+			r.mu.Lock()
+			if r.got == nil {
+				r.got = bytes.Clone(b[:n])
+			}
+			r.mu.Unlock()
+			back.Write(b[:n])
+		}
+	}()
+	go func() {
+		b := make([]byte, 65535)
+		for {
+			n, err := back.Read(b)
+			if err != nil {
+				return
+			}
+			cmu.Lock()
+			to := client
+			cmu.Unlock()
+			if to != nil {
+				front.WriteTo(b[:n], to)
+			}
+		}
+	}()
+	return r
+}
+
+func freeUDPPort(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer pc.Close()
+	_, port, err := net.SplitHostPort(pc.LocalAddr().String())
+	require.NoError(t, err)
+	return port
+}
+
+// A QUIC v1 client Initial, decrypted (RFC 9001 §5).
+
+type cryptoFrame struct {
+	offset uint64
+	data   []byte
+}
+
+var initialSalt = []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+	0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
+
+func expandLabel(secret []byte, label string, n int) []byte {
+	full := "tls13 " + label
+	info := binary.BigEndian.AppendUint16(nil, uint16(n))
+	info = append(info, byte(len(full)))
+	info = append(info, full...)
+	info = append(info, 0)
+	out, err := hkdf.Expand(sha256.New, secret, string(info), n)
+	if err != nil {
+		panic(err)
+	}
+	return out
+}
+
+func varint(b []byte) (uint64, int, bool) {
+	if len(b) == 0 {
+		return 0, 0, false
+	}
+	n := 1 << (b[0] >> 6)
+	if len(b) < n {
+		return 0, 0, false
+	}
+	v := uint64(b[0] & 0x3f)
+	for i := 1; i < n; i++ {
+		v = v<<8 | uint64(b[i])
+	}
+	return v, n, true
+}
+
+// openInitial decrypts p if it starts with a QUIC v1 client Initial and
+// returns its CRYPTO frames in packet order.
+func openInitial(p []byte) ([]cryptoFrame, bool) {
+	if len(p) < 7 || p[0]&0xf0 != 0xc0 || binary.BigEndian.Uint32(p[1:5]) != 1 {
+		return nil, false
+	}
+	i := 5
+	dcidLen := int(p[i])
+	i++
+	if len(p) < i+dcidLen+1 {
+		return nil, false
+	}
+	dcid := p[i : i+dcidLen]
+	i += dcidLen
+	i += 1 + int(p[i])
+	tokLen, n, ok := varint(p[i:])
+	if !ok {
+		return nil, false
+	}
+	i += n + int(tokLen)
+	length, n, ok := varint(p[i:])
+	if !ok {
+		return nil, false
+	}
+	i += n
+	pnOff := i
+	if len(p) < pnOff+int(length) || length < 20 {
+		return nil, false
+	}
+	initial, err := hkdf.Extract(sha256.New, dcid, initialSalt)
+	if err != nil {
+		return nil, false
+	}
+	client := expandLabel(initial, "client in", 32)
+	key, iv, hp := expandLabel(client, "quic key", 16), expandLabel(client, "quic iv", 12), expandLabel(client, "quic hp", 16)
+	hb, err := aes.NewCipher(hp)
+	if err != nil {
+		return nil, false
+	}
+	pkt := bytes.Clone(p[:pnOff+int(length)])
+	mask := make([]byte, 16)
+	hb.Encrypt(mask, pkt[pnOff+4:pnOff+20])
+	pkt[0] ^= mask[0] & 0x0f
+	pnLen := int(pkt[0]&0x03) + 1
+	var pn uint64
+	for k := range pnLen {
+		pkt[pnOff+k] ^= mask[1+k]
+		pn = pn<<8 | uint64(pkt[pnOff+k])
+	}
+	nonce := bytes.Clone(iv)
+	for k := range 8 {
+		nonce[11-k] ^= byte(pn >> (8 * k))
+	}
+	kb, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, false
+	}
+	aead, err := cipher.NewGCM(kb)
+	if err != nil {
+		return nil, false
+	}
+	hdrEnd := pnOff + pnLen
+	pt, err := aead.Open(nil, nonce, pkt[hdrEnd:], pkt[:hdrEnd])
+	if err != nil {
+		return nil, false
+	}
+	var frames []cryptoFrame
+	for j := 0; j < len(pt); {
+		switch t := pt[j]; {
+		case t == 0x00 || t == 0x01:
+			j++
+		case t == 0x06:
+			j++
+			off, n, ok := varint(pt[j:])
+			if !ok {
+				return frames, true
+			}
+			j += n
+			l, n, ok := varint(pt[j:])
+			if !ok || j+n+int(l) > len(pt) {
+				return frames, true
+			}
+			j += n
+			frames = append(frames, cryptoFrame{offset: off, data: pt[j : j+int(l)]})
+			j += int(l)
+		default:
+			// ACK and anything else: the CRYPTO frames before it are enough.
+			return frames, len(frames) > 0
+		}
+	}
+	return frames, len(frames) > 0
+}

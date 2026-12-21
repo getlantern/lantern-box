@@ -1,0 +1,356 @@
+//go:build with_quic
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	stdjson "encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+
+	sbox "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
+	qtls "github.com/sagernet/sing-quic"
+	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+
+	box "github.com/getlantern/lantern-box"
+	"github.com/getlantern/lantern-box/protocol/hysteria2x"
+)
+
+// password authenticates the client to the test server's hysteria2
+// inbound. It guards an echo service, not a proxy, so it is no secret.
+const password = "glamour-eval"
+
+// echoDest is the destination each stream asks for; the test server
+// echoes every stream whatever it asks.
+var echoDest = M.ParseSocksaddrHostPort("echo.invalid", 7)
+
+// curves leaves out Go's default post-quantum key share, whose 1.2 KB
+// would push the ClientHello past one Initial, as glamour-loop does. The
+// censors of §4.7 read the SNI from the first Initial alone, so with the
+// hybrid share the unshaped control would already evade them.
+var curves = []string{"X25519", "P256"}
+
+// Job is what the client runs: a spec and its key, the server's pinned
+// certificate and the SNI to send, the transfer, the late exchange, and
+// whether to trace. Its targets come apart (runClient).
+type Job struct {
+	Spec    []byte
+	Key     []byte
+	SNI     string
+	CertPEM []byte
+	Bytes   int
+	Timeout time.Duration
+	Late    Late
+	Trace   Trace
+}
+
+// outboundJSON is the hysteria2x outbound a run to srv dials through: the
+// production outbound with the spec as its shaping, pinned to the
+// server's certificate the way lantern-cloud's pinServerCert pins a route
+// (glamour DESIGN §8.3): the certificate as the only one trusted, with
+// verification on, for the SNI sent.
+func (j Job) outboundJSON(srv *net.UDPAddr) ([]byte, error) {
+	tlsOpts := map[string]any{
+		"enabled":           true,
+		"server_name":       j.SNI,
+		"certificate":       []string{string(j.CertPEM)},
+		"curve_preferences": curves,
+	}
+	if j.Timeout > 0 {
+		tlsOpts["handshake_timeout"] = j.Timeout.String()
+	}
+	ob := map[string]any{
+		"type":        "hysteria2x",
+		"tag":         "eval",
+		"server":      srv.IP.String(),
+		"server_port": srv.Port,
+		"password":    password,
+		"shaping":     string(j.Spec),
+		"tls":         tlsOpts,
+	}
+	if len(j.Key) > 0 {
+		ob["shaping_key"] = base64.StdEncoding.EncodeToString(j.Key)
+	}
+	return stdjson.Marshal(map[string]any{
+		"log":       map[string]any{"disabled": true},
+		"outbounds": []any{ob},
+	})
+}
+
+func (j Job) options(ctx context.Context, srv *net.UDPAddr) (option.Options, error) {
+	raw, err := j.outboundJSON(srv)
+	if err != nil {
+		return option.Options{}, err
+	}
+	return json.UnmarshalExtendedContext[option.Options](ctx, raw)
+}
+
+// Check reports why the hysteria2x outbound would refuse the job's spec
+// (a compile error, an engine-class spec, a knob hysteria2x doesn't run),
+// or nil. A box starts with such an outbound disabled, so it is checked
+// first, and the job fails with the reason instead.
+func (j Job) Check() error {
+	ctx := box.BaseContext()
+	opts, err := j.options(ctx, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1})
+	if err != nil {
+		return err
+	}
+	return hysteria2x.CheckOptions(opts)
+}
+
+// wrapSocket stands between a run's socket and its counter; tests replace
+// it to see or block the run's datagrams.
+var wrapSocket = func(c net.Conn) net.Conn { return c }
+
+// beforeLate runs as a run starts its wait for the late exchange; tests
+// replace it.
+var beforeLate = func() {}
+
+// errOneFlow refuses a run's second socket. A run is one flow: if its
+// connection dies, the hysteria2 client would dial a new one from a fresh
+// source port for the late exchange, which would then measure a new flow,
+// not whether the censor let the old one live past the onset.
+var errOneFlow = errors.New("the run's connection closed, and a run is one flow: a second socket is refused")
+
+// tap dials a run's socket for the hysteria2x outbound, beneath its
+// shaping, and counts and traces it.
+type tap struct {
+	trace Trace
+	stop  chan struct{}
+
+	mu    sync.Mutex
+	wire  *counter
+	local string
+}
+
+func newTap(tr Trace) *tap { return &tap{trace: tr, stop: make(chan struct{})} }
+
+func (t *tap) dialer(d N.Dialer) N.Dialer { return &tapDialer{Dialer: d, tap: t} }
+
+// socket is the run's counted socket, or nil before it is dialed.
+func (t *tap) socket() *counter {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.wire
+}
+
+type tapDialer struct {
+	N.Dialer
+	tap *tap
+}
+
+func (d *tapDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	t := d.tap
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.wire != nil {
+		return nil, errOneFlow
+	}
+	conn, err := d.Dialer.DialContext(ctx, network, destination)
+	if err != nil {
+		return nil, err
+	}
+	// The counter hides the socket from sing-quic and quic-go, as a
+	// glamour.Conn does, so its buffers are sized here.
+	qtls.SetDesiredBufferSizes(conn)
+	t.wire = newCounter(wrapSocket(conn), t.trace.On || t.trace.Probe)
+	t.local = conn.LocalAddr().String()
+	if t.trace.Probe {
+		go t.wire.probe(t.stop)
+	}
+	return t.wire, nil
+}
+
+// closeWait bounds a run's teardown: the box's close waits on QUIC's,
+// which a write blocked on the socket could hold.
+const closeWait = time.Second
+
+// Run makes one run to srv: a handshake through the hysteria2x outbound
+// with the job's spec, then Bytes random bytes echoed back and compared,
+// then the late exchange if the job asks for one.
+func (j Job) Run(srv *net.UDPAddr) (r Result) {
+	if err := checkBytes(j.Bytes); err != nil {
+		return Result{Stage: StageArgs, Error: err.Error()}
+	}
+	start := time.Now()
+	t := newTap(j.Trace)
+	ctx := hysteria2x.ContextWithSocketDialer(box.BaseContext(), t.dialer)
+	var b *sbox.Box
+	defer func() {
+		close(t.stop)
+		if b != nil {
+			closeWithin(b, closeWait)
+		}
+		r.ServerAddr = srv.String()
+		r.ElapsedMS = time.Since(start).Milliseconds()
+		w := t.socket()
+		if w == nil {
+			return
+		}
+		// Close first: it releases any write blocked on the socket, and
+		// totals then holds every write admitted before it.
+		w.Close()
+		tot := w.totals()
+		r.LocalAddr = t.local
+		r.WireOut, r.WireIn, r.Datagrams = tot.out, tot.in, tot.dgs
+		r.Attempted, r.MaxDatagram = tot.attempted, tot.maxAttempt
+		r.WireBytes = r.WireOut + r.WireIn
+		r.Trace = tot.sent
+	}()
+	opts, err := j.options(ctx, srv)
+	if err != nil {
+		return Result{Stage: StageCompile, Error: err.Error()}
+	}
+	b, err = sbox.New(sbox.Options{Context: ctx, Options: opts})
+	if err != nil {
+		return Result{Stage: StageCompile, Error: err.Error()}
+	}
+	if err := b.Start(); err != nil {
+		return Result{Stage: StageCompile, Error: err.Error()}
+	}
+	out, ok := b.Outbound().Outbound("eval")
+	if !ok {
+		return Result{Stage: StageCompile, Error: "no hysteria2x outbound"}
+	}
+	runCtx, cancel := context.WithTimeout(context.Background(), j.Timeout)
+	defer cancel()
+	conn, err := out.DialContext(runCtx, N.NetworkTCP, echoDest)
+	if err != nil {
+		stage := StageHandshake
+		if t.socket() == nil {
+			stage = StageDial
+		}
+		return Result{Stage: stage, Error: err.Error()}
+	}
+	r.Stage = StageTransfer
+	deadline, _ := runCtx.Deadline()
+	conn.SetDeadline(deadline)
+	msg := make([]byte, j.Bytes)
+	rand.Read(msg)
+	r.BytesSent = j.Bytes
+	got, err := echo(conn, msg)
+	conn.Close()
+	r.BytesEchoed = len(got)
+	r.ByteExact = bytes.Equal(got, msg)
+	switch {
+	case err != nil:
+		r.Error = err.Error()
+	case !r.ByteExact:
+		r.Error = fmt.Sprintf("echo differs: %d bytes back for %d sent", len(got), j.Bytes)
+	case j.Late.After > 0:
+		r.Stage = StageLate
+		beforeLate()
+		time.Sleep(j.Late.After)
+		if err := exchange(out, j.Late.Timeout); err != nil {
+			r.Error = "late exchange: " + err.Error()
+			return r
+		}
+		r.LateBytes = LateBytes
+		r.Stage = StageDone
+	default:
+		r.Stage = StageDone
+	}
+	return r
+}
+
+// echo writes msg and reads back as many bytes, which the server echoes.
+// A hysteria2 stream can't be half-closed, so the read stops at len(msg).
+func echo(conn net.Conn, msg []byte) ([]byte, error) {
+	werr := make(chan error, 1)
+	go func() {
+		_, err := conn.Write(msg)
+		werr <- err
+	}()
+	got := make([]byte, len(msg))
+	n, err := io.ReadFull(conn, got)
+	got = got[:n]
+	if err == nil {
+		err = <-werr
+	}
+	return got, err
+}
+
+// exchange echoes LateBytes random bytes on a new stream of the run's
+// connection within timeout. The outbound opens it on the connection it
+// already has; if that one closed, the tap refuses the new socket.
+func exchange(out adapter.Outbound, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := out.DialContext(ctx, N.NetworkTCP, echoDest)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// One deadline for the whole exchange, opening the stream included.
+	deadline, _ := ctx.Deadline()
+	conn.SetDeadline(deadline)
+	msg := make([]byte, LateBytes)
+	rand.Read(msg)
+	got, err := echo(conn, msg)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, msg) {
+		return fmt.Errorf("echo differs: %d bytes back for %d sent", len(got), LateBytes)
+	}
+	return nil
+}
+
+// closeWithin closes c, waiting at most d.
+func closeWithin(c io.Closer, d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		c.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+	}
+}
+
+// runClient checks the job, then makes one run to each target, printing
+// each run's Result as a JSON line on out. It reports whether every run
+// was done. A spec the outbound refuses makes one compile-stage line, as a
+// spec that doesn't compile does in glamour-loop.
+func runClient(j Job, targets []*net.UDPAddr, out io.Writer) bool {
+	enc := stdjson.NewEncoder(out)
+	if err := j.Check(); err != nil {
+		enc.Encode(Result{Stage: StageCompile, Error: err.Error()})
+		return false
+	}
+	ok := true
+	for _, t := range targets {
+		r := j.Run(t)
+		enc.Encode(r)
+		ok = ok && r.Stage == StageDone
+	}
+	return ok
+}
+
+// targets is one target per port at the server's host, or runs targets at
+// the server's own port.
+func targets(server *net.UDPAddr, ports []int, runs int) []*net.UDPAddr {
+	var out []*net.UDPAddr
+	if len(ports) > 0 {
+		for _, p := range ports {
+			out = append(out, &net.UDPAddr{IP: server.IP, Port: p, Zone: server.Zone})
+		}
+		return out
+	}
+	for range runs {
+		out = append(out, server)
+	}
+	return out
+}
