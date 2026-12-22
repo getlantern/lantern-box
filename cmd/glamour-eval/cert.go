@@ -152,9 +152,10 @@ func writeTemp(path string, data []byte, perm os.FileMode) (string, error) {
 	return name, err
 }
 
-// checkCert reports whether certPEM is a certificate for name, valid now,
-// so a server never presents one the client's pin would refuse for the
-// SNI it sends.
+// checkCert reports whether certPEM is a certificate for name, valid now.
+// It is the server's check on a pair it reuses, to catch one left by
+// another job or gone stale. The client wouldn't catch either: its pin is
+// the key alone (pinSHA256).
 func checkCert(certPEM []byte, name string) error {
 	cert, err := parseCert(certPEM)
 	if err != nil {

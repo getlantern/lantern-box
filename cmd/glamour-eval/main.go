@@ -18,9 +18,12 @@
 //
 // The server presents a certificate for --sni, a name the country blocks,
 // from --cert and --cert-key; when neither file exists it makes a
-// self-signed one and writes both. The client pins that certificate, from
-// its own --cert, and sends --sni (§8.3's pinServerCert). --key is the
-// spec's key, base64; it defaults to glamour-loop's fixed harness secret.
+// self-signed one and writes both. It refuses a reused certificate that
+// isn't for --sni or has expired. The client sends --sni and pins the
+// public key of the certificate in its own --cert: only a server with that
+// key passes, and the certificate's name and dates aren't checked. --key is
+// the spec's key, base64; it defaults to glamour-loop's fixed harness
+// secret.
 //
 // With --ports, the server listens on each of the ports at --listen's host,
 // and the client makes one run to each, in order, in place of --runs runs
@@ -77,7 +80,7 @@ func main() {
 	traced := fs.Bool("trace", false, "client: record every datagram sent in each run's result")
 	probe := fs.Bool("probe", false, "client: send numbered probes after the first datagram (implies --trace)")
 	arrivalsPath := fs.String("arrivals", "", "server: append a JSON line per datagram received to this file")
-	certPath := fs.String("cert", "", "server: its certificate, made if missing; client: the certificate to pin")
+	certPath := fs.String("cert", "", "server: its certificate, made if missing; client: the certificate whose public key to pin")
 	keyPath := fs.String("cert-key", "", "server: its certificate's key, made with --cert if missing")
 	key64 := fs.String("key", base64.StdEncoding.EncodeToString(harnessSecret), "the spec's key, base64")
 	fs.Parse(os.Args[2:])
