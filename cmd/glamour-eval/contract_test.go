@@ -302,6 +302,26 @@ func TestServerCertWritesBothOrNeither(t *testing.T) {
 	require.Len(t, left, 1, "no temporary file is left")
 }
 
+// One file can't hold both: writing the certificate would replace the key,
+// even when the two paths are spelled differently.
+func TestServerCertRefusesOnePathForBoth(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	pair := filepath.Join(sub, "pair.pem")
+	others := []string{pair}
+	if alias := filepath.Join(dir, "alias"); os.Symlink(sub, alias) == nil {
+		others = append(others, filepath.Join(alias, "pair.pem"))
+	}
+	for _, key := range others {
+		_, _, err := serverCert(pair, key, "blocked.example")
+		require.ErrorContains(t, err, "the same file")
+		left, err := os.ReadDir(sub)
+		require.NoError(t, err)
+		require.Empty(t, left, "nothing of the refused pair is left")
+	}
+}
+
 func TestCheckTimeouts(t *testing.T) {
 	require.NoError(t, checkTimeouts(time.Second, Late{}))
 	require.NoError(t, checkTimeouts(time.Second, Late{After: time.Second, Timeout: time.Second}))

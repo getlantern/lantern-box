@@ -705,15 +705,14 @@ func TestCommand(t *testing.T) {
 	spec := filepath.Join(dir, "spec with space.json")
 	require.NoError(t, os.WriteFile(spec, []byte(emptySpec), 0o600))
 	cert, key, arrivals := filepath.Join(dir, "c.pem"), filepath.Join(dir, "k.pem"), filepath.Join(dir, "arrivals")
-	ports := []string{freeUDPPort(t), freeUDPPort(t)}
+	ports := freeUDPPorts(t, 2)
 	plist := strings.Join(ports, ",")
 	srv := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:0", "--ports", plist,
 		"--sni", sni, "--cert", cert, "--cert-key", key, "--arrivals", arrivals)
 	srv.Env = append(os.Environ(), "GLAMOUR_EVAL_CHILD=1")
 	out, err := srv.StdoutPipe()
 	require.NoError(t, err)
-	require.NoError(t, srv.Start())
-	defer srv.Process.Kill()
+	startChild(t, srv)
 	lines := make(chan string, 1)
 	go func() {
 		line, _ := bufio.NewReader(out).ReadString('\n')
@@ -821,14 +820,74 @@ func startRelay(t *testing.T, server string) *relay {
 	return r
 }
 
-func freeUDPPort(t *testing.T) string {
+// freeUDPPorts returns n distinct free ports: it holds each socket until
+// all are chosen, or the system could hand out the same port twice.
+func freeUDPPorts(t *testing.T, n int) []string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	var ports []string
+	for range n {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer pc.Close()
+		_, port, err := net.SplitHostPort(pc.LocalAddr().String())
+		require.NoError(t, err)
+		ports = append(ports, port)
+	}
+	return ports
+}
+
+// startChild starts cmd, and kills and reaps it when the test ends. The
+// test may call the returned wait itself: the process is waited for once.
+func startChild(t *testing.T, cmd *exec.Cmd) (wait func() error) {
+	t.Helper()
+	require.NoError(t, cmd.Start())
+	wait = sync.OnceValue(cmd.Wait)
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		wait()
+	})
+	return wait
+}
+
+// A link-local server is dialed through the interface its zone names.
+func TestLinkLocalServer(t *testing.T) {
+	addr := linkLocalAddr(t)
+	pc, err := net.ListenUDP("udp", addr)
+	require.NoError(t, err)
+	prog, err := glamour.CompileJSON([]byte(emptySpec), glamour.CompileOptions{})
+	require.NoError(t, err)
+	certPEM, keyPEM, err := selfSigned(sni)
+	require.NoError(t, err)
+	srv, err := Serve(prog, nil, certPEM, keyPEM, pc)
 	require.NoError(t, err)
 	defer pc.Close()
-	_, port, err := net.SplitHostPort(pc.LocalAddr().String())
+	defer srv.Close()
+	j := job([]byte(emptySpec))
+	j.CertPEM = certPEM
+	r := j.Run(pc.LocalAddr().(*net.UDPAddr))
+	require.Equal(t, StageDone, r.Stage, r.Error)
+}
+
+func linkLocalAddr(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	ifs, err := net.Interfaces()
 	require.NoError(t, err)
-	return port
+	for _, i := range ifs {
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			n, ok := a.(*net.IPNet)
+			if !ok || n.IP.To4() != nil || !n.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			u := &net.UDPAddr{IP: n.IP, Zone: i.Name}
+			if pc, err := net.ListenUDP("udp", u); err == nil {
+				pc.Close()
+				return u
+			}
+		}
+	}
+	t.Skip("no usable IPv6 link-local address")
+	return nil
 }
 
 // A QUIC v1 client Initial, decrypted (RFC 9001 §5).

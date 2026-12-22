@@ -118,6 +118,11 @@ func writePair(certPath string, certPEM []byte, keyPath string, keyPEM []byte) (
 		return err
 	}
 	created = append(created, keyPath)
+	// The certificate's path existing now means it is the key's, however
+	// the two are spelled, and the rename would replace the key.
+	if _, err := os.Lstat(certPath); err == nil {
+		return fmt.Errorf("--cert %s and --cert-key %s are the same file", certPath, keyPath)
+	}
 	if err := os.Rename(certTmp, certPath); err != nil {
 		return err
 	}

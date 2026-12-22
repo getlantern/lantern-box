@@ -53,15 +53,14 @@ func TestServerExits3WhenItCantReportLostArrivals(t *testing.T) {
 	require.NoError(t, err)
 	ar.Close()
 	defer aw.Close()
-	port := freeUDPPort(t)
+	port := freeUDPPorts(t, 1)[0]
 	cmd := exec.Command(os.Args[0], "server", "--spec", spec, "--listen", "127.0.0.1:"+port, "--sni", sni,
 		"--cert", filepath.Join(dir, "c.pem"), "--cert-key", filepath.Join(dir, "k.pem"), "--arrivals", "/dev/fd/3")
 	cmd.Env = append(os.Environ(), "GLAMOUR_EVAL_CHILD=1")
 	cmd.ExtraFiles = []*os.File{aw}
 	out, err := cmd.StdoutPipe()
 	require.NoError(t, err)
-	require.NoError(t, cmd.Start())
-	defer cmd.Process.Kill()
+	wait := startChild(t, cmd)
 	line, err := bufio.NewReader(out).ReadString('\n')
 	require.NoError(t, err)
 	require.True(t, strings.HasPrefix(line, "ready "), line)
@@ -70,7 +69,7 @@ func TestServerExits3WhenItCantReportLostArrivals(t *testing.T) {
 	require.NoError(t, err)
 	defer c.Close()
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() { done <- wait() }()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		c.Write([]byte("a datagram"))

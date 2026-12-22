@@ -81,10 +81,14 @@ func (j Job) outboundJSON(srv *net.UDPAddr) ([]byte, error) {
 	if j.Timeout > 0 {
 		tlsOpts["handshake_timeout"] = j.Timeout.String()
 	}
+	host := srv.IP.String()
+	if srv.Zone != "" {
+		host += "%" + srv.Zone // a link-local address means nothing without its interface
+	}
 	ob := map[string]any{
 		"type":        "hysteria2x",
 		"tag":         "eval",
-		"server":      srv.IP.String(),
+		"server":      host,
 		"server_port": srv.Port,
 		"password":    password,
 		"shaping":     string(j.Spec),
