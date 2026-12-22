@@ -86,47 +86,49 @@ func serverCert(certPath, keyPath, name string) (certPEM, keyPEM []byte, err err
 }
 
 // writePair writes a new certificate and key, both or neither: each goes
-// to a temporary file beside its target and is renamed into place, and on
-// a failure whatever this call created is removed, so a retry doesn't find
-// half a pair. Neither target exists when it is called. The key's 0600
-// mode protects it on unix only: on Windows it takes the directory's ACL,
-// and the harness server runs on the Linux test VPSes.
-func writePair(certPath string, certPEM []byte, keyPath string, keyPEM []byte) (err error) {
-	var created []string
-	defer func() {
-		if err != nil {
-			for _, p := range created {
-				os.Remove(p)
-			}
-		}
-	}()
+// to a temporary file beside its target and is linked into place, and on a
+// failure whatever this call created is removed, so a retry doesn't find
+// half a pair. A link never replaces a file, so of several servers starting
+// on the same paths the first to link the key writes the pair, and the
+// others fail and leave it alone. The key's 0600 mode protects it on unix
+// only: on Windows it takes the directory's ACL, and the harness server
+// runs on the Linux test VPSes.
+func writePair(certPath string, certPEM []byte, keyPath string, keyPEM []byte) error {
 	keyTmp, err := writeTemp(keyPath, keyPEM, 0o600)
 	if keyTmp != "" {
-		created = append(created, keyTmp)
+		defer os.Remove(keyTmp)
 	}
 	if err != nil {
 		return err
 	}
 	certTmp, err := writeTemp(certPath, certPEM, 0o644)
 	if certTmp != "" {
-		created = append(created, certTmp)
+		defer os.Remove(certTmp)
 	}
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(keyTmp, keyPath); err != nil {
+	if err := os.Link(keyTmp, keyPath); err != nil {
 		return err
 	}
-	created = append(created, keyPath)
-	// The certificate's path existing now means it is the key's, however
-	// the two are spelled, and the rename would replace the key.
-	if _, err := os.Lstat(certPath); err == nil {
-		return fmt.Errorf("--cert %s and --cert-key %s are the same file", certPath, keyPath)
-	}
-	if err := os.Rename(certTmp, certPath); err != nil {
+	if err := os.Link(certTmp, certPath); err != nil {
+		if sameFile(certPath, keyPath) {
+			err = fmt.Errorf("--cert %s and --cert-key %s are the same file", certPath, keyPath)
+		}
+		os.Remove(keyPath)
 		return err
 	}
 	return nil
+}
+
+// sameFile reports whether two paths name one file, however spelled.
+func sameFile(a, b string) bool {
+	x, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	y, err := os.Stat(b)
+	return err == nil && os.SameFile(x, y)
 }
 
 // writeTemp writes data to a new temporary file in path's directory, with

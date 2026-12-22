@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"os"
@@ -320,6 +321,25 @@ func TestServerCertRefusesOnePathForBoth(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, left, "nothing of the refused pair is left")
 	}
+}
+
+// A server that loses the race to write the pair leaves the winner's alone.
+func TestWritePairLeavesAnotherServersPair(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "c.pem"), filepath.Join(dir, "k.pem")
+	c, k, err := serverCert(cert, key, "blocked.example")
+	require.NoError(t, err)
+	c2, k2, err := selfSigned("blocked.example")
+	require.NoError(t, err)
+	require.ErrorIs(t, writePair(cert, c2, key, k2), fs.ErrExist)
+	for path, want := range map[string][]byte{cert: c, key: k} {
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	left, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, left, 2, "no temporary file is left")
 }
 
 func TestCheckTimeouts(t *testing.T) {
