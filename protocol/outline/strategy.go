@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,9 +24,10 @@ import (
 // method it was passed to. It is permanent for that strategy.
 var ErrUnsupportedStrategy = errors.New("outline: unsupported strategy")
 
-// maxPreludeLength bounds a prelude's length option, which sizes an
-// allocation. No longer packet fits an Ethernet MTU.
-const maxPreludeLength = 1500
+// maxPreludeLength is the largest UDP payload an Ethernet MTU carries over
+// IPv4. The sockets don't fragment, so a longer prelude fails to send, and the
+// packet behind it with it.
+const maxPreludeLength = 1472
 
 // maxTLSRecordLen is the largest TLS record payload. A record can't be
 // fragmented at or past its end, from either side.
@@ -63,20 +65,21 @@ func (o *Outbound) ListenPacketStrategy(ctx context.Context, strategy string, de
 // checkStrategy checks every link of strategy with check. Strategies may come
 // from a remote server, and the config URL registry also holds proxies and
 // address overrides, which would send traffic elsewhere.
-func checkStrategy(strategy string, check func(link *configurl.Config) error) error {
+func checkStrategy(strategy string, check func(link *configurl.Config, alone bool) error) error {
 	config, err := configurl.ParseConfig(strategy)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnsupportedStrategy, err)
 	}
+	alone := config == nil || config.BaseConfig == nil
 	for ; config != nil; config = config.BaseConfig {
-		if err := check(config); err != nil {
+		if err := check(config, alone); err != nil {
 			return fmt.Errorf("%w: %w", ErrUnsupportedStrategy, err)
 		}
 	}
 	return nil
 }
 
-func checkStreamStrategy(link *configurl.Config) error {
+func checkStreamStrategy(link *configurl.Config, alone bool) error {
 	switch link.URL.Scheme {
 	case "split":
 		if !splits(link.URL.Opaque) {
@@ -92,12 +95,17 @@ func checkStreamStrategy(link *configurl.Config) error {
 		if link.BaseConfig != nil {
 			return errors.New("disorder needs the socket, which a strategy before it hides")
 		}
+		// Its number is how many writes to let through first, and alone it gets
+		// the ClientHello in the first.
+		if n, err := strconv.Atoi(link.URL.Opaque); err == nil && (n < 0 || alone && n > 0) {
+			return fmt.Errorf("disorder:%d sends the ClientHello as plain traffic", n)
+		}
 		return nil
 	}
 	return fmt.Errorf("%q isn't a TCP strategy", link.URL.Scheme)
 }
 
-func checkPacketStrategy(link *configurl.Config) error {
+func checkPacketStrategy(link *configurl.Config, _ bool) error {
 	if link.URL.Scheme != "quicprelude" {
 		return fmt.Errorf("%q isn't a UDP strategy", link.URL.Scheme)
 	}
@@ -146,12 +154,18 @@ func splits(list string) bool {
 	return false
 }
 
-// ErrNoEncryptedResolver means the outbound has no https or tls resolver.
-var ErrNoEncryptedResolver = errors.New("outline: no https or tls resolver")
+// ErrNoEncryptedResolver means the outbound has no https or tls resolver that
+// LookupIPv4 uses.
+var ErrNoEncryptedResolver = errors.New("outline: no usable https or tls resolver")
+
+// censoredResolvers are domains of public resolvers run under a censor, whose
+// answers for blocked sites can be false.
+var censoredResolvers = []string{"alidns.com", "doh.pub", "dot.pub", "360.cn", "yandex.net", "yandex.ru"}
 
 // LookupIPv4 resolves host over the outbound's https and tls resolvers, all at
-// once, and returns the first answer with an address. It returns
-// ErrNoEncryptedResolver when the outbound has no such resolver.
+// once, and returns the first answer with public addresses. It skips resolvers
+// that answer falsely for blocked sites, and returns ErrNoEncryptedResolver when
+// no other is left.
 func (o *Outbound) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
 	if len(o.resolvers) == 0 {
 		return nil, ErrNoEncryptedResolver
@@ -199,7 +213,11 @@ func queryIPv4(ctx context.Context, r dns.Resolver, question dnsmessage.Question
 	var addrs []netip.Addr
 	for _, rr := range response.Answers {
 		if a, ok := rr.Body.(*dnsmessage.AResource); ok {
-			addrs = append(addrs, netip.AddrFrom4(a.A))
+			addr := netip.AddrFrom4(a.A)
+			if !addr.IsGlobalUnicast() || addr.IsPrivate() {
+				return nil, fmt.Errorf("address %v isn't public", addr)
+			}
+			addrs = append(addrs, addr)
 		}
 	}
 	if len(addrs) == 0 {
@@ -208,7 +226,14 @@ func queryIPv4(ctx context.Context, r dns.Resolver, question dnsmessage.Question
 	return addrs, nil
 }
 
-// encryptedResolvers skips an entry that also names the system resolver, which
+func isCensoredResolver(name string) bool {
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
+	return slices.ContainsFunc(censoredResolvers, func(domain string) bool {
+		return name == domain || strings.HasSuffix(name, "."+domain)
+	})
+}
+
+// encryptedResolvers skips censoredResolvers, and an entry that also names the system resolver, which
 // the smart dialer would use instead. Default ports and the DoH path must match
 // the smart dialer's.
 func encryptedResolvers(entries []option.DNSEntryConfig, d transport.StreamDialer) []dns.Resolver {
@@ -216,6 +241,7 @@ func encryptedResolvers(entries []option.DNSEntryConfig, d transport.StreamDiale
 	for _, e := range entries {
 		switch {
 		case e.System != nil:
+		case e.HTTPS != nil && isCensoredResolver(e.HTTPS.Name), e.TLS != nil && isCensoredResolver(e.TLS.Name):
 		case e.HTTPS != nil && e.HTTPS.Name != "":
 			addr, port := resolverAddress(e.HTTPS.Address, e.HTTPS.Name, "443")
 			u := url.URL{Scheme: "https", Host: net.JoinHostPort(e.HTTPS.Name, port), Path: "/dns-query"}

@@ -88,6 +88,7 @@ func TestStrategiesOutsideTheAllowlistAreRefused(t *testing.T) {
 		"socks5://127.0.0.1:1", "override:host=evil.example", "tlsfrag:1|socks5://127.0.0.1:1",
 		"override:port=1|tlsfrag:1", "ss://x@127.0.0.1:1", "tls:sni=x.example", "quicprelude:count=1",
 		"tlsfrag:x", "tlsfrag:1|", "nonsense", "split:1|disorder:1", "disorder:1|disorder:1",
+		"disorder:1", "disorder:-1", "disorder:-1|split:1",
 		"tlsfrag:0", "tlsfrag:16384", "tlsfrag:-16384", "split:0", "split:0,3*0", "split:0*5", "split:1|tlsfrag:0",
 	} {
 		if conn, err := o.DialStrategy(context.Background(), s, dest); !errors.Is(err, ErrUnsupportedStrategy) {
@@ -95,7 +96,7 @@ func TestStrategiesOutsideTheAllowlistAreRefused(t *testing.T) {
 		}
 	}
 	for _, s := range []string{"socks5://127.0.0.1:1", "ss://x@127.0.0.1:1", "tlsfrag:1", "socks5://127.0.0.1:1|quicprelude:count=1", "quicprelude:count=x",
-		"quicprelude:count=0", "quicprelude:count=1|quicprelude:count=1", "quicprelude:mode=random&length=1501", "quicprelude:mode=random&length=999999999"} {
+		"quicprelude:count=0", "quicprelude:count=1|quicprelude:count=1", "quicprelude:mode=random&length=1473", "quicprelude:mode=random&length=999999999"} {
 		if conn, err := o.ListenPacketStrategy(context.Background(), s, dest); !errors.Is(err, ErrUnsupportedStrategy) {
 			t.Errorf("ListenPacketStrategy(%q) = %v, %v; want ErrUnsupportedStrategy", s, conn, err)
 		}
@@ -184,6 +185,15 @@ func TestLookupIPv4(t *testing.T) {
 	if addrs, err := o.LookupIPv4(context.Background(), "example.com"); err == nil {
 		t.Fatalf("LookupIPv4 = %v with no resolver answering, want an error", addrs)
 	}
+	for _, bogus := range [][4]byte{{127, 0, 0, 1}, {10, 10, 34, 35}, {0, 0, 0, 0}, {169, 254, 1, 1}} {
+		o.resolvers = []dns.Resolver{
+			resolverFunc(0, dnsmessage.RCodeSuccess, bogus),
+			resolverFunc(20*time.Millisecond, dnsmessage.RCodeSuccess, ok),
+		}
+		if addrs, err := o.LookupIPv4(context.Background(), "example.com"); err != nil || addrs[0] != netip.AddrFrom4(ok) {
+			t.Errorf("with a %v answer first: %v, %v; want %v", bogus, addrs, err, ok)
+		}
+	}
 	o.resolvers = nil
 	if _, err := o.LookupIPv4(context.Background(), "example.com"); err == nil {
 		t.Fatal("LookupIPv4 succeeded with no resolvers")
@@ -203,6 +213,8 @@ func TestEncryptedResolversSkipPlaintext(t *testing.T) {
 	d := &recordingDialer{}
 	resolvers := encryptedResolvers([]option.DNSEntryConfig{
 		{System: &struct{}{}},
+		{HTTPS: &option.HTTPSEntryConfig{Name: "dns.alidns.com", Address: "223.5.5.5:443"}},
+		{TLS: &option.TLSEntryConfig{Name: "common.dot.dns.yandex.net", Address: "77.88.8.8"}},
 		{UDP: &option.UDPEntryConfig{Address: "192.0.2.1"}},
 		{TCP: &option.TCPEntryConfig{Address: "192.0.2.2"}},
 		{HTTPS: &option.HTTPSEntryConfig{Name: "doh.example", Address: "192.0.2.3"}},
