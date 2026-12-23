@@ -336,8 +336,10 @@ func closeCause(err error) string {
 	switch {
 	case errors.As(err, &idle):
 		return ClosedIdle
-	case errors.As(err, &reset), errors.Is(err, syscall.ECONNREFUSED): // refused: an ICMP port unreachable
-		return ClosedPeer
+	case errors.As(err, &reset):
+		return ClosedReset
+	case unreachable(err):
+		return ClosedUnreachable
 	case errors.As(err, &app):
 		remote = app.Remote
 	case errors.As(err, &transport):
@@ -350,6 +352,17 @@ func closeCause(err error) string {
 		return ClosedPeer
 	}
 	return ClosedLocal
+}
+
+// unreachable reports whether err is one that a socket gives for an ICMP
+// destination unreachable, whichever its code.
+func unreachable(err error) bool {
+	for _, e := range []error{syscall.ECONNREFUSED, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.EPROTO, syscall.ENOPROTOOPT} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // echo writes msg and reads back as many bytes, which the server echoes.

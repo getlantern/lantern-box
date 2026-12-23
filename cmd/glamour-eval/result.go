@@ -40,15 +40,22 @@ type Late struct {
 	Timeout time.Duration
 }
 
-// Closed says why a run's connection closed under it, so that a censor's
-// drop, which leaves the connection to idle out, is told from a server or a
-// host that ended it.
+// Closed says why a run's connection closed under it. It is what the client
+// saw, not whose doing it was: a server that died is as silent as a censor's
+// drop, so a caller blaming the censor must know the server outlived the run.
 const (
 	// ClosedIdle: nothing arrived for the idle timeout, as when a censor
 	// drops the flow's packets.
 	ClosedIdle = "idle"
-	// ClosedPeer: the server closed or reset it, or its port is no longer
-	// open.
+	// ClosedReset: the server had no such connection any more. It forgets one
+	// that idled out at its end, as behind a block of the client's packets
+	// that then lifts. Never seen under an obfs, which hides the reset.
+	ClosedReset = "reset"
+	// ClosedUnreachable: the socket was told the server can't be reached. An
+	// ICMP error says so when the server's port is closed, and when a
+	// middlebox rejects the flow or forges one; so does a lost route here.
+	ClosedUnreachable = "unreachable"
+	// ClosedPeer: the server closed it.
 	ClosedPeer = "peer"
 	// ClosedLocal: this end did, for an error of its own or its socket's.
 	ClosedLocal = "local"

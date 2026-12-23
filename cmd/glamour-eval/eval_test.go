@@ -657,6 +657,8 @@ func TestABlockedConnectionIdlesOut(t *testing.T) {
 	beforeLate = func() { cut.Store(true) }
 	j := job([]byte(emptySpec))
 	j.CertPEM = s.certPEM
+	// Shorter than the wait: the watch must outlast the transfer's deadline.
+	j.Timeout = 5 * time.Second
 	// The keepalive sent half a timeout into the block restarts the timer.
 	j.Late = Late{After: 8500 * time.Millisecond, Timeout: time.Second}
 	r := runJob(t, j, s)[0]
@@ -666,8 +668,29 @@ func TestABlockedConnectionIdlesOut(t *testing.T) {
 	require.Contains(t, r.ClosedError, "no recent network activity")
 }
 
+// A block of the client's packets that lifts once the server has idled out,
+// while what the server sent kept the client's end open, ends in a reset.
+func TestABlockThatLiftsEndsInAReset(t *testing.T) {
+	oldQUIC, oldLate := serverQUIC, beforeLate
+	t.Cleanup(func() { serverQUIC, beforeLate = oldQUIC, oldLate })
+	serverQUIC.IdleTimeout = 5 * time.Second
+	s := startServer(t, []byte(emptySpec), 1)
+	cut := &atomic.Bool{}
+	blockSockets(t, 1<<40, cut)
+	beforeLate = func() {
+		cut.Store(true)
+		time.AfterFunc(9*time.Second, func() { cut.Store(false) })
+	}
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	j.Late = Late{After: 9500 * time.Millisecond, Timeout: time.Second}
+	r := runJob(t, j, s)[0]
+	require.Equal(t, StageLate, r.Stage, "%+v", r)
+	require.Equal(t, ClosedReset, r.Closed, "%+v", r)
+}
+
 // A server that goes away during the transfer is told from a drop there too.
-func TestAServerGoneMidTransferIsThePeers(t *testing.T) {
+func TestAServerGoneMidTransferIsUnreachable(t *testing.T) {
 	s := startServer(t, []byte(emptySpec), 1)
 	old, called := echoStream, make(chan struct{})
 	echoStream = func(net.Conn) error { close(called); s.close(); return nil }
@@ -677,7 +700,7 @@ func TestAServerGoneMidTransferIsThePeers(t *testing.T) {
 	r := runJob(t, j, s)[0]
 	<-called // before the hook is put back
 	require.Equal(t, StageTransfer, r.Stage, "%+v", r)
-	require.Equal(t, ClosedPeer, r.Closed, "%+v", r)
+	require.Equal(t, ClosedUnreachable, r.Closed, "%+v", r)
 }
 
 // A run whose connection outlives a long wait has nothing to report.
@@ -699,9 +722,10 @@ func TestCloseCause(t *testing.T) {
 		want string
 	}{
 		{&quic.IdleTimeoutError{}, ClosedIdle},
-		{app(true), ClosedPeer}, {transport(true), ClosedPeer}, {&quic.StatelessResetError{}, ClosedPeer},
+		{app(true), ClosedPeer}, {transport(true), ClosedPeer}, {&quic.StatelessResetError{}, ClosedReset},
 		{app(false), ClosedLocal}, {transport(false), ClosedLocal},
-		{&net.OpError{Op: "read", Err: syscall.ECONNREFUSED}, ClosedPeer},
+		{&net.OpError{Op: "read", Err: syscall.ECONNREFUSED}, ClosedUnreachable},
+		{&net.OpError{Op: "write", Err: syscall.EHOSTUNREACH}, ClosedUnreachable},
 		{&net.OpError{Op: "read", Err: syscall.ENETDOWN}, ClosedLocal},
 		// Of the stream, or our own deadline: the connection is open.
 		{nil, ""}, {io.EOF, ""}, {os.ErrDeadlineExceeded, ""}, {context.DeadlineExceeded, ""},
@@ -730,7 +754,7 @@ func TestLateExchangeStaysOnTheRunsFlow(t *testing.T) {
 	// refused a second socket, or from the exchange's own first datagram.
 	require.Contains(t, r.Error, "late exchange: ")
 	require.Contains(t, r.Error, "refused")
-	require.Equal(t, ClosedPeer, r.Closed, "%+v", r)
+	require.Equal(t, ClosedUnreachable, r.Closed, "%+v", r)
 	require.NotEmpty(t, r.ClosedError)
 }
 
