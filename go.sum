@@ -301,8 +301,8 @@ github.com/getlantern/ops v0.0.0-20231025133620-f368ab734534 h1:3BwvWj0JZzFEvNNi
 github.com/getlantern/ops v0.0.0-20231025133620-f368ab734534/go.mod h1:ZsLfOY6gKQOTyEcPYNA9ws5/XHZQFroxqCOhHjGcs9Y=
 github.com/getlantern/outline-sdk v0.1.1-lantern.2 h1:cTCDP9vPx14jZ3UF2VQbXLaJr3m/NI3nfHI5tp2CMUA=
 github.com/getlantern/outline-sdk v0.1.1-lantern.2/go.mod h1:7mA/rT1uGqwQtyyyvyN5DSU9INwcZScQn0YqDmqrr/g=
-github.com/getlantern/outline-sdk/x v0.3.0-lantern.3 h1:eecYZ3dpduNphJEqWCFK9yFg7IzdetukTI3wkmW9gRc=
-github.com/getlantern/outline-sdk/x v0.3.0-lantern.3/go.mod h1:Iv6LLO6GMmnVQI3ktJz9kGREOU4dVrwEqKdJAhRKo5s=
+github.com/getlantern/outline-sdk/x v0.3.0-lantern.4 h1:YZx48rNVYg50omn+Cqxoa2a/36+FE1n4IcU1kJrl3Ro=
+github.com/getlantern/outline-sdk/x v0.3.0-lantern.4/go.mod h1:Iv6LLO6GMmnVQI3ktJz9kGREOU4dVrwEqKdJAhRKo5s=
 github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded h1:vH2G0xioKMdV6NpGI0MbNTeuof0qeOl5RragE3vejqk=
 github.com/getlantern/quic-go-unbounded-fork v0.62.1-unbounded/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
 github.com/getlantern/samizdat v0.0.3-0.20261205185717-24ab243eb2d0 h1:IOeskcllZ3xMJiegEL9IWhfaGOFBtEc00JssXZjZjgY=
