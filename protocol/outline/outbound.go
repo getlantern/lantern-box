@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+	"golang.getoutline.org/sdk/dns"
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/x/configurl"
 	"golang.getoutline.org/sdk/x/smart"
@@ -50,6 +51,12 @@ type Outbound struct {
 
 	// packetListener serves UDP; nil when the udp option is unset.
 	packetListener transport.PacketListener
+
+	// registry builds the strategies DialStrategy and ListenPacketStrategy
+	// name, over the outbound's own dialer.
+	registry configurl.Registry
+	// resolvers are the encrypted resolvers LookupIPv4 asks.
+	resolvers []dns.Resolver
 }
 
 // dialerSearch is one in-flight createDialer call, shared by every dial that
@@ -100,7 +107,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, log log.ContextLogg
 			return nil, err
 		}
 	}
-	registry := newRegistry(&outboundDialer{dialer: sDialer, packetDialer: packetDialer, logger: log})
+	base := &outboundDialer{dialer: sDialer, packetDialer: packetDialer, logger: log}
+	registry := newRegistry(base)
 
 	var testTimeout time.Duration
 	if options.TestTimeout != "" {
@@ -196,6 +204,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, log log.ContextLogg
 		sites:          sites,
 		cancel:         cancel,
 		packetListener: packetListener,
+		registry:       registry,
+		resolvers:      encryptedResolvers(options.DNSResolvers, base),
 	}, nil
 }
 
