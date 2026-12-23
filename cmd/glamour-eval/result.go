@@ -40,7 +40,24 @@ type Late struct {
 	Timeout time.Duration
 }
 
-// Result is one run's outcome, field for field glamour-loop's. Stage is the
+// Closed says why a run's connection closed under it, so that a censor's
+// drop, which leaves the connection to idle out, is told from a server or a
+// host that ended it.
+const (
+	// ClosedIdle: nothing arrived for the idle timeout, as when a censor
+	// drops the flow's packets.
+	ClosedIdle = "idle"
+	// ClosedPeer: the server closed or reset it, or its port is no longer
+	// open.
+	ClosedPeer = "peer"
+	// ClosedLocal: this end did, for an error of its own or its socket's.
+	ClosedLocal = "local"
+)
+
+// Result is one run's outcome, field for field glamour-loop's, and Closed
+// and ClosedError, which glamour-loop doesn't have: set only when the run's
+// connection closed during the transfer or before the late exchange was
+// done, and absent when the run failed with it still open. Stage is the
 // last stage reached: done when the transfer, and the late exchange if the
 // run makes one, came back byte for byte. WireOut and WireIn count the UDP
 // payload bytes the client's socket accepted and received, beneath the
@@ -64,6 +81,8 @@ type Result struct {
 	ServerAddr  string `json:"server_addr,omitempty"`
 	ElapsedMS   int64  `json:"elapsed_ms"`
 	Error       string `json:"error,omitempty"`
+	Closed      string `json:"closed,omitempty"`
+	ClosedError string `json:"closed_error,omitempty"`
 	Trace       []Sent `json:"trace,omitempty"`
 }
 

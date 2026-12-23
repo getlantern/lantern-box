@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
@@ -29,10 +30,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/getlantern/glamour"
+	"github.com/sagernet/quic-go"
+	qtls "github.com/sagernet/sing-quic"
 	"github.com/stretchr/testify/require"
 )
 
@@ -609,6 +613,105 @@ func TestLateBlockFailsTheLateExchange(t *testing.T) {
 	require.True(t, r.ByteExact)
 	require.Contains(t, r.Error, "late exchange: ")
 	require.Contains(t, strings.ToLower(r.Error), "deadline exceeded")
+	require.Empty(t, r.Closed, "the connection was still open")
+	require.Empty(t, r.ClosedError)
+}
+
+// cutBoth is a socket that, once cut, loses every datagram both ways. With
+// one way blocked, what the server sends again restarts the client's idle
+// timer, so when it idles out can't be told.
+type cutBoth struct {
+	net.Conn
+	cut *atomic.Bool
+}
+
+func (c *cutBoth) Write(b []byte) (int, error) {
+	if c.cut.Load() {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *cutBoth) Read(b []byte) (int, error) {
+	for {
+		n, err := c.Conn.Read(b)
+		if err != nil || !c.cut.Load() {
+			return n, err
+		}
+	}
+}
+
+// A block the connection doesn't outlive leaves it to idle out, which the
+// result tells from a server that closed it.
+func TestABlockedConnectionIdlesOut(t *testing.T) {
+	oldQUIC, oldLate := serverQUIC, beforeLate
+	t.Cleanup(func() { serverQUIC, beforeLate = oldQUIC, oldLate })
+	// Both ends take the shorter timeout, and 5 s is the least quic-go takes
+	// from its peer.
+	serverQUIC.IdleTimeout = 5 * time.Second
+	s := startServer(t, []byte(emptySpec), 1)
+	cut := &atomic.Bool{}
+	oldWrap := wrapSocket
+	wrapSocket = func(c net.Conn) net.Conn { return &cutBoth{c, cut} }
+	t.Cleanup(func() { wrapSocket = oldWrap })
+	beforeLate = func() { cut.Store(true) }
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	// The keepalive sent half a timeout into the block restarts the timer.
+	j.Late = Late{After: 8500 * time.Millisecond, Timeout: time.Second}
+	r := runJob(t, j, s)[0]
+	require.Equal(t, StageLate, r.Stage, "%+v", r)
+	require.Equal(t, "late exchange: "+errOneFlow.Error(), r.Error)
+	require.Equal(t, ClosedIdle, r.Closed)
+	require.Contains(t, r.ClosedError, "no recent network activity")
+}
+
+// A server that goes away during the transfer is told from a drop there too.
+func TestAServerGoneMidTransferIsThePeers(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 1)
+	old, called := echoStream, make(chan struct{})
+	echoStream = func(net.Conn) error { close(called); s.close(); return nil }
+	t.Cleanup(func() { echoStream = old })
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	r := runJob(t, j, s)[0]
+	<-called // before the hook is put back
+	require.Equal(t, StageTransfer, r.Stage, "%+v", r)
+	require.Equal(t, ClosedPeer, r.Closed, "%+v", r)
+}
+
+// A run whose connection outlives a long wait has nothing to report.
+func TestAConnectionThatLastsReportsNoClose(t *testing.T) {
+	s := startServer(t, []byte(emptySpec), 1)
+	j := job([]byte(emptySpec))
+	j.CertPEM = s.certPEM
+	j.Late = Late{After: 300 * time.Millisecond, Timeout: 2 * time.Second}
+	r := runJob(t, j, s)[0]
+	requireDone(t, r, true)
+	require.Empty(t, r.Closed+r.ClosedError)
+}
+
+func TestCloseCause(t *testing.T) {
+	app := func(remote bool) error { return &quic.ApplicationError{Remote: remote, ErrorCode: 0x100} }
+	transport := func(remote bool) error { return &quic.TransportError{Remote: remote, ErrorCode: quic.InternalError} }
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{&quic.IdleTimeoutError{}, ClosedIdle},
+		{app(true), ClosedPeer}, {transport(true), ClosedPeer}, {&quic.StatelessResetError{}, ClosedPeer},
+		{app(false), ClosedLocal}, {transport(false), ClosedLocal},
+		{&net.OpError{Op: "read", Err: syscall.ECONNREFUSED}, ClosedPeer},
+		{&net.OpError{Op: "read", Err: syscall.ENETDOWN}, ClosedLocal},
+		// Of the stream, or our own deadline: the connection is open.
+		{nil, ""}, {io.EOF, ""}, {os.ErrDeadlineExceeded, ""}, {context.DeadlineExceeded, ""},
+		{&quic.StreamError{Remote: true}, ""}, {errors.New("remote error: no"), ""},
+	} {
+		require.Equal(t, c.want, closeCause(c.err), "%v", c.err)
+		if c.err != nil {
+			require.Equal(t, c.want, closeCause(qtls.WrapError(c.err)), "wrapped %v", c.err)
+		}
+	}
 }
 
 // A run is one flow: when its connection dies before the late exchange,
@@ -623,7 +726,12 @@ func TestLateExchangeStaysOnTheRunsFlow(t *testing.T) {
 	j.Late = Late{After: 500 * time.Millisecond, Timeout: 2 * time.Second}
 	r := runJob(t, j, s)[0]
 	require.Equal(t, StageLate, r.Stage, "%+v", r)
-	require.Equal(t, "late exchange: "+errOneFlow.Error(), r.Error)
+	// The client learns the server is gone before the exchange, and is
+	// refused a second socket, or from the exchange's own first datagram.
+	require.Contains(t, r.Error, "late exchange: ")
+	require.Contains(t, r.Error, "refused")
+	require.Equal(t, ClosedPeer, r.Closed, "%+v", r)
+	require.NotEmpty(t, r.ClosedError)
 }
 
 // capture records every datagram a run's socket writes.

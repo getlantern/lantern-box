@@ -13,8 +13,10 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/sagernet/quic-go"
 	sbox "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
@@ -261,20 +263,29 @@ func (j Job) Run(srv *net.UDPAddr) (r Result) {
 	rand.Read(msg)
 	r.BytesSent = j.Bytes
 	got, err := echo(conn, msg)
-	conn.Close()
+	// Held open through the late exchange: a read of it is what reports why
+	// the connection closed.
+	defer conn.Close()
 	r.BytesEchoed = len(got)
 	r.ByteExact = bytes.Equal(got, msg)
 	switch {
 	case err != nil:
 		r.Error = err.Error()
+		r.setClosed(err)
 	case !r.ByteExact:
 		r.Error = fmt.Sprintf("echo differs: %d bytes back for %d sent", len(got), j.Bytes)
 	case j.Late.After > 0:
 		r.Stage = StageLate
+		closed := watch(conn)
 		beforeLate()
 		time.Sleep(j.Late.After)
 		if err := exchange(out, j.Late.Timeout); err != nil {
 			r.Error = "late exchange: " + err.Error()
+			select {
+			case err := <-closed:
+				r.setClosed(err)
+			case <-time.After(closedWait):
+			}
 			return r
 		}
 		r.LateBytes = LateBytes
@@ -283,6 +294,62 @@ func (j Job) Run(srv *net.UDPAddr) (r Result) {
 		r.Stage = StageDone
 	}
 	return r
+}
+
+// closedWait is how long a failed late exchange waits to hear that the
+// connection had closed: the watch is told as it closes, so only for its
+// goroutine to run.
+const closedWait = 100 * time.Millisecond
+
+// watch reads conn, a stream with nothing left to receive, and sends the
+// error that ends the read: its connection's, if that closes first. It puts
+// nothing on the wire, and ends when conn is closed.
+func watch(conn net.Conn) <-chan error {
+	conn.SetDeadline(time.Time{})
+	ended := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(make([]byte, 1))
+		ended <- err
+	}()
+	return ended
+}
+
+// setClosed records why the run's connection closed, if err is of that. An
+// error of the stream alone, a timeout of our own among them, isn't.
+func (r *Result) setClosed(err error) {
+	if r.Closed = closeCause(err); r.Closed != "" {
+		r.ClosedError = err.Error()
+	}
+}
+
+// closeCause is the Closed of an error quic-go ends a connection with, or
+// "" for any other.
+func closeCause(err error) string {
+	var (
+		idle      *quic.IdleTimeoutError
+		reset     *quic.StatelessResetError
+		app       *quic.ApplicationError
+		transport *quic.TransportError
+		socket    *net.OpError
+	)
+	remote := false
+	switch {
+	case errors.As(err, &idle):
+		return ClosedIdle
+	case errors.As(err, &reset), errors.Is(err, syscall.ECONNREFUSED): // refused: an ICMP port unreachable
+		return ClosedPeer
+	case errors.As(err, &app):
+		remote = app.Remote
+	case errors.As(err, &transport):
+		remote = transport.Remote
+	case errors.As(err, &socket): // the socket's own, which quic-go passes on
+	default:
+		return ""
+	}
+	if remote {
+		return ClosedPeer
+	}
+	return ClosedLocal
 }
 
 // echo writes msg and reads back as many bytes, which the server echoes.
