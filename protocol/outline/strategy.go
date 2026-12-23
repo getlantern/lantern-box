@@ -74,7 +74,15 @@ func checkStrategy(strategy string, check func(link *configurl.Config) error) er
 
 func checkStreamStrategy(link *configurl.Config) error {
 	switch link.URL.Scheme {
-	case "split", "tlsfrag":
+	case "split":
+		if !splits(link.URL.Opaque) {
+			return errors.New("split without a positive length sends plain traffic")
+		}
+		return nil
+	case "tlsfrag":
+		if n, err := strconv.Atoi(link.URL.Opaque); err == nil && n == 0 {
+			return errors.New("tlsfrag:0 sends plain traffic")
+		}
 		return nil
 	case "disorder":
 		if link.BaseConfig != nil {
@@ -96,17 +104,42 @@ func checkPacketStrategy(link *configurl.Config) error {
 	if err != nil {
 		return err
 	}
-	for name, lengths := range values {
-		if !strings.EqualFold(name, "length") {
-			continue
-		}
-		for _, length := range lengths {
-			if n, err := strconv.Atoi(length); err == nil && n > maxPreludeLength {
-				return fmt.Errorf("prelude length %d is over %d", n, maxPreludeLength)
+	for name, options := range values {
+		for _, option := range options {
+			n, err := strconv.Atoi(option)
+			if err != nil {
+				continue
+			}
+			switch strings.ToLower(name) {
+			case "count":
+				if n == 0 {
+					return errors.New("quicprelude with count=0 sends plain traffic")
+				}
+			case "length":
+				if n > maxPreludeLength {
+					return fmt.Errorf("prelude length %d is over %d", n, maxPreludeLength)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// splits reports whether a split strategy's list, of lengths or count*length,
+// has an entry that splits anything.
+func splits(list string) bool {
+	for _, entry := range strings.Split(list, ",") {
+		count, length, repeated := strings.Cut(strings.TrimSpace(entry), "*")
+		if !repeated {
+			count, length = "1", count
+		}
+		c, countErr := strconv.Atoi(count)
+		l, lengthErr := strconv.ParseInt(length, 10, 64)
+		if countErr == nil && lengthErr == nil && c > 0 && l > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // LookupIPv4 resolves host over the outbound's https and tls resolvers, all at

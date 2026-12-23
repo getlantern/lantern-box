@@ -68,7 +68,7 @@ func firstTLSRecordLen(t *testing.T, strategy string) int {
 }
 
 func TestDialStrategyAppliesOnlyTheNamedStrategy(t *testing.T) {
-	for strategy, want := range map[string]int{"tlsfrag:1": 1, "tlsfrag:5": 5, "split:1|tlsfrag:7": 7} {
+	for strategy, want := range map[string]int{"tlsfrag:1": 1, "tlsfrag:5": 5, "split:1|tlsfrag:7": 7, "split:0,2*3|tlsfrag:4": 4} {
 		if got := firstTLSRecordLen(t, strategy); got != want {
 			t.Errorf("%q: first record is %d bytes, want %d", strategy, got, want)
 		}
@@ -88,13 +88,14 @@ func TestStrategiesOutsideTheAllowlistAreRefused(t *testing.T) {
 		"socks5://127.0.0.1:1", "override:host=evil.example", "tlsfrag:1|socks5://127.0.0.1:1",
 		"override:port=1|tlsfrag:1", "ss://x@127.0.0.1:1", "tls:sni=x.example", "quicprelude:count=1",
 		"tlsfrag:x", "tlsfrag:1|", "nonsense", "split:1|disorder:1", "disorder:1|disorder:1",
+		"tlsfrag:0", "split:0", "split:0,3*0", "split:0*5", "split:1|tlsfrag:0",
 	} {
 		if conn, err := o.DialStrategy(context.Background(), s, dest); !errors.Is(err, ErrUnsupportedStrategy) {
 			t.Errorf("DialStrategy(%q) = %v, %v; want ErrUnsupportedStrategy", s, conn, err)
 		}
 	}
 	for _, s := range []string{"socks5://127.0.0.1:1", "ss://x@127.0.0.1:1", "tlsfrag:1", "socks5://127.0.0.1:1|quicprelude:count=1", "quicprelude:count=x",
-		"quicprelude:count=1|quicprelude:count=1", "quicprelude:mode=random&length=1501", "quicprelude:mode=random&length=999999999"} {
+		"quicprelude:count=0", "quicprelude:count=1|quicprelude:count=1", "quicprelude:mode=random&length=1501", "quicprelude:mode=random&length=999999999"} {
 		if conn, err := o.ListenPacketStrategy(context.Background(), s, dest); !errors.Is(err, ErrUnsupportedStrategy) {
 			t.Errorf("ListenPacketStrategy(%q) = %v, %v; want ErrUnsupportedStrategy", s, conn, err)
 		}
