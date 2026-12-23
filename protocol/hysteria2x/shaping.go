@@ -146,6 +146,14 @@ func present(raw json.RawMessage) bool {
 	return len(raw) > 0 && string(raw) != "null"
 }
 
+// CheckShaping reports why a hysteria2x outbound with options can't shape,
+// as NewOutbound would find. glamour-eval's server uses it to refuse the
+// specs its client, a hysteria2x outbound, would refuse.
+func CheckShaping(options option.Hysteria2XOutboundOptions) error {
+	_, err := compileShaping(options)
+	return err
+}
+
 // CheckOptions validates the shaping of every hysteria2x outbound in
 // options and returns the first that fails. A box still starts with a bad
 // one, with that outbound disabled; a config check uses this to refuse it

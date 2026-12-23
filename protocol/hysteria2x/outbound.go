@@ -89,6 +89,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	outboundDialer = socketDialer(ctx, outboundDialer)
 	if options.PreInitialJunk {
 		outboundDialer = &junkDialer{Dialer: outboundDialer}
 	}
