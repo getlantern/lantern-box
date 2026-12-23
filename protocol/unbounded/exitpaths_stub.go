@@ -13,8 +13,10 @@ import (
 
 // exitPaths needs sing-quic: without with_quic the outbound takes no direct exits.
 type exitPaths struct{}
+type exitPathState struct{}
 
-func newExitPaths(context.Context, logger.ContextLogger, string, *poolAllowlist) *exitPaths {
+// newExitPaths returns nil in builds without QUIC support.
+func newExitPaths(context.Context, logger.ContextLogger, string, *poolAllowlist, *exitPathState) *exitPaths {
 	return nil
 }
 

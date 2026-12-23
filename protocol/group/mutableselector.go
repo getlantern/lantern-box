@@ -12,6 +12,7 @@ import (
 	A "github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/interrupt"
+	"github.com/sagernet/sing-box/experimental/clashmode"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/atomic"
 	"github.com/sagernet/sing/common/logger"
@@ -96,10 +97,32 @@ func (s *MutableSelector) Start() error {
 	return nil
 }
 
+// PostStart warms the active selection after members have finished starting.
+func (s *MutableSelector) PostStart() error {
+	s.warmSelected()
+	return nil
+}
+
+// SelectOutbound reports whether tag was found and warms the active member even on reselection.
 func (s *MutableSelector) SelectOutbound(tag string) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.selectOutbound(tag)
+	ok := s.selectOutbound(tag)
+	s.mu.Unlock()
+	if ok {
+		s.warmSelected()
+	}
+	return ok
+}
+
+// warmSelected ignores the manual selector's default member while auto mode is active.
+func (s *MutableSelector) warmSelected() {
+	mode := service.PtrFromContext[clashmode.Manager](s.ctx)
+	if mode == nil || mode.Mode() != s.Tag() {
+		return
+	}
+	if warmer, ok := s.selected.Load().(interface{ WarmUp() }); ok {
+		warmer.WarmUp()
+	}
 }
 
 func (s *MutableSelector) selectOutbound(tag string) bool {
@@ -176,7 +199,7 @@ func (s *MutableSelector) Add(tags ...string) (n int, err error) {
 // outbound and is reported in the error.
 func (s *MutableSelector) Replace(tags ...string) (n int, err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var replacedSelection bool
 
 	var missing []string
 	for _, tag := range tags {
@@ -194,8 +217,14 @@ func (s *MutableSelector) Replace(tags ...string) (n int, err error) {
 			continue
 		}
 		s.outbounds[tag] = outbound
-		s.selected.CompareAndSwap(old, outbound)
+		if s.selected.CompareAndSwap(old, outbound) {
+			replacedSelection = true
+		}
 		s.logger.Debug("replaced outbound ", tag)
+	}
+	s.mu.Unlock()
+	if replacedSelection {
+		s.warmSelected()
 	}
 	if len(missing) > 0 {
 		return n, fmt.Errorf("%d outbounds not found: %v", len(missing), missing)

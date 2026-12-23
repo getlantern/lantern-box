@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
 
+	"github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/internal/probe"
 )
 
@@ -28,6 +29,7 @@ import (
 //     still valid: same membershipID, object, and URL, the same generation for
 //     ordinary members, and not paused. A recorded outcome clears the need
 //     unless a confirmation requested after the attempt started is pending.
+//     A skip settles the request without changing the last measurement.
 //     Cancellation records nothing and keeps the need.
 //   - The object stays busy until the operation returns. Past the watchdog it
 //     is stuck and ranks hard-demoted; its return dispatches only a need that
@@ -56,6 +58,13 @@ type probeOutcome struct {
 	generation uint64
 	url        string
 	lastResort bool
+}
+
+type probeSkip struct {
+	sequence   uint64
+	started    time.Time
+	generation uint64
+	url        string
 }
 
 type probeAttempt struct {
@@ -88,8 +97,8 @@ type probeWaitMember struct {
 
 // probeWaiter tracks the ordinary members present when a periodic cycle, ladder,
 // or URLTest began. It finishes once each remaining, unstuck member has a
-// current outcome sequenced after it, when its deadline passes, or, unless it
-// is a URLTest waiter, when the generation or pause epoch changes.
+// current outcome or skip sequenced after it, when its deadline passes, or,
+// unless it is a URLTest waiter, when the generation or pause epoch changes.
 type probeWaiter struct {
 	source    string
 	evaluated bool
@@ -156,6 +165,18 @@ func (s *MutableAutoSelect) scopeCurrentLocked(tag, url string, generation uint6
 
 func (s *MutableAutoSelect) outcomeCurrentLocked(tag string, outcome *probeOutcome) bool {
 	return s.scopeCurrentLocked(tag, outcome.url, outcome.generation, outcome.lastResort)
+}
+
+// skippedSinceLocked counts skips only on the same network, even for last resorts.
+func (s *MutableAutoSelect) skippedSinceLocked(tag string, sequence uint64) bool {
+	state := s.members[tag]
+	return state != nil && state.skip.sequence > sequence &&
+		s.scopeCurrentLocked(tag, state.skip.url, state.skip.generation, false)
+}
+
+// skippedForReleaseLocked limits a skip to the failure that requested the probe.
+func (s *MutableAutoSelect) skippedForReleaseLocked(tag string, since time.Time) bool {
+	return s.skippedSinceLocked(tag, 0) && !s.members[tag].skip.started.Before(since)
 }
 
 // currentOutcomeLocked returns tag's latest probe outcome if it is current
@@ -340,6 +361,30 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 		return
 	}
 	state := s.members[attempt.tag]
+	confirmation := state.confirmationPending && attempt.sequence > state.confirmSequence
+	if !state.confirmationPending || confirmation {
+		state.need = probeNotNeeded
+	}
+	replacement := state.replacement
+	if confirmation {
+		state.confirmationPending = false
+		state.replacement = ""
+	}
+	if errors.Is(err, adapter.ErrProbeSkipped) {
+		if confirmation {
+			state.firstConfirmFailedAt = time.Time{}
+		}
+		s.probeSequence++
+		state.skip = probeSkip{
+			sequence:   s.probeSequence,
+			started:    attempt.started,
+			generation: attempt.generation,
+			url:        attempt.url,
+		}
+		s.tryPendingConfirmedSwitchLocked()
+		s.reselectUDPLocked()
+		return
+	}
 	success := err == nil
 	if success {
 		s.logger.Debug("probe: tag=" + attempt.tag + " ok=true delay=" + delayText(delayMs))
@@ -367,14 +412,7 @@ func (s *MutableAutoSelect) acceptProbeLocked(attempt *probeAttempt, err error, 
 			}
 		}
 	}
-	confirmation := state.confirmationPending && attempt.sequence > state.confirmSequence
-	if !state.confirmationPending || confirmation {
-		state.need = probeNotNeeded
-	}
 	if confirmation {
-		replacement := state.replacement
-		state.confirmationPending = false
-		state.replacement = ""
 		state.confirmedAt = outcome.completed
 		first := state.firstConfirmFailedAt
 		switch {
@@ -424,6 +462,7 @@ func (s *MutableAutoSelect) recordProbeOutcomeLocked(tag string, outcome *probeO
 	s.probeSequence++
 	outcome.sequence = s.probeSequence
 	outcome.completed = time.Now()
+	s.members[tag].skip = probeSkip{}
 	s.members[tag].outcome = outcome
 	forgiven := !outcome.success && s.startedInOutageLocked(outcome.started)
 	s.mutateHistoryLocked(tag, func(h *localHistory, now time.Time) bool {
@@ -512,6 +551,9 @@ func (s *MutableAutoSelect) waiterFinishedLocked(waiter *probeWaiter) bool {
 		if state == nil || state.membershipID != member.membershipID || s.stuckProbeLocked(state.outbound) {
 			continue
 		}
+		if s.skippedSinceLocked(tag, waiter.sequence) && state.need == probeNotNeeded {
+			continue
+		}
 		outcome := state.outcome
 		if outcome == nil || !s.outcomeCurrentLocked(tag, outcome) || (outcome != member.fresh && outcome.sequence <= waiter.sequence) {
 			return false
@@ -572,20 +614,33 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 	if s.isClosed() || s.paused() || s.waiterScopeChangedLocked(waiter) {
 		return
 	}
-	waiter.counted = true
 	reachable := 0
+	var skipped, attempted bool
 	// The waiter's members decide when to stop waiting, but any current
 	// member counts, so one added or re-added meanwhile isn't overlooked.
 	for _, tag := range s.tags {
 		state := s.members[tag]
-		if state == nil || state.outcome == nil || s.behaviorOf(state.outbound).lastResort || s.stuckProbeLocked(state.outbound) {
+		if state == nil {
 			continue
 		}
-		outcome := state.outcome
+		if s.stuckProbeLocked(state.outbound) {
+			attempted = true
+			continue
+		}
 		member, inSnapshot := waiter.members[tag]
-		acceptedFresh := inSnapshot && member.membershipID == state.membershipID && outcome == member.fresh
-		if (acceptedFresh || outcome.sequence > waiter.sequence) && s.outcomeCurrentLocked(tag, outcome) && waiter.successWithinBudget(outcome) {
-			reachable++
+		sameMember := inSnapshot && member.membershipID == state.membershipID
+		outcome := s.currentOutcomeLocked(tag)
+		switch {
+		case outcome != nil && (outcome.sequence > waiter.sequence || sameMember && outcome == member.fresh):
+			attempted = true
+			if !s.behaviorOf(state.outbound).lastResort && waiter.successWithinBudget(outcome) {
+				reachable++
+			}
+		case state.need == probeNotNeeded && s.skippedSinceLocked(tag, waiter.sequence):
+			skipped = true
+		case sameMember:
+			// The ladder budget expired before this member answered.
+			attempted = true
 		}
 	}
 	// A hard-demoted or stuck last resort ranks demoteHard, and its probe
@@ -604,6 +659,10 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 			reachable++
 		}
 	}
+	if reachable == 0 && skipped && !attempted {
+		return
+	}
+	waiter.counted = true
 	if waiter.source == "ladder" {
 		s.logger.Info("ladder complete: reachable=" + strconv.Itoa(reachable))
 	} else {
@@ -764,16 +823,25 @@ func (s *MutableAutoSelect) probeTCPReplacementsLocked(tag string, since time.Ti
 	return s.probeReplacementsLocked(s.replacementPoolLocked(time.Now(), N.NetworkTCP, tag), since)
 }
 
+// needsReplacementProbeLocked reports whether a replacement still needs a fresh result.
+// An idle member cannot settle the switch with another background probe.
+func (s *MutableAutoSelect) needsReplacementProbeLocked(tag string, since time.Time) bool {
+	if s.members[tag] == nil || s.skippedForReleaseLocked(tag, since) {
+		return false
+	}
+	outcome := s.currentOutcomeLocked(tag)
+	return outcome == nil || outcome.completed.Before(since)
+}
+
 func (s *MutableAutoSelect) probeReplacementsLocked(pool []rankedCandidate, since time.Time) bool {
 	var tags []string
 	for _, c := range pool {
 		if len(tags) == maxReplacementProbes {
 			break
 		}
-		if state := s.members[c.tag]; state != nil && state.outcome != nil && !state.outcome.completed.Before(since) {
-			continue
+		if s.needsReplacementProbeLocked(c.tag, since) {
+			tags = append(tags, c.tag)
 		}
-		tags = append(tags, c.tag)
 	}
 	s.forceProbesLocked(tags...)
 	return len(tags) > 0

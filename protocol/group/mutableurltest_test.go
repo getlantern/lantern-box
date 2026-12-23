@@ -3,6 +3,7 @@ package group
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/url"
 	"testing"
 	"time"
@@ -13,6 +14,8 @@ import (
 	"github.com/sagernet/sing/service/pause"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	lbAdapter "github.com/getlantern/lantern-box/adapter"
 )
 
 func TestURLTestGroup_CloseStopsCheckLoop(t *testing.T) {
@@ -111,6 +114,92 @@ func TestSetURLOverrides(t *testing.T) {
 	g.SetURLOverrides(nil)
 	assert.Equal(t, "https://new-override.example.com", g.testURLForTag("out1"))
 	assert.Equal(t, "https://out2-override.example.com", g.testURLForTag("out2"))
+}
+
+func TestURLTestGroupSkippedAttempts(t *testing.T) {
+	for _, mode := range retryModes {
+		t.Run(mode.method, func(t *testing.T) {
+			ctx := lbAdapter.ContextWithProbe(t.Context())
+			s, obs := newRetryRig(mode, ctx, map[string]uint16{"idle": 100, "other": 200}, "idle")
+			obs["idle"].On(mode.method).Return(nil, lbAdapter.ErrProbeSkipped)
+			obs["other"].On(mode.method).Return(nil, assert.AnError)
+			_, err := mode.invoke(s, ctx)
+			obs["other"].AssertNotCalled(t, mode.method)
+			assert.ErrorIs(t, err, lbAdapter.ErrProbeSkipped)
+			assert.NotErrorIs(t, err, ErrAllOutboundsFailed)
+
+			s, obs = newRetryRig(mode, ctx, map[string]uint16{"failed": 10, "idle": 100}, "failed")
+			obs["failed"].On(mode.method).Return(nil, assert.AnError)
+			obs["idle"].On(mode.method).Return(nil, lbAdapter.ErrProbeSkipped)
+			_, err = mode.invoke(s, ctx)
+			assert.ErrorIs(t, err, ErrAllOutboundsFailed)
+			assert.ErrorIs(t, err, assert.AnError)
+			assert.NotErrorIs(t, err, lbAdapter.ErrProbeSkipped)
+
+			s, obs = newRetryRig(mode, ctx, map[string]uint16{"failed": 10, "idle": 100, "good": 200}, "failed")
+			obs["failed"].On(mode.method).Return(nil, assert.AnError).Once()
+			obs["idle"].On(mode.method).Return(nil, lbAdapter.ErrProbeSkipped).Once()
+			obs["good"].On(mode.method).Return(&net.IPConn{}, nil).Once()
+			_, err = mode.invoke(s, ctx)
+			require.NoError(t, err)
+			obs["idle"].AssertExpectations(t)
+			require.NotNil(t, s.group.history.LoadURLTestHistory("idle"))
+		})
+	}
+}
+
+func TestURLTestGroupSkippedSoleMemberRemainsDialable(t *testing.T) {
+	mode := retryModes[0]
+	child, members := newRetryRig(mode, t.Context(), map[string]uint16{"ub": 10}, "ub")
+	out := members["ub"]
+	out.dial = func(ctx context.Context) (net.Conn, error) {
+		if lbAdapter.IsBackgroundProbe(ctx) {
+			return nil, lbAdapter.ErrProbeSkipped
+		}
+		return &net.IPConn{}, nil
+	}
+	child.group.url = "http://probe.test/"
+	child.group.outboundMgr = newSyncOutboundManager(out)
+	child.group.updateSelected()
+	parent, _ := newRetryRig(mode, t.Context(), map[string]uint16{child.Tag(): 10}, child.Tag())
+	parent.group.outbounds.Store(child.Tag(), child)
+	mode.setSelected(parent.group, child)
+
+	child.group.CheckOutbounds(true)
+	require.Equal(t, "ub", child.Now())
+	require.Nil(t, child.group.history.LoadURLTestHistory("ub"))
+	child.group.awaitingProbe.Store("ub", out)
+	child.group.probeReplacement("ub", out, child.group.url)
+	require.Equal(t, "ub", child.Now())
+	conn, err := mode.invoke(parent, t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, conn)
+
+	out.dial = denyDial
+	child.group.CheckOutbounds(true)
+	require.Empty(t, child.Now())
+}
+
+func TestURLTestGroupSkippedProbeYieldsToMeasuredMember(t *testing.T) {
+	out := &mockOutbound{tag: "ub", dial: func(ctx context.Context) (net.Conn, error) {
+		assert.True(t, lbAdapter.IsBackgroundProbe(ctx))
+		return nil, lbAdapter.ErrProbeSkipped
+	}}
+	other := &mockOutbound{tag: "other"}
+	mgr := newSyncOutboundManager(out, other)
+	g := newURLTestGroup(t.Context(), mgr, sboxLog.NewNOPFactory().Logger(), []string{"ub", "other"}, "http://probe.test/", nil, time.Minute, time.Minute, 50)
+	require.NoError(t, g.Start())
+	t.Cleanup(func() { assert.NoError(t, g.Close()) })
+	g.history.StoreURLTestHistory("other", &adapter.URLTestHistory{Time: time.Now(), Delay: 200})
+	g.history.StoreURLTestHistory("ub", &adapter.URLTestHistory{Time: time.Now().Add(-2 * time.Minute), Delay: 10})
+	g.updateSelected()
+	require.Same(t, out, g.selectedOutboundTCP.Load())
+	g.CheckOutbounds(false)
+	require.Same(t, other, g.selectedOutboundTCP.Load())
+	g.awaitingProbe.Store("ub", out)
+	g.probeReplacement("ub", out, g.url)
+	require.False(t, g.isAwaitingProbe(out))
+	require.Same(t, other, g.selectedOutboundTCP.Load())
 }
 
 func TestSetURLOverrides_ClearsHistoryOnlyForChangedURLs(t *testing.T) {

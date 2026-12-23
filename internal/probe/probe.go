@@ -104,9 +104,12 @@ func Run(ctx context.Context, out A.Outbound, probeURL string, timeout time.Dura
 	if err != nil {
 		return 0, fmt.Errorf("do request: %w", withoutURL(err))
 	}
-	io.Copy(io.Discard, resp.Body)
+	_, err = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	end := time.Now()
+	if errors.Is(err, lAdapter.ErrProbeSkipped) {
+		return 0, lAdapter.ErrProbeSkipped
+	}
 
 	start, err := timed.lastWrite(probeCtx)
 	if err != nil {
@@ -129,7 +132,7 @@ func Measure(ctx context.Context, out A.Outbound, probeURL string, timeout time.
 		return result, err
 	}
 
-	probeCtx, cancel := context.WithTimeout(lAdapter.ContextWithProbe(ctx), timeout)
+	probeCtx, cancel := context.WithTimeout(lAdapter.ContextWithEvaluationProbe(ctx), timeout)
 	defer cancel()
 
 	req, err := newProbeRequest(probeCtx, probeURL)

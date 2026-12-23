@@ -1,19 +1,40 @@
 package adapter
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrProbeSkipped means an idle or retiring outbound yielded no reachability result.
+var ErrProbeSkipped = errors.New("probe skipped")
 
 type probeKey struct{}
+type probeKind uint8
 
-// ContextWithProbe marks dials made with ctx as probes: connections that test
-// an outbound rather than carry user traffic.
+const (
+	backgroundProbe probeKind = iota
+	evaluationProbe
+)
+
+// ContextWithProbe marks a routine reachability check that can skip idle outbounds.
 func ContextWithProbe(ctx context.Context) context.Context {
-	return context.WithValue(ctx, probeKey{}, true)
+	return context.WithValue(ctx, probeKey{}, backgroundProbe)
 }
 
-// IsProbe reports whether ctx was marked by [ContextWithProbe].
+// ContextWithEvaluationProbe marks an explicit measurement that needs the target even when idle.
+func ContextWithEvaluationProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, probeKey{}, evaluationProbe)
+}
+
+// IsProbe reports whether the dial measures a route instead of carrying user traffic.
 func IsProbe(ctx context.Context) bool {
-	probe, _ := ctx.Value(probeKey{}).(bool)
-	return probe
+	_, ok := ctx.Value(probeKey{}).(probeKind)
+	return ok
+}
+
+// IsBackgroundProbe reports whether the probe may skip an idle outbound.
+func IsBackgroundProbe(ctx context.Context) bool {
+	return ctx.Value(probeKey{}) == backgroundProbe
 }
 
 type untimedDialKey struct{}

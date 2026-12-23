@@ -97,6 +97,36 @@ func TestRun_CompletedRequestSucceedsWhateverTheStatus(t *testing.T) {
 	assert.NoError(t, err, "a 500 still proves the request completed")
 }
 
+type retiredProbeConn struct{ net.Conn }
+
+func (c retiredProbeConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err == io.EOF {
+		err = fmt.Errorf("retired: %w", lAdapter.ErrProbeSkipped)
+	}
+	return n, err
+}
+
+func TestRun_SkipDuringBodyRead(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "2")
+		_, _ = io.WriteString(w, "x")
+	}))
+	defer srv.Close()
+
+	var conns []*trackedConn
+	dial := dialerFor(srv.Listener.Addr().String(), &conns)
+	_, err := Run(t.Context(), &stubOutbound{dial: dial}, srv.URL, time.Second)
+	require.NoError(t, err, "an ordinary short body still proves reachability")
+
+	out := &stubOutbound{dial: func(ctx context.Context) (net.Conn, error) {
+		conn, err := dial(ctx)
+		return retiredProbeConn{conn}, err
+	}}
+	_, err = Run(t.Context(), out, srv.URL, time.Second)
+	require.ErrorIs(t, err, lAdapter.ErrProbeSkipped)
+}
+
 func TestRun_UnusableInputNeverDials(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
