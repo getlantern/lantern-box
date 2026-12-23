@@ -170,41 +170,41 @@ func resolverFunc(delay time.Duration, rcode dnsmessage.RCode, addrs ...[4]byte)
 
 func TestLookupIPv4(t *testing.T) {
 	ok, late := [4]byte{192, 0, 2, 1}, [4]byte{192, 0, 2, 2}
-	o := &Outbound{resolvers: []dns.Resolver{
-		resolverFunc(0, dnsmessage.RCodeServerFailure),
-		resolverFunc(0, dnsmessage.RCodeSuccess),
-		resolverFunc(20*time.Millisecond, dnsmessage.RCodeSuccess, ok),
-		resolverFunc(time.Hour, dnsmessage.RCodeSuccess, late),
+	o := &Outbound{resolvers: []encryptedResolver{
+		{Resolver: resolverFunc(0, dnsmessage.RCodeServerFailure)},
+		{Resolver: resolverFunc(0, dnsmessage.RCodeSuccess)},
+		{Resolver: resolverFunc(20*time.Millisecond, dnsmessage.RCodeSuccess, ok)},
+		{Resolver: resolverFunc(time.Hour, dnsmessage.RCodeSuccess, late)},
 	}}
-	addrs, err := o.LookupIPv4(context.Background(), "example.com")
+	addrs, err := o.LookupIPv4(context.Background(), "example.com", true)
 	if err != nil || len(addrs) != 1 || addrs[0] != netip.AddrFrom4(ok) {
 		t.Fatalf("LookupIPv4 = %v, %v; want %v", addrs, err, ok)
 	}
 
 	o.resolvers = o.resolvers[:2]
-	if addrs, err := o.LookupIPv4(context.Background(), "example.com"); err == nil {
+	if addrs, err := o.LookupIPv4(context.Background(), "example.com", true); err == nil {
 		t.Fatalf("LookupIPv4 = %v with no resolver answering, want an error", addrs)
 	}
 	for _, bogus := range [][4]byte{{127, 0, 0, 1}, {10, 10, 34, 35}, {0, 0, 0, 0}, {169, 254, 1, 1}} {
-		o.resolvers = []dns.Resolver{
-			resolverFunc(0, dnsmessage.RCodeSuccess, bogus),
-			resolverFunc(20*time.Millisecond, dnsmessage.RCodeSuccess, ok),
+		o.resolvers = []encryptedResolver{
+			{Resolver: resolverFunc(0, dnsmessage.RCodeSuccess, bogus)},
+			{Resolver: resolverFunc(20*time.Millisecond, dnsmessage.RCodeSuccess, ok)},
 		}
-		if addrs, err := o.LookupIPv4(context.Background(), "example.com"); err != nil || addrs[0] != netip.AddrFrom4(ok) {
+		if addrs, err := o.LookupIPv4(context.Background(), "example.com", true); err != nil || addrs[0] != netip.AddrFrom4(ok) {
 			t.Errorf("with a %v answer first: %v, %v; want %v", bogus, addrs, err, ok)
 		}
 	}
 	o.resolvers = nil
-	if _, err := o.LookupIPv4(context.Background(), "example.com"); err == nil {
+	if _, err := o.LookupIPv4(context.Background(), "example.com", true); err == nil {
 		t.Fatal("LookupIPv4 succeeded with no resolvers")
 	}
 }
 
 func TestLookupIPv4EndsWithItsContext(t *testing.T) {
-	o := &Outbound{resolvers: []dns.Resolver{resolverFunc(time.Hour, dnsmessage.RCodeSuccess)}}
+	o := &Outbound{resolvers: []encryptedResolver{{Resolver: resolverFunc(time.Hour, dnsmessage.RCodeSuccess)}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := o.LookupIPv4(ctx, "example.com"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := o.LookupIPv4(ctx, "example.com", true); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want DeadlineExceeded", err)
 	}
 }
@@ -213,8 +213,6 @@ func TestEncryptedResolversSkipPlaintext(t *testing.T) {
 	d := &recordingDialer{}
 	resolvers := encryptedResolvers([]option.DNSEntryConfig{
 		{System: &struct{}{}},
-		{HTTPS: &option.HTTPSEntryConfig{Name: "dns.alidns.com", Address: "223.5.5.5:443"}},
-		{TLS: &option.TLSEntryConfig{Name: "common.dot.dns.yandex.net", Address: "77.88.8.8"}},
 		{UDP: &option.UDPEntryConfig{Address: "192.0.2.1"}},
 		{TCP: &option.TCPEntryConfig{Address: "192.0.2.2"}},
 		{HTTPS: &option.HTTPSEntryConfig{Name: "doh.example", Address: "192.0.2.3"}},
@@ -260,5 +258,45 @@ func TestDialStrategyCarriesAFetch(t *testing.T) {
 			t.Errorf("%q: body %q, %v", strategy, body, err)
 		}
 		tr.CloseIdleConnections()
+	}
+}
+
+func TestLookupIPv4SkipsCensoredResolversForBlockedHosts(t *testing.T) {
+	censored, ok := [4]byte{192, 0, 2, 1}, [4]byte{192, 0, 2, 2}
+	o := &Outbound{resolvers: []encryptedResolver{
+		{Resolver: resolverFunc(0, dnsmessage.RCodeSuccess, censored), censored: true},
+		{Resolver: resolverFunc(20*time.Millisecond, dnsmessage.RCodeSuccess, ok)},
+	}}
+	for mayBeBlocked, want := range map[bool][4]byte{true: ok, false: censored} {
+		if addrs, err := o.LookupIPv4(context.Background(), "example.com", mayBeBlocked); err != nil || addrs[0] != netip.AddrFrom4(want) {
+			t.Errorf("mayBeBlocked %v: %v, %v; want %v", mayBeBlocked, addrs, err, want)
+		}
+	}
+	o.resolvers = o.resolvers[:1]
+	if _, err := o.LookupIPv4(context.Background(), "example.com", true); !errors.Is(err, ErrNoEncryptedResolver) {
+		t.Errorf("err = %v, want ErrNoEncryptedResolver", err)
+	}
+}
+
+func TestEncryptedResolversMarksCensoredOnes(t *testing.T) {
+	https := func(name, address string) option.DNSEntryConfig {
+		return option.DNSEntryConfig{HTTPS: &option.HTTPSEntryConfig{Name: name, Address: address}}
+	}
+	for _, tc := range []struct {
+		entry option.DNSEntryConfig
+		want  bool
+	}{
+		{https("dns.alidns.com", "223.5.5.5:443"), true},
+		{https("DNS.AliDNS.com.", ""), true},
+		{https("223.5.5.5", ""), true},
+		{https("front.example", "223.6.6.6"), true},
+		{option.DNSEntryConfig{TLS: &option.TLSEntryConfig{Name: "common.dot.dns.yandex.net", Address: "77.88.8.8"}}, true},
+		{https("dns.google", "8.8.8.8:443"), false},
+		{https("notalidns.com", ""), false},
+	} {
+		got := encryptedResolvers([]option.DNSEntryConfig{tc.entry}, &recordingDialer{})
+		if len(got) != 1 || got[0].censored != tc.want {
+			t.Errorf("%+v: %+v, want one with censored %v", tc.entry, got, tc.want)
+		}
 	}
 }

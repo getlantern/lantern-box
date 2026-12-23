@@ -154,22 +154,31 @@ func splits(list string) bool {
 	return false
 }
 
-// ErrNoEncryptedResolver means the outbound has no https or tls resolver that
-// LookupIPv4 uses.
+// ErrNoEncryptedResolver means the outbound has no https or tls resolver fit
+// for a lookup.
 var ErrNoEncryptedResolver = errors.New("outline: no usable https or tls resolver")
 
-// censoredResolvers are domains of public resolvers run under a censor, whose
-// answers for blocked sites can be false.
-var censoredResolvers = []string{"alidns.com", "doh.pub", "dot.pub", "360.cn", "yandex.net", "yandex.ru"}
+// censoredResolvers are public resolvers run under a censor, whose answers for
+// blocked sites can be false: their domains, and the addresses they also have
+// certificates for.
+var censoredResolvers = []string{
+	"alidns.com", "223.5.5.5", "223.6.6.6",
+	"doh.pub", "dot.pub", "1.12.12.12", "120.53.53.53",
+	"360.cn", "yandex.net", "yandex.ru", "77.88.8.8", "77.88.8.1",
+}
+
+// encryptedResolver is one of the outbound's https or tls resolvers.
+type encryptedResolver struct {
+	dns.Resolver
+	// censored resolvers are the ones in censoredResolvers.
+	censored bool
+}
 
 // LookupIPv4 resolves host over the outbound's https and tls resolvers, all at
-// once, and returns the first answer with public addresses. It skips resolvers
-// that answer falsely for blocked sites, and returns ErrNoEncryptedResolver when
-// no other is left.
-func (o *Outbound) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
-	if len(o.resolvers) == 0 {
-		return nil, ErrNoEncryptedResolver
-	}
+// once, and returns the first answer with public addresses. When host may be
+// blocked, it skips resolvers that can answer falsely for it. It returns
+// ErrNoEncryptedResolver when there is no resolver to ask.
+func (o *Outbound) LookupIPv4(ctx context.Context, host string, mayBeBlocked bool) ([]netip.Addr, error) {
 	question, err := dns.NewQuestion(host, dnsmessage.TypeA)
 	if err != nil {
 		return nil, fmt.Errorf("outline: lookup %q: %w", host, err)
@@ -181,14 +190,22 @@ func (o *Outbound) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, e
 		err   error
 	}
 	answers := make(chan answer, len(o.resolvers))
+	asked := 0
 	for _, r := range o.resolvers {
+		if mayBeBlocked && r.censored {
+			continue
+		}
+		asked++
 		go func() {
 			addrs, err := queryIPv4(ctx, r, *question)
 			answers <- answer{addrs, err}
 		}()
 	}
+	if asked == 0 {
+		return nil, ErrNoEncryptedResolver
+	}
 	var errs []error
-	for range o.resolvers {
+	for range asked {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -226,29 +243,29 @@ func queryIPv4(ctx context.Context, r dns.Resolver, question dnsmessage.Question
 	return addrs, nil
 }
 
-func isCensoredResolver(name string) bool {
+func isCensoredResolver(name, hostPort string) bool {
+	host, _, _ := net.SplitHostPort(hostPort)
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
-	return slices.ContainsFunc(censoredResolvers, func(domain string) bool {
-		return name == domain || strings.HasSuffix(name, "."+domain)
+	return slices.ContainsFunc(censoredResolvers, func(resolver string) bool {
+		return name == resolver || host == resolver || strings.HasSuffix(name, "."+resolver)
 	})
 }
 
-// encryptedResolvers skips censoredResolvers, and an entry that also names the system resolver, which
+// encryptedResolvers skips an entry that also names the system resolver, which
 // the smart dialer would use instead. Default ports and the DoH path must match
 // the smart dialer's.
-func encryptedResolvers(entries []option.DNSEntryConfig, d transport.StreamDialer) []dns.Resolver {
-	var resolvers []dns.Resolver
+func encryptedResolvers(entries []option.DNSEntryConfig, d transport.StreamDialer) []encryptedResolver {
+	var resolvers []encryptedResolver
 	for _, e := range entries {
 		switch {
 		case e.System != nil:
-		case e.HTTPS != nil && isCensoredResolver(e.HTTPS.Name), e.TLS != nil && isCensoredResolver(e.TLS.Name):
 		case e.HTTPS != nil && e.HTTPS.Name != "":
 			addr, port := resolverAddress(e.HTTPS.Address, e.HTTPS.Name, "443")
 			u := url.URL{Scheme: "https", Host: net.JoinHostPort(e.HTTPS.Name, port), Path: "/dns-query"}
-			resolvers = append(resolvers, dns.NewHTTPSResolver(d, addr, u.String()))
+			resolvers = append(resolvers, encryptedResolver{dns.NewHTTPSResolver(d, addr, u.String()), isCensoredResolver(e.HTTPS.Name, addr)})
 		case e.TLS != nil && e.TLS.Name != "":
 			addr, _ := resolverAddress(e.TLS.Address, e.TLS.Name, "853")
-			resolvers = append(resolvers, dns.NewTLSResolver(d, addr, e.TLS.Name))
+			resolvers = append(resolvers, encryptedResolver{dns.NewTLSResolver(d, addr, e.TLS.Name), isCensoredResolver(e.TLS.Name, addr)})
 		}
 	}
 	return resolvers

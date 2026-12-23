@@ -22,7 +22,6 @@ import (
 	"github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
-	"golang.getoutline.org/sdk/dns"
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/x/configurl"
 	"golang.getoutline.org/sdk/x/smart"
@@ -54,7 +53,7 @@ type Outbound struct {
 
 	registry configurl.Registry
 	// resolvers are https and tls only; empty when none is configured.
-	resolvers []dns.Resolver
+	resolvers []encryptedResolver
 }
 
 // dialerSearch is one in-flight createDialer call, shared by every dial that
