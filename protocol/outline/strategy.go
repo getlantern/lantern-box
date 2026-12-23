@@ -27,6 +27,10 @@ var ErrUnsupportedStrategy = errors.New("outline: unsupported strategy")
 // allocation. No longer packet fits an Ethernet MTU.
 const maxPreludeLength = 1500
 
+// maxTLSRecordLen is the largest TLS record payload. A record can't be
+// fragmented at or past its end, from either side.
+const maxTLSRecordLen = 1 << 14
+
 // DialStrategy opens a TCP connection to destination with the given strategy
 // alone, with no search or fallback. strategy is a chain of split and tlsfrag
 // config URLs, which may start with a disorder one; empty is a plain
@@ -80,8 +84,8 @@ func checkStreamStrategy(link *configurl.Config) error {
 		}
 		return nil
 	case "tlsfrag":
-		if n, err := strconv.Atoi(link.URL.Opaque); err == nil && n == 0 {
-			return errors.New("tlsfrag:0 sends plain traffic")
+		if n, err := strconv.Atoi(link.URL.Opaque); err == nil && (n == 0 || n >= maxTLSRecordLen || n <= -maxTLSRecordLen) {
+			return fmt.Errorf("tlsfrag:%d sends plain traffic", n)
 		}
 		return nil
 	case "disorder":
@@ -142,12 +146,15 @@ func splits(list string) bool {
 	return false
 }
 
+// ErrNoEncryptedResolver means the outbound has no https or tls resolver.
+var ErrNoEncryptedResolver = errors.New("outline: no https or tls resolver")
+
 // LookupIPv4 resolves host over the outbound's https and tls resolvers, all at
-// once, and returns the first answer with an address. It fails when the
-// outbound has no such resolver.
+// once, and returns the first answer with an address. It returns
+// ErrNoEncryptedResolver when the outbound has no such resolver.
 func (o *Outbound) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
 	if len(o.resolvers) == 0 {
-		return nil, errors.New("outline: no https or tls resolver")
+		return nil, ErrNoEncryptedResolver
 	}
 	question, err := dns.NewQuestion(host, dnsmessage.TypeA)
 	if err != nil {

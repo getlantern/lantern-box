@@ -88,7 +88,7 @@ func TestStrategiesOutsideTheAllowlistAreRefused(t *testing.T) {
 		"socks5://127.0.0.1:1", "override:host=evil.example", "tlsfrag:1|socks5://127.0.0.1:1",
 		"override:port=1|tlsfrag:1", "ss://x@127.0.0.1:1", "tls:sni=x.example", "quicprelude:count=1",
 		"tlsfrag:x", "tlsfrag:1|", "nonsense", "split:1|disorder:1", "disorder:1|disorder:1",
-		"tlsfrag:0", "split:0", "split:0,3*0", "split:0*5", "split:1|tlsfrag:0",
+		"tlsfrag:0", "tlsfrag:16384", "tlsfrag:-16384", "split:0", "split:0,3*0", "split:0*5", "split:1|tlsfrag:0",
 	} {
 		if conn, err := o.DialStrategy(context.Background(), s, dest); !errors.Is(err, ErrUnsupportedStrategy) {
 			t.Errorf("DialStrategy(%q) = %v, %v; want ErrUnsupportedStrategy", s, conn, err)
