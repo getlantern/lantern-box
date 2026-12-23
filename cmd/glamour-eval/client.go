@@ -281,10 +281,14 @@ func (j Job) Run(srv *net.UDPAddr) (r Result) {
 		time.Sleep(j.Late.After)
 		if err := exchange(out, j.Late.Timeout); err != nil {
 			r.Error = "late exchange: " + err.Error()
-			select {
-			case err := <-closed:
-				r.setClosed(err)
-			case <-time.After(closedWait):
+			// Refused a new socket, the exchange can't say why the old one's
+			// connection closed, but the watch can.
+			if r.setClosed(err); r.Closed == "" {
+				select {
+				case err := <-closed:
+					r.setClosed(err)
+				case <-time.After(closedWait):
+				}
 			}
 			return r
 		}
@@ -354,10 +358,14 @@ func closeCause(err error) string {
 	return ClosedLocal
 }
 
-// unreachable reports whether err is one that a socket gives for an ICMP
-// destination unreachable, whichever its code.
+// unreachable reports whether err is one that Linux gives a socket for an
+// ICMP destination unreachable: EACCES is for ICMPv6's prohibited codes. A
+// firewall on this host gives EPERM, which isn't one.
 func unreachable(err error) bool {
-	for _, e := range []error{syscall.ECONNREFUSED, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.EPROTO, syscall.ENOPROTOOPT} {
+	for _, e := range []error{
+		syscall.ECONNREFUSED, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.EHOSTDOWN,
+		syscall.EACCES, syscall.EPROTO, syscall.ENOPROTOOPT,
+	} {
 		if errors.Is(err, e) {
 			return true
 		}

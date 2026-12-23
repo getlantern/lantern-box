@@ -678,29 +678,38 @@ func TestABlockThatLiftsEndsInAReset(t *testing.T) {
 	cut := &atomic.Bool{}
 	blockSockets(t, 1<<40, cut)
 	beforeLate = func() {
+		// Once the transfer's last acks are through, the server is quiet until
+		// its keepalive at 2.5 s, and idles out 5 s after that. What it sends
+		// again meanwhile keeps the client open past 10 s.
+		time.Sleep(500 * time.Millisecond)
 		cut.Store(true)
-		time.AfterFunc(9*time.Second, func() { cut.Store(false) })
+		time.AfterFunc(8500*time.Millisecond, func() { cut.Store(false) })
 	}
 	j := job([]byte(emptySpec))
 	j.CertPEM = s.certPEM
-	j.Late = Late{After: 9500 * time.Millisecond, Timeout: time.Second}
+	j.Late = Late{After: 9 * time.Second, Timeout: time.Second}
 	r := runJob(t, j, s)[0]
 	require.Equal(t, StageLate, r.Stage, "%+v", r)
 	require.Equal(t, ClosedReset, r.Closed, "%+v", r)
 }
 
-// A server that goes away during the transfer is told from a drop there too.
+// A server that goes away during the transfer is told from a drop there
+// too, and beneath an obfs, whose socket must pass the refusal on.
 func TestAServerGoneMidTransferIsUnreachable(t *testing.T) {
-	s := startServer(t, []byte(emptySpec), 1)
-	old, called := echoStream, make(chan struct{})
-	echoStream = func(net.Conn) error { close(called); s.close(); return nil }
-	t.Cleanup(func() { echoStream = old })
-	j := job([]byte(emptySpec))
-	j.CertPEM = s.certPEM
-	r := runJob(t, j, s)[0]
-	<-called // before the hook is put back
-	require.Equal(t, StageTransfer, r.Stage, "%+v", r)
-	require.Equal(t, ClosedUnreachable, r.Closed, "%+v", r)
+	for name, spec := range map[string][]byte{"empty": []byte(emptySpec), "salamander-compat": builtin(t, "salamander-compat")} {
+		t.Run(name, func(t *testing.T) {
+			s := startServer(t, spec, 1)
+			old, called := echoStream, make(chan struct{})
+			echoStream = func(net.Conn) error { close(called); s.close(); return nil }
+			t.Cleanup(func() { echoStream = old })
+			j := job(spec)
+			j.CertPEM = s.certPEM
+			r := runJob(t, j, s)[0]
+			<-called // before the hook is put back
+			require.Equal(t, StageTransfer, r.Stage, "%+v", r)
+			require.Equal(t, ClosedUnreachable, r.Closed, "%+v", r)
+		})
+	}
 }
 
 // A run whose connection outlives a long wait has nothing to report.
@@ -726,6 +735,12 @@ func TestCloseCause(t *testing.T) {
 		{app(false), ClosedLocal}, {transport(false), ClosedLocal},
 		{&net.OpError{Op: "read", Err: syscall.ECONNREFUSED}, ClosedUnreachable},
 		{&net.OpError{Op: "write", Err: syscall.EHOSTUNREACH}, ClosedUnreachable},
+		{&net.OpError{Op: "read", Err: syscall.ENETUNREACH}, ClosedUnreachable},
+		{&net.OpError{Op: "read", Err: syscall.EHOSTDOWN}, ClosedUnreachable},
+		{&net.OpError{Op: "read", Err: syscall.EACCES}, ClosedUnreachable},
+		{&net.OpError{Op: "read", Err: syscall.EPROTO}, ClosedUnreachable},
+		{&net.OpError{Op: "read", Err: syscall.ENOPROTOOPT}, ClosedUnreachable},
+		{&net.OpError{Op: "write", Err: syscall.EPERM}, ClosedLocal},
 		{&net.OpError{Op: "read", Err: syscall.ENETDOWN}, ClosedLocal},
 		// Of the stream, or our own deadline: the connection is open.
 		{nil, ""}, {io.EOF, ""}, {os.ErrDeadlineExceeded, ""}, {context.DeadlineExceeded, ""},

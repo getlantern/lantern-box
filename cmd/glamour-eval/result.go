@@ -49,7 +49,8 @@ const (
 	ClosedIdle = "idle"
 	// ClosedReset: the server had no such connection any more. It forgets one
 	// that idled out at its end, as behind a block of the client's packets
-	// that then lifts. Never seen under an obfs, which hides the reset.
+	// that then lifts. Never sent under an obfs: the inbound then turns
+	// resets off, and the same case idles out, or fails still open.
 	ClosedReset = "reset"
 	// ClosedUnreachable: the socket was told the server can't be reached. An
 	// ICMP error says so when the server's port is closed, and when a
