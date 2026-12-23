@@ -50,6 +50,10 @@ type Outbound struct {
 
 	// packetListener serves UDP; nil when the udp option is unset.
 	packetListener transport.PacketListener
+
+	registry configurl.Registry
+	// resolvers are https and tls only; empty when none is configured.
+	resolvers []encryptedResolver
 }
 
 // dialerSearch is one in-flight createDialer call, shared by every dial that
@@ -100,7 +104,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, log log.ContextLogg
 			return nil, err
 		}
 	}
-	registry := newRegistry(&outboundDialer{dialer: sDialer, packetDialer: packetDialer, logger: log})
+	base := &outboundDialer{dialer: sDialer, packetDialer: packetDialer, logger: log}
+	registry := newRegistry(base)
 
 	var testTimeout time.Duration
 	if options.TestTimeout != "" {
@@ -196,6 +201,8 @@ func NewOutbound(ctx context.Context, router adapter.Router, log log.ContextLogg
 		sites:          sites,
 		cancel:         cancel,
 		packetListener: packetListener,
+		registry:       registry,
+		resolvers:      encryptedResolvers(options.DNSResolvers, base),
 	}, nil
 }
 
