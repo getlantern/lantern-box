@@ -30,8 +30,6 @@ func newTestOutbound(t *testing.T, options option.OutboundOutlineOptions) *Outbo
 	return out.(*Outbound)
 }
 
-// firstTLSRecordLen returns the payload length of the first TLS record sent
-// when dialing with strategy.
 func firstTLSRecordLen(t *testing.T, strategy string) int {
 	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -89,20 +87,22 @@ func TestStrategiesOutsideTheAllowlistAreRefused(t *testing.T) {
 	for _, s := range []string{
 		"socks5://127.0.0.1:1", "override:host=evil.example", "tlsfrag:1|socks5://127.0.0.1:1",
 		"override:port=1|tlsfrag:1", "ss://x@127.0.0.1:1", "tls:sni=x.example", "quicprelude:count=1",
-		"tlsfrag:x", "tlsfrag:1|", "nonsense",
+		"tlsfrag:x", "tlsfrag:1|", "nonsense", "split:1|disorder:1", "disorder:1|disorder:1",
 	} {
 		if conn, err := o.DialStrategy(context.Background(), s, dest); !errors.Is(err, ErrUnsupportedStrategy) {
 			t.Errorf("DialStrategy(%q) = %v, %v; want ErrUnsupportedStrategy", s, conn, err)
 		}
 	}
-	for _, s := range []string{"socks5://127.0.0.1:1", "ss://x@127.0.0.1:1", "tlsfrag:1", "socks5://127.0.0.1:1|quicprelude:count=1", "quicprelude:count=x"} {
-		if conn, err := o.ListenPacketStrategy(context.Background(), s); !errors.Is(err, ErrUnsupportedStrategy) {
+	for _, s := range []string{"socks5://127.0.0.1:1", "ss://x@127.0.0.1:1", "tlsfrag:1", "socks5://127.0.0.1:1|quicprelude:count=1", "quicprelude:count=x",
+		"quicprelude:count=1|quicprelude:count=1", "quicprelude:mode=random&length=1501", "quicprelude:mode=random&length=999999999"} {
+		if conn, err := o.ListenPacketStrategy(context.Background(), s, dest); !errors.Is(err, ErrUnsupportedStrategy) {
 			t.Errorf("ListenPacketStrategy(%q) = %v, %v; want ErrUnsupportedStrategy", s, conn, err)
 		}
 	}
 }
 
-// A long-header QUIC v1 packet, which quicprelude sends its preludes ahead of.
+// quicInitial returns a QUIC v1 Initial of 1200 bytes, the shortest that
+// quicprelude sends preludes ahead of.
 func quicInitial() []byte {
 	p := make([]byte, 1200)
 	p[0] = 0xc3
@@ -115,7 +115,7 @@ func TestListenPacketStrategyIgnoresTheUDPOption(t *testing.T) {
 	for _, tc := range []struct {
 		strategy string
 		preludes int
-	}{{"", 0}, {"quicprelude:count=1", 1}, {"quicprelude:count=3", 3}} {
+	}{{"", 0}, {"quicprelude:count=1", 1}, {"quicprelude:count=3", 3}, {"quicprelude:mode=random&length=1200", 1}} {
 		t.Run(tc.strategy, func(t *testing.T) {
 			sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
@@ -124,7 +124,7 @@ func TestListenPacketStrategyIgnoresTheUDPOption(t *testing.T) {
 			defer sink.Close()
 			udp := "quicprelude:count=2"
 			o := newTestOutbound(t, option.OutboundOutlineOptions{Domains: []string{"example.com"}, UDP: &udp})
-			pc, err := o.ListenPacketStrategy(context.Background(), tc.strategy)
+			pc, err := o.ListenPacketStrategy(context.Background(), tc.strategy, sink.LocalAddr().(*net.UDPAddr).AddrPort())
 			if err != nil {
 				t.Fatal(err)
 			}

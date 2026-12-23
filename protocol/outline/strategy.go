@@ -7,9 +7,10 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/sagernet/sing/common/metadata"
 	"golang.getoutline.org/sdk/dns"
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/x/configurl"
@@ -18,22 +19,20 @@ import (
 	"github.com/getlantern/lantern-box/option"
 )
 
-// ErrUnsupportedStrategy is returned for a strategy that isn't a chain of
-// evasion strategies this outbound can run. Retrying doesn't help.
+// ErrUnsupportedStrategy means a strategy is malformed or not allowed for the
+// method it was passed to. It is permanent for that strategy.
 var ErrUnsupportedStrategy = errors.New("outline: unsupported strategy")
 
-// Strategies may come from a remote server, and the registry also holds
-// proxies and address overrides, which would send traffic elsewhere.
-var (
-	streamStrategies = []string{"disorder", "split", "tlsfrag"}
-	packetStrategies = []string{"quicprelude"}
-)
+// maxPreludeLength bounds a prelude's length option, which sizes an
+// allocation. No longer packet fits an Ethernet MTU.
+const maxPreludeLength = 1500
 
 // DialStrategy opens a TCP connection to destination with the given strategy
-// alone: no search, no fallback and no name resolution. strategy is a chain of
-// disorder, split and tlsfrag config URLs; empty is a plain connection.
+// alone, with no search or fallback. strategy is a chain of split and tlsfrag
+// config URLs, which may start with a disorder one; empty is a plain
+// connection.
 func (o *Outbound) DialStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.Conn, error) {
-	if err := checkStrategy(strategy, streamStrategies); err != nil {
+	if err := checkStrategy(strategy, checkStreamStrategy); err != nil {
 		return nil, err
 	}
 	d, err := configurl.New[transport.StreamDialer](ctx, o.registry, strategy)
@@ -43,28 +42,68 @@ func (o *Outbound) DialStrategy(ctx context.Context, strategy string, destinatio
 	return d.DialStream(ctx, destination.String())
 }
 
-// ListenPacketStrategy opens a UDP socket with the given strategy, whatever
-// the outbound's own udp option. strategy is a chain of quicprelude config
-// URLs; empty is a plain socket.
-func (o *Outbound) ListenPacketStrategy(ctx context.Context, strategy string) (net.PacketConn, error) {
-	if err := checkStrategy(strategy, packetStrategies); err != nil {
+// ListenPacketStrategy opens a UDP socket for reaching destination with the
+// given strategy, whatever the outbound's own udp option. strategy is one
+// quicprelude config URL; empty is a plain socket.
+func (o *Outbound) ListenPacketStrategy(ctx context.Context, strategy string, destination netip.AddrPort) (net.PacketConn, error) {
+	if err := checkStrategy(strategy, checkPacketStrategy); err != nil {
 		return nil, err
 	}
 	l, err := configurl.New[transport.PacketListener](ctx, o.registry, strategy)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnsupportedStrategy, err)
 	}
-	return l.ListenPacket(ctx)
+	return l.ListenPacket(contextWithDestination(ctx, metadata.SocksaddrFromNetIP(destination)))
 }
 
-func checkStrategy(strategy string, allowed []string) error {
+// checkStrategy checks every link of strategy with check. Strategies may come
+// from a remote server, and the config URL registry also holds proxies and
+// address overrides, which would send traffic elsewhere.
+func checkStrategy(strategy string, check func(link *configurl.Config) error) error {
 	config, err := configurl.ParseConfig(strategy)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnsupportedStrategy, err)
 	}
 	for ; config != nil; config = config.BaseConfig {
-		if !slices.Contains(allowed, strings.ToLower(config.URL.Scheme)) {
-			return fmt.Errorf("%w: %q", ErrUnsupportedStrategy, config.URL.Scheme)
+		if err := check(config); err != nil {
+			return fmt.Errorf("%w: %w", ErrUnsupportedStrategy, err)
+		}
+	}
+	return nil
+}
+
+func checkStreamStrategy(link *configurl.Config) error {
+	switch link.URL.Scheme {
+	case "split", "tlsfrag":
+		return nil
+	case "disorder":
+		if link.BaseConfig != nil {
+			return errors.New("disorder needs the socket, which a strategy before it hides")
+		}
+		return nil
+	}
+	return fmt.Errorf("%q isn't a TCP strategy", link.URL.Scheme)
+}
+
+func checkPacketStrategy(link *configurl.Config) error {
+	if link.URL.Scheme != "quicprelude" {
+		return fmt.Errorf("%q isn't a UDP strategy", link.URL.Scheme)
+	}
+	if link.BaseConfig != nil {
+		return errors.New("a chain of preludes multiplies them")
+	}
+	values, err := url.ParseQuery(link.URL.Opaque)
+	if err != nil {
+		return err
+	}
+	for name, lengths := range values {
+		if !strings.EqualFold(name, "length") {
+			continue
+		}
+		for _, length := range lengths {
+			if n, err := strconv.Atoi(length); err == nil && n > maxPreludeLength {
+				return fmt.Errorf("prelude length %d is over %d", n, maxPreludeLength)
+			}
 		}
 	}
 	return nil
@@ -72,7 +111,7 @@ func checkStrategy(strategy string, allowed []string) error {
 
 // LookupIPv4 resolves host over the outbound's https and tls resolvers, all at
 // once, and returns the first answer with an address. It fails when the
-// outbound has none.
+// outbound has no such resolver.
 func (o *Outbound) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
 	if len(o.resolvers) == 0 {
 		return nil, errors.New("outline: no https or tls resolver")
@@ -129,8 +168,9 @@ func queryIPv4(ctx context.Context, r dns.Resolver, question dnsmessage.Question
 	return addrs, nil
 }
 
-// encryptedResolvers returns a resolver over d for each https and tls entry,
-// with the addresses and URLs the smart dialer gives them.
+// encryptedResolvers skips an entry that also names the system resolver, which
+// the smart dialer would use instead. Default ports and the DoH path must match
+// the smart dialer's.
 func encryptedResolvers(entries []option.DNSEntryConfig, d transport.StreamDialer) []dns.Resolver {
 	var resolvers []dns.Resolver
 	for _, e := range entries {

@@ -52,10 +52,8 @@ type Outbound struct {
 	// packetListener serves UDP; nil when the udp option is unset.
 	packetListener transport.PacketListener
 
-	// registry builds the strategies DialStrategy and ListenPacketStrategy
-	// name, over the outbound's own dialer.
 	registry configurl.Registry
-	// resolvers are the encrypted resolvers LookupIPv4 asks.
+	// resolvers are https and tls only; empty when none is configured.
 	resolvers []dns.Resolver
 }
 
