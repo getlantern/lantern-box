@@ -40,7 +40,32 @@ type Late struct {
 	Timeout time.Duration
 }
 
-// Result is one run's outcome, field for field glamour-loop's. Stage is the
+// Closed says why a run's connection closed under it. It is what the client
+// saw, not whose doing it was: a server that died is as silent as a censor's
+// drop, so a caller blaming the censor must know the server outlived the run.
+const (
+	// ClosedIdle: nothing arrived for the idle timeout, as when a censor
+	// drops the flow's packets.
+	ClosedIdle = "idle"
+	// ClosedReset: the server had no such connection any more. It forgets one
+	// that idled out at its end, as behind a block of the client's packets
+	// that then lifts. Never sent under an obfs: the inbound then turns
+	// resets off, and the same case idles out, or fails still open.
+	ClosedReset = "reset"
+	// ClosedUnreachable: the socket was told the server can't be reached. An
+	// ICMP error says so when the server's port is closed, and when a
+	// middlebox rejects the flow or forges one; so does a lost route here.
+	ClosedUnreachable = "unreachable"
+	// ClosedPeer: the server closed it.
+	ClosedPeer = "peer"
+	// ClosedLocal: this end did, for an error of its own or its socket's.
+	ClosedLocal = "local"
+)
+
+// Result is one run's outcome, field for field glamour-loop's, and Closed
+// and ClosedError, which glamour-loop doesn't have: set only when the run's
+// connection closed during the transfer or before the late exchange was
+// done, and absent when the run failed with it still open. Stage is the
 // last stage reached: done when the transfer, and the late exchange if the
 // run makes one, came back byte for byte. WireOut and WireIn count the UDP
 // payload bytes the client's socket accepted and received, beneath the
@@ -64,6 +89,8 @@ type Result struct {
 	ServerAddr  string `json:"server_addr,omitempty"`
 	ElapsedMS   int64  `json:"elapsed_ms"`
 	Error       string `json:"error,omitempty"`
+	Closed      string `json:"closed,omitempty"`
+	ClosedError string `json:"closed_error,omitempty"`
 	Trace       []Sent `json:"trace,omitempty"`
 }
 

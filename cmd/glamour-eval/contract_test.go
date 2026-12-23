@@ -56,10 +56,12 @@ func TestArrivalsMatchGlamourLoop(t *testing.T) {
 	}
 }
 
-// A full Result has exactly glamour-loop's keys, so no field was added or
-// renamed that the golden lines, which omit the empty ones, wouldn't show.
+// A full Result has exactly glamour-loop's keys and the two that say why a
+// connection closed, so no field was added or renamed that the golden
+// lines, which omit the empty ones, wouldn't show.
 func TestResultKeys(t *testing.T) {
-	full := Result{Stage: StageLate, LateBytes: 1, LocalAddr: "a", ServerAddr: "b", Error: "e", Trace: []Sent{{Probe: true}}}
+	full := Result{Stage: StageLate, LateBytes: 1, LocalAddr: "a", ServerAddr: "b", Error: "e", Closed: ClosedIdle,
+		ClosedError: "c", Trace: []Sent{{Probe: true}}}
 	b, err := json.Marshal(full)
 	require.NoError(t, err)
 	var m map[string]any
@@ -69,7 +71,7 @@ func TestResultKeys(t *testing.T) {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
-	require.Equal(t, []string{"byte_exact", "bytes_echoed", "bytes_sent", "datagrams", "datagrams_attempted",
+	require.Equal(t, []string{"byte_exact", "bytes_echoed", "bytes_sent", "closed", "closed_error", "datagrams", "datagrams_attempted",
 		"elapsed_ms", "error", "late_bytes", "local_addr", "max_datagram", "server_addr", "stage", "trace",
 		"wire_bytes", "wire_bytes_in", "wire_bytes_out"}, keys)
 	require.Equal(t, []string{"id", "len", "n", "ok", "probe", "t_ms"}, jsonKeys(t, full.Trace[0]))

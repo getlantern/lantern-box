@@ -12,6 +12,7 @@ import (
 	"github.com/getlantern/glamour"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
+	qtls "github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing-quic/hysteria2"
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/common/logger"
@@ -118,6 +119,7 @@ func Serve(prog *glamour.Program, key, certPEM, keyPEM []byte, pc net.PacketConn
 		GeckoMinPacketSize: obfs.geckoMin,
 		GeckoMaxPacketSize: obfs.geckoMax,
 		TLSConfig:          tlsConfig,
+		QUICOptions:        serverQUIC,
 		Handler:            echoHandler{},
 	})
 	if err != nil {
@@ -149,6 +151,9 @@ type StageError struct {
 }
 
 func (e *StageError) Error() string { return e.Err.Error() }
+
+// serverQUIC is the inbound's QUIC options, its defaults; tests replace it.
+var serverQUIC qtls.QUICOptions
 
 // echoHandler echoes every stream, whatever destination it asks for, and
 // refuses UDP sessions.
