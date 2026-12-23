@@ -22,6 +22,7 @@ import (
 
 	lAdapter "github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
 
 // recordMetrics installs an in-memory meter provider for the test.
@@ -464,7 +465,7 @@ func TestHedgeCommittedFailureAfterCloseChangesNothing(t *testing.T) {
 func TestHedgeTelemetryResetOnWriteEndToEnd(t *testing.T) {
 	reader := recordMetrics(t)
 	first := &fakeOutbound{stream: blackhole, wrap: func(c net.Conn) net.Conn {
-		return &failingConn{Conn: c, err: connResetErr(), failWrite: true}
+		return &grouptest.FailingConn{Conn: c, Err: grouptest.ConnResetErr(), FailWrite: true}
 	}}
 	f := newHedgeFixture(t, first, &fakeOutbound{stream: answer("then:")}, nil)
 	c, err := f.hedge.DialContext(f.ctx, "tcp", hedgeDest)
@@ -593,7 +594,7 @@ func TestHedgeTelemetryRedactsHelperTags(t *testing.T) {
 	reader := recordMetrics(t)
 	f := newHedgeFixture(t, &fakeOutbound{stream: answer("first:")}, &fakeOutbound{stream: answer("then:")}, nil)
 	f.hedge.thenTag = helperTagA
-	f.mgr.outbounds[helperTagA] = f.then
+	f.mgr.Members[helperTagA] = f.then
 	c, err := f.hedge.DialContext(f.ctx, "tcp", hedgeDest)
 	require.NoError(t, err)
 	exchange(t, c, "hi")

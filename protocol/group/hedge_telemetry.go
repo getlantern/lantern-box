@@ -15,6 +15,8 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+
+	"github.com/getlantern/lantern-box/protocol/group/internal/groupinfo"
 )
 
 // Hedge attribute keys. They are Lantern-specific, so they belong in
@@ -117,7 +119,7 @@ func currentHedgeTelemetry() *hedgeTelemetry {
 	// provider gets fresh instruments on every record instead.
 	comparable := reflect.TypeOf(mp).Comparable()
 	if !comparable || hedgeInstruments.provider != mp {
-		tel, err := newHedgeTelemetry(mp.Meter(tracerName))
+		tel, err := newHedgeTelemetry(mp.Meter(groupinfo.TracerName))
 		if err != nil {
 			tel = nil
 		}
@@ -282,8 +284,8 @@ func (s *hedgeStats) finish(tried bool) {
 		attrs := []attribute.KeyValue{
 			semconv.NetworkProtocolNameKey.String(s.network),
 			hedgePathKey.String(path),
-			tagAttr(string(hedgeFirstKey), s.h.firstTag),
-			tagAttr(string(hedgeThenKey), s.h.thenTag),
+			groupinfo.TagAttr(string(hedgeFirstKey), s.h.firstTag),
+			groupinfo.TagAttr(string(hedgeThenKey), s.h.thenTag),
 		}
 		if s.site != "" {
 			attrs = append(attrs, hedgeSiteAttrKey.String(s.site))

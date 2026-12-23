@@ -25,9 +25,8 @@ import (
 	"github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/constant"
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/groupinfo"
 )
-
-const tracerName = "github.com/getlantern/lantern-box/protocol/group"
 
 func RegisterMutableSelector(registry *outbound.Registry) {
 	outbound.Register[option.MutableSelectorOutboundOptions](registry, constant.TypeMutableSelector, NewMutableSelector)
@@ -232,11 +231,11 @@ func (s *MutableSelector) Remove(tags ...string) (n int, err error) {
 }
 
 func (s *MutableSelector) DialContext(ctx context.Context, network string, destination metadata.Socksaddr) (net.Conn, error) {
-	ctx, span := otel.Tracer(tracerName).Start(ctx, "MutableSelector.DialContext", trace.WithAttributes(
+	ctx, span := otel.Tracer(groupinfo.TracerName).Start(ctx, "MutableSelector.DialContext", trace.WithAttributes(
 		attribute.String("network", network),
 		attribute.StringSlice("supported_network_options", s.Network()),
-		tagAttr("outbound", s.Now()),
-		tagAttr("tag", s.Tag()),
+		groupinfo.TagAttr("outbound", s.Now()),
+		groupinfo.TagAttr("tag", s.Tag()),
 		attribute.String("type", s.Type()),
 	))
 	defer span.End()
@@ -244,27 +243,27 @@ func (s *MutableSelector) DialContext(ctx context.Context, network string, desti
 	outbound := s.selected.Load()
 	if outbound == nil {
 		err := errors.New("no outbound available")
-		recordError(span, err)
+		groupinfo.RecordError(span, err)
 		return nil, err
 	}
 
 	conn, err := outbound.DialContext(ctx, network, destination)
 	if err != nil {
-		recordError(span, err)
+		groupinfo.RecordError(span, err)
 		return nil, err
 	}
 	conn = s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx))
 	if taggedConn, ok := conn.(*adapter.TaggedConn); ok {
 		return taggedConn, nil
 	}
-	return adapter.NewTaggedConn(conn, realTag(outbound)), nil
+	return adapter.NewTaggedConn(conn, groupinfo.RealTag(outbound)), nil
 }
 
 func (s *MutableSelector) ListenPacket(ctx context.Context, destination metadata.Socksaddr) (net.PacketConn, error) {
-	ctx, span := otel.Tracer(tracerName).Start(ctx, "MutableSelector.ListenPacket", trace.WithAttributes(
+	ctx, span := otel.Tracer(groupinfo.TracerName).Start(ctx, "MutableSelector.ListenPacket", trace.WithAttributes(
 		attribute.StringSlice("supported_network_options", s.Network()),
-		tagAttr("outbound", s.Now()),
-		tagAttr("tag", s.Tag()),
+		groupinfo.TagAttr("outbound", s.Now()),
+		groupinfo.TagAttr("tag", s.Tag()),
 		attribute.String("type", s.Type()),
 	))
 	defer span.End()
@@ -272,34 +271,34 @@ func (s *MutableSelector) ListenPacket(ctx context.Context, destination metadata
 	outbound := s.selected.Load()
 	if outbound == nil {
 		err := errors.New("no outbound available")
-		recordError(span, err)
+		groupinfo.RecordError(span, err)
 		return nil, err
 	}
 
 	conn, err := outbound.ListenPacket(ctx, destination)
 	if err != nil {
-		recordError(span, err)
+		groupinfo.RecordError(span, err)
 		return nil, err
 	}
 	conn = s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx))
 	if taggedConn, ok := conn.(*adapter.TaggedPacketConn); ok {
 		return taggedConn, nil
 	}
-	return adapter.NewTaggedPacketConn(conn, realTag(outbound)), nil
+	return adapter.NewTaggedPacketConn(conn, groupinfo.RealTag(outbound)), nil
 }
 
 func (s *MutableSelector) NewConnection(ctx context.Context, conn net.Conn, metadata A.InboundContext, onClose network.CloseHandlerFunc) {
-	ctx, span := otel.Tracer(tracerName).Start(ctx, "MutableSelector.NewConnection", trace.WithAttributes(
-		tagAttr("inbound", s.Now()),
-		tagAttr("outbound", metadata.Outbound),
+	ctx, span := otel.Tracer(groupinfo.TracerName).Start(ctx, "MutableSelector.NewConnection", trace.WithAttributes(
+		groupinfo.TagAttr("inbound", s.Now()),
+		groupinfo.TagAttr("outbound", metadata.Outbound),
 		attribute.String("protocol", metadata.Protocol),
-		tagAttr("tag", s.Tag()),
+		groupinfo.TagAttr("tag", s.Tag()),
 		attribute.String("type", s.Type()),
 	))
 	defer span.End()
 
 	wrappedOnClose := func(it error) {
-		recordError(span, it)
+		groupinfo.RecordError(span, it)
 		if onClose != nil {
 			onClose(it)
 		}
@@ -324,17 +323,17 @@ func (s *MutableSelector) NewConnection(ctx context.Context, conn net.Conn, meta
 }
 
 func (s *MutableSelector) NewPacketConnection(ctx context.Context, conn network.PacketConn, metadata A.InboundContext, onClose network.CloseHandlerFunc) {
-	ctx, span := otel.Tracer(tracerName).Start(ctx, "MutableSelector.NewPacketConnection", trace.WithAttributes(
-		tagAttr("inbound", s.Now()),
-		tagAttr("outbound", metadata.Outbound),
+	ctx, span := otel.Tracer(groupinfo.TracerName).Start(ctx, "MutableSelector.NewPacketConnection", trace.WithAttributes(
+		groupinfo.TagAttr("inbound", s.Now()),
+		groupinfo.TagAttr("outbound", metadata.Outbound),
 		attribute.String("protocol", metadata.Protocol),
-		tagAttr("tag", s.Tag()),
+		groupinfo.TagAttr("tag", s.Tag()),
 		attribute.String("type", s.Type()),
 	))
 	defer span.End()
 
 	wrappedOnClose := func(it error) {
-		recordError(span, it)
+		groupinfo.RecordError(span, it)
 		if onClose != nil {
 			onClose(it)
 		}

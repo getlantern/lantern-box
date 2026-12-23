@@ -18,6 +18,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	lAdapter "github.com/getlantern/lantern-box/adapter"
+	"github.com/getlantern/lantern-box/protocol/group/internal/dataplane"
 )
 
 // hedgeLeg is the state a hedged connection shares between its stream and
@@ -592,9 +593,9 @@ type hedgeStream struct {
 func newHedgeStream(h *Hedge, ctx context.Context, key hedgeKey, network string, dest M.Socksaddr, first net.Conn, stats *hedgeStats) *hedgeStream {
 	s := &hedgeStream{}
 	s.init(h, ctx, key, network, dest, stats)
-	w := newDataPlaneStream(first, defaultDataPlaneIdle, defaultDataPlaneProvedReadBytes, failureHooks{
-		onFailure: func(kind lAdapter.UserFailureKind, _ error) { s.firstFailed(kind, s.move) },
-		onReset:   s.noteReset,
+	w := dataplane.NewStream(first, dataplane.DefaultIdle, dataplane.DefaultProvedReadBytes, dataplane.FailureHooks{
+		OnFailure: func(kind lAdapter.UserFailureKind, _ error) { s.firstFailed(kind, s.move) },
+		OnReset:   s.noteReset,
 	})
 	s.cur = w
 	return s
@@ -745,7 +746,7 @@ func (s *hedgeStream) read(p []byte) (int, error) {
 			}
 			continue
 		}
-		if err == nil || isTimeout(err) {
+		if err == nil || dataplane.IsTimeout(err) {
 			return n, err
 		}
 		s.move(lAdapter.UserFailureReset)
@@ -808,7 +809,7 @@ func (s *hedgeStream) write(p []byte) (int, error) {
 		// back what wasn't sent, so the caller's retry of it isn't held
 		// twice. A move already under way delivers all of p instead, as
 		// below.
-		if isTimeout(err) && s.unkeepUnsent(p, n) {
+		if dataplane.IsTimeout(err) && s.unkeepUnsent(p, n) {
 			return n, err
 		}
 		// p is in the copy, so a move delivers it.
@@ -952,9 +953,9 @@ func newHedgePacket(h *Hedge, ctx context.Context, key hedgeKey, dest M.Socksadd
 	// The filter sits under the watchdog, so a decoy's Version Negotiation
 	// neither commits the connection nor counts as First's reply.
 	filtered := &vnFilter{PacketConn: first, ours: p.ownsCID}
-	w := newDataPlanePacket(filtered, defaultDataPlaneIdle, defaultDataPlaneProvedReadBytes, failureHooks{
-		onFailure: func(kind lAdapter.UserFailureKind, _ error) { p.firstFailed(kind, p.move) },
-		onReset:   p.noteReset,
+	w := dataplane.NewPacket(filtered, dataplane.DefaultIdle, dataplane.DefaultProvedReadBytes, dataplane.FailureHooks{
+		OnFailure: func(kind lAdapter.UserFailureKind, _ error) { p.firstFailed(kind, p.move) },
+		OnReset:   p.noteReset,
 	})
 	p.cur, p.curRaw = w, w
 	return p
@@ -1192,7 +1193,7 @@ func (p *hedgePacket) readFrom(b []byte) (int, net.Addr, error) {
 			}
 			continue
 		}
-		if isTimeout(err) {
+		if dataplane.IsTimeout(err) {
 			return n, addr, err
 		}
 		p.move(lAdapter.UserFailureReset)
@@ -1261,7 +1262,7 @@ func (p *hedgePacket) writeLeg(b []byte, dest M.Socksaddr) error {
 		}
 		// The caller's own timeout, as for streams: the datagram wasn't
 		// sent, so the copy gives it back.
-		if isTimeout(err) && p.unkeepUnsent(b) {
+		if dataplane.IsTimeout(err) && p.unkeepUnsent(b) {
 			return err
 		}
 		p.move(lAdapter.UserFailureReset)

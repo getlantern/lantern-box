@@ -27,6 +27,8 @@ import (
 
 	lAdapter "github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/dataplane"
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
 
 // fakeOutbound hands out conns from server functions, so a test decides how
@@ -245,13 +247,13 @@ type hedgeFixture struct {
 	hedge *Hedge
 	first *fakeOutbound
 	then  *fakeOutbound
-	mgr   *mockOutboundManager
+	mgr   *grouptest.Manager
 }
 
 func newHedgeFixture(t *testing.T, first, then *fakeOutbound, mutate func(*option.HedgeOutboundOptions)) *hedgeFixture {
 	t.Helper()
 	first.tag, then.tag = "first", "then"
-	mgr := &mockOutboundManager{outbounds: map[string]adapter.Outbound{"first": first, "then": then}}
+	mgr := &grouptest.Manager{Members: map[string]adapter.Outbound{"first": first, "then": then}}
 	ctx := service.ContextWithDefaultRegistry(context.Background())
 	service.MustRegister[adapter.OutboundManager](ctx, mgr)
 	opts := option.HedgeOutboundOptions{First: "first", Then: "then", CommitTimeout: badoption.Duration(100 * time.Millisecond)}
@@ -363,8 +365,8 @@ func TestHedgeProbesBypassFirst(t *testing.T) {
 func TestHedgeProbesBypassNestedHedges(t *testing.T) {
 	f := newHedgeFixture(t, &fakeOutbound{stream: answer("first:")}, &fakeOutbound{stream: answer("then:")}, nil)
 	outer := &fakeOutbound{stream: answer("outer-first:")}
-	f.mgr.outbounds["outer-first"] = outer
-	f.mgr.outbounds["inner"] = f.hedge
+	f.mgr.Members["outer-first"] = outer
+	f.mgr.Members["inner"] = f.hedge
 	o, err := NewHedge(f.ctx, nil, log.NewNOPFactory().Logger(), "outer",
 		option.HedgeOutboundOptions{First: "outer-first", Then: "inner"})
 	require.NoError(t, err)
@@ -665,7 +667,7 @@ func TestHedgeReappliesReadDeadlineToThen(t *testing.T) {
 	require.NoError(t, err)
 	start := time.Now()
 	_, err = c.Read(make([]byte, 64))
-	require.True(t, isTimeout(err), "got %v", err)
+	require.True(t, dataplane.IsTimeout(err), "got %v", err)
 	require.Less(t, time.Since(start), 3*time.Second, "Then's leg must carry the caller's read deadline")
 	require.EqualValues(t, 1, f.then.dials.Load())
 }
@@ -1133,7 +1135,7 @@ func TestHedgeDialUDPBypassingFirstToPlainSocket(t *testing.T) {
 		}
 	}()
 	f := newHedgeFixture(t, &fakeOutbound{}, &fakeOutbound{}, func(o *option.HedgeOutboundOptions) { o.Disabled = true })
-	f.mgr.outbounds["then"] = &udpOutbound{tag: "then"}
+	f.mgr.Members["then"] = &udpOutbound{tag: "then"}
 	c, err := f.hedge.DialContext(f.ctx, "udp", M.SocksaddrFromNet(echo.LocalAddr()))
 	require.NoError(t, err)
 	defer c.Close()
@@ -1318,7 +1320,7 @@ func TestNewHedgeRejectsItselfAsFirstOrThen(t *testing.T) {
 func TestHedgeLoopThroughFirstEnds(t *testing.T) {
 	thenA := &fakeOutbound{tag: "then-a", stream: answer("then-a:"), packet: func(p []byte) []byte { return append([]byte("then-a:"), p...) }}
 	thenB := &fakeOutbound{tag: "then-b", stream: answer("then-b:")}
-	mgr := &mockOutboundManager{outbounds: map[string]adapter.Outbound{"then-a": thenA, "then-b": thenB}}
+	mgr := &grouptest.Manager{Members: map[string]adapter.Outbound{"then-a": thenA, "then-b": thenB}}
 	ctx := service.ContextWithDefaultRegistry(context.Background())
 	service.MustRegister[adapter.OutboundManager](ctx, mgr)
 	newHedge := func(tag, first, then string) *Hedge {
@@ -1328,8 +1330,8 @@ func TestHedgeLoopThroughFirstEnds(t *testing.T) {
 		return out.(*Hedge)
 	}
 	a := newHedge("a", "b", "then-a")
-	mgr.outbounds["a"] = a
-	mgr.outbounds["b"] = newHedge("b", "a", "then-b")
+	mgr.Members["a"] = a
+	mgr.Members["b"] = newHedge("b", "a", "then-b")
 
 	type result struct {
 		reply string
@@ -1514,7 +1516,7 @@ func TestHedgeNoReplyReportAfterACommitIsIgnored(t *testing.T) {
 // A write that runs out the caller's deadline isn't a reset by First.
 func TestHedgeWriteDeadlineIsNotAReset(t *testing.T) {
 	f := newHedgeFixture(t, &fakeOutbound{stream: blackhole, wrap: func(c net.Conn) net.Conn {
-		return &failingConn{Conn: c, err: timeoutErr{}, failWrite: true}
+		return &grouptest.FailingConn{Conn: c, Err: grouptest.TimeoutErr{}, FailWrite: true}
 	}}, &fakeOutbound{stream: answer("then:")},
 		func(o *option.HedgeOutboundOptions) { o.CommitTimeout = badoption.Duration(time.Minute) })
 	c, err := f.hedge.DialContext(f.ctx, "tcp", hedgeDest)
@@ -1548,7 +1550,7 @@ func longCommit(o *option.HedgeOutboundOptions) { o.CommitTimeout = badoption.Du
 // closing as soon as it sees the error: the strikes still add up.
 func TestHedgeRealResetsAfterAReplyStrikeBeforeTheClose(t *testing.T) {
 	f := newHedgeFixture(t, &fakeOutbound{stream: blackhole, wrap: func(c net.Conn) net.Conn {
-		return &failingConn{Conn: c, err: connResetErr(), firstN: 8}
+		return &grouptest.FailingConn{Conn: c, Err: grouptest.ConnResetErr(), FirstN: 8}
 	}}, &fakeOutbound{stream: answer("then:")}, longCommit)
 	for i := range 2 {
 		c, err := f.hedge.DialContext(f.ctx, "tcp", hedgeDest)
@@ -1582,7 +1584,7 @@ func (c *partialTimeoutConn) Write(p []byte) (int, error) {
 	if !c.done {
 		c.done = true
 		n := min(c.k, len(p))
-		return n, timeoutErr{}
+		return n, grouptest.TimeoutErr{}
 	}
 	return len(p), nil
 }
@@ -1615,7 +1617,7 @@ func TestHedgeTimedOutPartialWriteReplaysOnce(t *testing.T) {
 // opening once.
 func TestHedgeWriteDeadlineDuringAMoveReportsTheWriteTaken(t *testing.T) {
 	f := newHedgeFixture(t, &fakeOutbound{stream: blackhole, wrap: func(c net.Conn) net.Conn {
-		return &failingConn{Conn: c, err: connResetErr(), failWrite: true}
+		return &grouptest.FailingConn{Conn: c, Err: grouptest.ConnResetErr(), FailWrite: true}
 	}}, &fakeOutbound{stream: answer("then:"), delay: 300 * time.Millisecond}, longCommit)
 	c, err := f.hedge.DialContext(f.ctx, "tcp", hedgeDest)
 	require.NoError(t, err)
@@ -1800,7 +1802,7 @@ func TestHedgeReplayCutShortByTheTimerIsATimeout(t *testing.T) {
 	require.ErrorAs(t, err, &me)
 	require.ErrorIs(t, me.cause, os.ErrDeadlineExceeded, "the timer is the cause")
 	require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "but the dead connection doesn't read as a timeout")
-	require.False(t, isTimeout(err))
+	require.False(t, dataplane.IsTimeout(err))
 	require.Contains(t, err.Error(), "mux: stream closed", "the transport's own error is kept for diagnostics")
 	require.NotContains(t, err.Error(), "\n", "on one line")
 }
@@ -1822,7 +1824,7 @@ func TestHedgeMarkBadLogsAFailureKind(t *testing.T) {
 	factory.SetLevel(log.LevelDebug)
 	require.NoError(t, factory.Start())
 	defer factory.Close()
-	mgr := &mockOutboundManager{outbounds: map[string]adapter.Outbound{
+	mgr := &grouptest.Manager{Members: map[string]adapter.Outbound{
 		"first": &fakeOutbound{tag: "first"}, "then": &fakeOutbound{tag: "then"},
 	}}
 	ctx := service.ContextWithDefaultRegistry(context.Background())

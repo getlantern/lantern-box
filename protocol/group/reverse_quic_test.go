@@ -16,6 +16,7 @@ import (
 	"github.com/getlantern/lantern-box/constant"
 	isync "github.com/getlantern/lantern-box/internal/sync"
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 	"github.com/getlantern/lantern-box/protocol/samizdatreverse"
 )
 
@@ -35,7 +36,7 @@ func TestMutableURLTest_ReverseQUICKeepsHistory(t *testing.T) {
 		reverse, err := samizdatreverse.NewReverseOutbound(ctx, nil, sbLog.NewNOPFactory().Logger(), "reverse",
 			option.SamizdatReverseOutboundOptions{Portal: "portal"})
 		require.NoError(t, err)
-		other := &mockOutbound{tag: "other"}
+		other := &grouptest.Outbound{Name: "other"}
 		other.On("ListenPacket").Return(nil, assert.AnError)
 
 		g := &urlTestGroup{

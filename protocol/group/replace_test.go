@@ -19,6 +19,7 @@ import (
 
 	lbA "github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
 
 // syncOutboundManager is an OutboundManager safe for the concurrent lookups
@@ -70,10 +71,10 @@ type dialStats struct {
 
 // countingOutbound returns a mockOutbound whose dials hand out trackedConns
 // and are counted.
-func countingOutbound(tag string) (*mockOutbound, *dialStats) {
+func countingOutbound(tag string) (*grouptest.Outbound, *dialStats) {
 	stats := &dialStats{}
-	ob := &mockOutbound{tag: tag}
-	ob.dial = func(context.Context) (net.Conn, error) {
+	ob := &grouptest.Outbound{Name: tag}
+	ob.Dial = func(context.Context) (net.Conn, error) {
 		stats.Add(1)
 		c, peer := net.Pipe()
 		go func() { _, _ = peer.Read(make([]byte, 1)) }()
@@ -123,7 +124,7 @@ func TestURLTestGroup_ProbeOnEmptyGroupDoesNotLatch(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	link, dial := probeServer(t)
-	ob := &mockOutbound{tag: "a", dial: dial}
+	ob := &grouptest.Outbound{Name: "a", Dial: dial}
 	mgr := newSyncOutboundManager(ob)
 	u := newTestURLTest(t, ctx, mgr, link)
 	g := u.group
@@ -356,7 +357,7 @@ func TestMutableURLTest_ReplaceTriggersProbe(t *testing.T) {
 	defer cancel()
 	link, dial := probeServer(t)
 	var oldProbes atomic.Int32
-	oldA := &mockOutbound{tag: "a", dial: func(ctx context.Context) (net.Conn, error) {
+	oldA := &grouptest.Outbound{Name: "a", Dial: func(ctx context.Context) (net.Conn, error) {
 		oldProbes.Add(1)
 		return dial(ctx)
 	}}
@@ -370,7 +371,7 @@ func TestMutableURLTest_ReplaceTriggersProbe(t *testing.T) {
 	g.history.StoreURLTestHistory("a", &adapter.URLTestHistory{Time: time.Now(), Delay: 10})
 
 	var newProbes atomic.Int32
-	newA := &mockOutbound{tag: "a", dial: func(ctx context.Context) (net.Conn, error) {
+	newA := &grouptest.Outbound{Name: "a", Dial: func(ctx context.Context) (net.Conn, error) {
 		newProbes.Add(1)
 		return dial(ctx)
 	}}
@@ -490,7 +491,7 @@ func TestURLTestGroup_ReplaceDuringRegularTestProbesReplacement(t *testing.T) {
 	oldRelease := make(chan struct{})
 	// The old instance fails once released: were its result kept, it would
 	// clear the replacement's history.
-	oldA := &mockOutbound{tag: "a", dial: func(context.Context) (net.Conn, error) {
+	oldA := &grouptest.Outbound{Name: "a", Dial: func(context.Context) (net.Conn, error) {
 		close(oldEntered)
 		<-oldRelease
 		return nil, assert.AnError
@@ -507,7 +508,7 @@ func TestURLTestGroup_ReplaceDuringRegularTestProbesReplacement(t *testing.T) {
 	<-oldEntered
 
 	var newProbes atomic.Int32
-	newA := &mockOutbound{tag: "a", dial: func(ctx context.Context) (net.Conn, error) {
+	newA := &grouptest.Outbound{Name: "a", Dial: func(ctx context.Context) (net.Conn, error) {
 		newProbes.Add(1)
 		return dial(ctx)
 	}}
@@ -530,8 +531,8 @@ func TestURLTestGroup_ReplaceDuringRegularTestProbesReplacement(t *testing.T) {
 func TestURLTestGroup_URLTestHonorsDeadlineDuringReplaces(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stalling := func() *mockOutbound {
-		return &mockOutbound{tag: "a", dial: func(ctx context.Context) (net.Conn, error) {
+	stalling := func() *grouptest.Outbound {
+		return &grouptest.Outbound{Name: "a", Dial: func(ctx context.Context) (net.Conn, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}}
@@ -579,7 +580,7 @@ func TestURLTestGroup_ReplacedAgainDropsInFlightProbe(t *testing.T) {
 	a1Entered := make(chan struct{})
 	a1Release := make(chan struct{})
 	var a1Returned atomic.Bool
-	a1 := &mockOutbound{tag: "a", dial: func(context.Context) (net.Conn, error) {
+	a1 := &grouptest.Outbound{Name: "a", Dial: func(context.Context) (net.Conn, error) {
 		close(a1Entered)
 		<-a1Release
 		a1Returned.Store(true)
@@ -590,7 +591,7 @@ func TestURLTestGroup_ReplacedAgainDropsInFlightProbe(t *testing.T) {
 	require.NoError(t, err)
 	<-a1Entered
 
-	a2 := &mockOutbound{tag: "a", dial: dial}
+	a2 := &grouptest.Outbound{Name: "a", Dial: dial}
 	mgr.set(a2)
 	_, err = u.Replace("a")
 	require.NoError(t, err)
@@ -606,11 +607,11 @@ func TestURLTestGroup_ReplacedAgainDropsInFlightProbe(t *testing.T) {
 	assert.Same(t, a2, g.selectedOutboundTCP.Load())
 }
 
-func blockingProbe(tag string) (ob *mockOutbound, entered, release chan struct{}) {
+func blockingProbe(tag string) (ob *grouptest.Outbound, entered, release chan struct{}) {
 	entered = make(chan struct{})
 	release = make(chan struct{})
 	var once sync.Once
-	ob = &mockOutbound{tag: tag, dial: func(ctx context.Context) (net.Conn, error) {
+	ob = &grouptest.Outbound{Name: tag, Dial: func(ctx context.Context) (net.Conn, error) {
 		once.Do(func() { close(entered) })
 		select {
 		case <-release:
@@ -695,7 +696,7 @@ func TestURLTestGroup_ReplaceWithNarrowerNetworks(t *testing.T) {
 		require.Same(t, a, g.selectedOutboundUDP.Load())
 
 		tcpOnly, _ := countingOutbound("a")
-		tcpOnly.networks = []string{"tcp"}
+		tcpOnly.Networks = []string{"tcp"}
 		mgr.set(tcpOnly)
 		_, err := u.Replace("a")
 		require.NoError(t, err)
@@ -711,7 +712,7 @@ func TestURLTestGroup_ReplaceWithNarrowerNetworks(t *testing.T) {
 		require.Same(t, a, g.selectedOutboundUDP.Load())
 
 		tcpOnly, _ := countingOutbound("a")
-		tcpOnly.networks = []string{"tcp"}
+		tcpOnly.Networks = []string{"tcp"}
 		mgr.set(tcpOnly)
 		_, err := u.Replace("a")
 		require.NoError(t, err)
@@ -721,7 +722,7 @@ func TestURLTestGroup_ReplaceWithNarrowerNetworks(t *testing.T) {
 
 	t.Run("selection seeding skips an unsupported current", func(t *testing.T) {
 		tcpOnly, _ := countingOutbound("a")
-		tcpOnly.networks = []string{"tcp"}
+		tcpOnly.Networks = []string{"tcp"}
 		b, _ := countingOutbound("b")
 		mgr := newSyncOutboundManager(tcpOnly, b)
 		u := newTestURLTest(t, ctx, mgr, "http://127.0.0.1:1", "a", "b")
@@ -767,7 +768,7 @@ func TestURLTestGroup_RemoveDuringReplacementProbeWrite(t *testing.T) {
 	history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 500})
 	history.armedTag.Store("a")
 
-	newA := &mockOutbound{tag: "a", dial: dial}
+	newA := &grouptest.Outbound{Name: "a", Dial: dial}
 	mgr.set(newA)
 	_, err := u.Replace("a")
 	require.NoError(t, err)
@@ -794,7 +795,7 @@ func TestURLTestGroup_RemoveDuringReplacementProbeWrite(t *testing.T) {
 // destOutbound dials the probe's actual destination, so a test can tell which
 // URL a probe used.
 type destOutbound struct {
-	*mockOutbound
+	*grouptest.Outbound
 	dialDest func(ctx context.Context, destination metadata.Socksaddr) (net.Conn, error)
 }
 
@@ -825,7 +826,7 @@ func TestURLTestGroup_URLOverrideDuringReplacementProbe(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var dials atomic.Int32
-	newA := &destOutbound{mockOutbound: &mockOutbound{tag: "a"}}
+	newA := &destOutbound{Outbound: &grouptest.Outbound{Name: "a"}}
 	newA.dialDest = func(ctx context.Context, destination metadata.Socksaddr) (net.Conn, error) {
 		if dials.Add(1) == 1 {
 			close(entered)

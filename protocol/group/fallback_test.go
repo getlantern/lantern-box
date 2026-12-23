@@ -9,13 +9,15 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common/metadata"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
 
-func newTestFB() (*Fallback, *mockOutbound, *mockOutbound) {
-	primary := new(mockOutbound)
-	fallback := new(mockOutbound)
-	outboundMgr := &mockOutboundManager{
-		outbounds: map[string]adapter.Outbound{
+func newTestFB() (*Fallback, *grouptest.Outbound, *grouptest.Outbound) {
+	primary := new(grouptest.Outbound)
+	fallback := new(grouptest.Outbound)
+	outboundMgr := &grouptest.Manager{
+		Members: map[string]adapter.Outbound{
 			"primary":  primary,
 			"fallback": fallback,
 		},
