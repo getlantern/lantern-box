@@ -89,7 +89,7 @@ func TestStrategiesOutsideTheAllowlistAreRefused(t *testing.T) {
 		"override:port=1|tlsfrag:1", "ss://x@127.0.0.1:1", "tls:sni=x.example", "quicprelude:count=1",
 		"tlsfrag:x", "tlsfrag:1|", "nonsense", "split:1|disorder:1", "disorder:1|disorder:1",
 		"disorder:1", "disorder:-1", "disorder:-1|split:1",
-		"tlsfrag:0", "tlsfrag:16384", "tlsfrag:-16384", "split:0", "split:0,3*0", "split:0*5", "split:1|tlsfrag:0",
+		"tlsfrag:0", "tlsfrag:1000", "tlsfrag:-1000", "split:1000", "split:0,1000,1", "split:9223372036854775807", "disorder:1|split:1000", "split:0", "split:0,3*0", "split:0*5", "split:1|tlsfrag:0",
 	} {
 		if conn, err := o.DialStrategy(context.Background(), s, dest); !errors.Is(err, ErrUnsupportedStrategy) {
 			t.Errorf("DialStrategy(%q) = %v, %v; want ErrUnsupportedStrategy", s, conn, err)
@@ -169,7 +169,7 @@ func resolverFunc(delay time.Duration, rcode dnsmessage.RCode, addrs ...[4]byte)
 }
 
 func TestLookupIPv4(t *testing.T) {
-	ok, late := [4]byte{192, 0, 2, 1}, [4]byte{192, 0, 2, 2}
+	ok, late := [4]byte{8, 8, 8, 8}, [4]byte{9, 9, 9, 9}
 	o := &Outbound{resolvers: []encryptedResolver{
 		{Resolver: resolverFunc(0, dnsmessage.RCodeServerFailure)},
 		{Resolver: resolverFunc(0, dnsmessage.RCodeSuccess)},
@@ -185,7 +185,7 @@ func TestLookupIPv4(t *testing.T) {
 	if addrs, err := o.LookupIPv4(context.Background(), "example.com", true); err == nil {
 		t.Fatalf("LookupIPv4 = %v with no resolver answering, want an error", addrs)
 	}
-	for _, bogus := range [][4]byte{{127, 0, 0, 1}, {10, 10, 34, 35}, {0, 0, 0, 0}, {169, 254, 1, 1}} {
+	for _, bogus := range [][4]byte{{127, 0, 0, 1}, {10, 10, 34, 35}, {0, 0, 0, 0}, {169, 254, 1, 1}, {100, 64, 0, 1}, {198, 18, 0, 1}, {192, 0, 2, 1}, {240, 0, 0, 1}} {
 		o.resolvers = []encryptedResolver{
 			{Resolver: resolverFunc(0, dnsmessage.RCodeSuccess, bogus)},
 			{Resolver: resolverFunc(20*time.Millisecond, dnsmessage.RCodeSuccess, ok)},
@@ -262,7 +262,7 @@ func TestDialStrategyCarriesAFetch(t *testing.T) {
 }
 
 func TestLookupIPv4SkipsCensoredResolversForBlockedHosts(t *testing.T) {
-	censored, ok := [4]byte{192, 0, 2, 1}, [4]byte{192, 0, 2, 2}
+	censored, ok := [4]byte{8, 8, 8, 8}, [4]byte{9, 9, 9, 9}
 	o := &Outbound{resolvers: []encryptedResolver{
 		{Resolver: resolverFunc(0, dnsmessage.RCodeSuccess, censored), censored: true},
 		{Resolver: resolverFunc(20*time.Millisecond, dnsmessage.RCodeSuccess, ok)},

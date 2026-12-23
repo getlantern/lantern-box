@@ -29,9 +29,9 @@ var ErrUnsupportedStrategy = errors.New("outline: unsupported strategy")
 // packet behind it with it.
 const maxPreludeLength = 1472
 
-// maxTLSRecordLen is the largest TLS record payload. A record can't be
-// fragmented at or past its end, from either side.
-const maxTLSRecordLen = 1 << 14
+// maxFirstCut is the furthest into the ClientHello a strategy may cut it first.
+// A cut past its end changes nothing, and crypto/tls's is about 1500 bytes.
+const maxFirstCut = 999
 
 // DialStrategy opens a TCP connection to destination with the given strategy
 // alone, with no search or fallback. strategy is a chain of split and tlsfrag
@@ -83,12 +83,12 @@ func checkStreamStrategy(link *configurl.Config, alone bool) error {
 	switch link.URL.Scheme {
 	case "split":
 		if !splits(link.URL.Opaque) {
-			return errors.New("split without a positive length sends plain traffic")
+			return fmt.Errorf("split:%s doesn't cut the ClientHello's first %d bytes", link.URL.Opaque, maxFirstCut)
 		}
 		return nil
 	case "tlsfrag":
-		if n, err := strconv.Atoi(link.URL.Opaque); err == nil && (n == 0 || n >= maxTLSRecordLen || n <= -maxTLSRecordLen) {
-			return fmt.Errorf("tlsfrag:%d sends plain traffic", n)
+		if n, err := strconv.Atoi(link.URL.Opaque); err == nil && (n == 0 || n > maxFirstCut || n < -maxFirstCut) {
+			return fmt.Errorf("tlsfrag:%d may not cut the ClientHello", n)
 		}
 		return nil
 	case "disorder":
@@ -138,7 +138,7 @@ func checkPacketStrategy(link *configurl.Config, _ bool) error {
 }
 
 // splits reports whether a split strategy's list, of lengths or count*length,
-// has an entry that splits anything.
+// makes its first cut within maxFirstCut. Entries of zero are skipped.
 func splits(list string) bool {
 	for _, entry := range strings.Split(list, ",") {
 		count, length, repeated := strings.Cut(strings.TrimSpace(entry), "*")
@@ -148,7 +148,7 @@ func splits(list string) bool {
 		c, countErr := strconv.Atoi(count)
 		l, lengthErr := strconv.ParseInt(length, 10, 64)
 		if countErr == nil && lengthErr == nil && c > 0 && l > 0 {
-			return true
+			return l <= maxFirstCut
 		}
 	}
 	return false
@@ -219,6 +219,29 @@ func (o *Outbound) LookupIPv4(ctx context.Context, host string, mayBeBlocked boo
 	return nil, fmt.Errorf("outline: lookup %q: %w", host, errors.Join(errs...))
 }
 
+// nonPublicIPv4 are IANA's special-purpose blocks that aren't globally
+// reachable, plus multicast.
+var nonPublicIPv4 = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+func isPublic(addr netip.Addr) bool {
+	return !slices.ContainsFunc(nonPublicIPv4, func(p netip.Prefix) bool { return p.Contains(addr) })
+}
+
 func queryIPv4(ctx context.Context, r dns.Resolver, question dnsmessage.Question) ([]netip.Addr, error) {
 	response, err := r.Query(ctx, question)
 	if err != nil {
@@ -231,7 +254,7 @@ func queryIPv4(ctx context.Context, r dns.Resolver, question dnsmessage.Question
 	for _, rr := range response.Answers {
 		if a, ok := rr.Body.(*dnsmessage.AResource); ok {
 			addr := netip.AddrFrom4(a.A)
-			if !addr.IsGlobalUnicast() || addr.IsPrivate() {
+			if !isPublic(addr) {
 				return nil, fmt.Errorf("address %v isn't public", addr)
 			}
 			addrs = append(addrs, addr)
