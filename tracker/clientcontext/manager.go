@@ -173,6 +173,7 @@ func matchMarker(b []byte) (marker string, ack bool) {
 // means none.
 type readConn struct {
 	net.Conn
+	missingInfo
 	reader  io.Reader
 	info    ClientInfo
 	readErr error
@@ -242,6 +243,7 @@ func (c *readConn) readInfo() (ClientInfo, error) {
 		// past the deadline is still kept from the destination, though too late
 		// to attribute the connection.
 		c.reader = &pendingHead{conn: c, head: head}
+		c.reason = MissingTimeout
 		return ClientInfo{}, nil
 	}
 	if len(head) == 0 {
@@ -261,6 +263,7 @@ func (c *readConn) consumeHead(head []byte) (ClientInfo, error) {
 	stream := &streamReader{c: c}
 	if marker == "" {
 		c.reader = io.MultiReader(bytes.NewReader(head), stream)
+		c.reason = MissingNoFrame
 		return ClientInfo{}, nil
 	}
 
@@ -283,6 +286,7 @@ func (c *readConn) consumeHead(head []byte) (ClientInfo, error) {
 			return ClientInfo{}, fmt.Errorf("writing %s response: %w", ackResponse, err)
 		}
 	}
+	c.reason = MissingEmpty
 	return info, nil
 }
 
@@ -399,6 +403,9 @@ func (p *pendingHead) Read(b []byte) (int, error) {
 	if len(head) == 0 || errors.Is(err, os.ErrDeadlineExceeded) && undecided(head) {
 		return 0, err
 	}
+	if marker, _ := matchMarker(head); marker != "" {
+		p.conn.lateFrame()
+	}
 	if _, err := p.conn.consumeHead(head); err != nil {
 		return 0, err
 	}
@@ -413,6 +420,7 @@ func (c *readConn) Upstream() any {
 // info means none.
 type readPacketConn struct {
 	N.PacketConn
+	missingInfo
 	info        ClientInfo
 	destination metadata.Socksaddr
 	readErr     error
@@ -434,6 +442,7 @@ func (c *readPacketConn) ReadPacket(b *buf.Buffer) (destination metadata.Socksad
 		if marker, _ := matchMarker(b.Bytes()); marker == "" {
 			return destination, nil
 		}
+		c.lateFrame()
 		// Keep the caller's front headroom for the next read.
 		b.Resize(start, 0)
 	}
@@ -460,6 +469,7 @@ func (c *readPacketConn) readInfo() (ClientInfo, error) {
 	marker, ack := matchMarker(data)
 	if marker == "" {
 		c.PacketConn = bufio.NewCachedPacketConn(c.PacketConn, buffer, destination)
+		c.reason = MissingNoFrame
 		return ClientInfo{}, nil
 	}
 	var info ClientInfo
@@ -471,6 +481,7 @@ func (c *readPacketConn) readInfo() (ClientInfo, error) {
 			return ClientInfo{}, err
 		}
 	}
+	c.reason = MissingEmpty
 	return info, nil
 }
 

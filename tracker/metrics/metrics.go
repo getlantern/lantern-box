@@ -50,10 +50,11 @@ type metricsManager struct {
 	duration       metric.Int64Histogram
 	sessionGoodput metric.Float64Histogram
 
-	// unidentifiedConns and unidentifiedIO count connections without client
-	// info, and their bytes (see unidentified.go).
-	unidentifiedConns metric.Int64Counter
-	unidentifiedIO    metric.Int64Counter
+	// Counts of connections without client info, their bytes, and those whose
+	// info arrived late (see unidentified.go).
+	unidentifiedConns      metric.Int64Counter
+	unidentifiedIO         metric.Int64Counter
+	unidentifiedLateFrames metric.Int64Counter
 
 	// destinationIO counts bytes by client country and destination country
 	// (see destination.go).
@@ -80,8 +81,9 @@ var metrics = &metricsManager{
 	duration:       &noop.Int64Histogram{},
 	sessionGoodput: &noop.Float64Histogram{},
 
-	unidentifiedConns: &noop.Int64Counter{},
-	unidentifiedIO:    &noop.Int64Counter{},
+	unidentifiedConns:      &noop.Int64Counter{},
+	unidentifiedIO:         &noop.Int64Counter{},
+	unidentifiedLateFrames: &noop.Int64Counter{},
 
 	destinationIO: &noop.Int64Counter{},
 
@@ -149,6 +151,10 @@ func SetupMetricsManager(countryLookup geo.CountryLookup, track string) {
 		metric.WithUnit("bytes"),
 		metric.WithDescription("Bytes of connections relayed without client info, which proxy.io does not count")); err == nil {
 		metrics.unidentifiedIO = c
+	}
+	if c, err := meter.Int64Counter("proxy.unidentified.late_frames",
+		metric.WithDescription("Unidentified connections on which a client-info frame arrived too late to attribute them")); err == nil {
+		metrics.unidentifiedLateFrames = c
 	}
 
 	// proxy.destination.io carries no client identifiers, unlike proxy.io,
