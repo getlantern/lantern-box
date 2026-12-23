@@ -34,10 +34,11 @@ replace github.com/quic-go/quic-go => github.com/getlantern/quic-go-unbounded-fo
 // x/v0.3.0 plus Lantern's fixes on getlantern/outline-sdk's lantern/x-v0.3.0:
 // x builds against quic-go >= v0.53 (quic.EarlyConnection became *quic.Conn,
 // as the quic-go replace above resolves to), disorder finds the TCP socket
-// under the outline outbound's tracked connections (#2), and a strategy
-// probe's connection closes when its test times out (#3). Drop once upstream
-// x releases include them.
-replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.0-lantern.3
+// under the outline outbound's tracked connections (#2), a strategy
+// probe's connection closes when its test times out (#3), and x/smart builds
+// with cgo off (#23), which cross-compiled linux binaries need. Drop once
+// upstream x releases include them.
+replace golang.getoutline.org/sdk/x => github.com/getlantern/outline-sdk/x v0.3.0-lantern.4
 
 // v0.1.1 plus getlantern/outline-sdk#5 and #21: DNS queries end when their
 // context is cancelled, a failed DNS-over-TLS handshake closes its socket, and
