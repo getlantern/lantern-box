@@ -1,0 +1,263 @@
+# Selector recovery simulation
+
+The simulator drives `MutableAutoSelect` through its public API on a fake
+clock. It checks responses and the exit observed by a simulated service.
+No cloud account or deployed proxy is needed. The [acceptance specification](acceptance.md)
+describes the wider test plan and provisional budgets across backends.
+
+## Run from the repository root
+
+| Command | What runs |
+| --- | --- |
+| `go test ./test/recoverysim` | Judge, fixture and comparison tests. The simulation is opt-in. |
+| `make recoverysim-compare BASE=main` | Compare the working tree, including uncommitted edits, with a local Git revision or another checkout. Defaults to seeds 1–10. |
+| `make recoverysim` | Judge the working tree against the absolute budgets. Existing acceptance and landing failures give a nonzero exit. |
+| `make recoverysim-full BASE=main` | Compare all scenarios on seeds 1–80 and landing scenarios on another 160 seeds, 81–240. This overrides seed, set and scenario filters. |
+
+Use `BASE=origin/main` after fetching if the local branch is stale. The runner
+resolves Git revisions locally and extracts the selected commit into a temporary
+directory. A checkout path uses that directory's working files. Both sides
+compile this checkout's simulator files with the target's own Go module,
+including its replacement directives. No second clone or Go workspace is needed.
+The target must expose the public APIs used by these tests. Use trusted
+revisions and checkouts because the runner executes their code.
+
+For example, compare one deadline and one transfer scenario, reproduce the
+candidate with logs, or run the same scenario on another checkout.
+
+```sh
+RECOVERYSIM_SCENARIOS=F11,X03 RECOVERYSIM_SEEDS=7 make recoverysim-compare
+RECOVERYSIM_SCENARIOS=X03 RECOVERYSIM_SEEDS=7 make recoverysim
+RECOVERYSIM_SCENARIOS=X03 RECOVERYSIM_SEEDS=7 ./test/recoverysim/run.sh run ../lantern-box
+```
+
+For a direct Go invocation use `RECOVERYSIM_RUN=1 go test -count=1 -v -timeout=1h -run '^TestRecoverySim$' ./test/recoverysim`.
+A relative output path for direct Go tests resolves from the test package.
+
+## Comparison and CI
+
+A comparison fails if a passing scenario and seed becomes a failure, including
+an experimental trial, even if other trials improve. A harness or integrity
+failure on either side, a failed build, or incomplete or mismatched trial
+records also fails the comparison. Existing ordinary budget misses are
+reported in the per-tree summaries. Standalone runs treat ordinary experimental
+misses as advisory. The absolute budgets still apply to each verdict.
+
+The runner prints the output directory. Each comparison has fresh `base/` and
+`candidate/` results. Read `candidate/comparison.txt` for totals and the full
+list of errors, regressions and gains. Full runs split these directories under
+`all/` and `landing/`. Comparisons omit per-trial logs. Reproduce a failure by
+copying its scenario ID and seed into the filters above.
+
+- Recovery p50, p95 and maximum use measured recovery workloads. Unrecovered
+  trials sort last. Control and churn-only windows stay out of the distribution.
+- Exit totals count changes during measurement and including warmup. Peak is
+  the largest rolling five-minute count. The report also counts matched trials
+  whose exit changes or peak increased.
+- Landing accuracy and sustained accuracy use workloads that landed. Mixed
+  trials count once for pass/fail and include both workloads in route metrics.
+- `different-paths` counts matched trials with a different incumbent or fault
+  set. Check those rows before attributing a timing change to the selector.
+  Timing and churn deltas alone do not fail comparisons.
+
+The Recovery simulation workflow runs the ordinary tests on pull requests.
+It compares five seeds when `./test/recoverysim/run.sh affected <baseline>`
+lists any changed files. The list covers every package the simulator compiles,
+other packages that name the selector or implement its hooks, the module
+files, the Makefile and the workflow. If the selector gains a new hook that
+outbounds implement, add its name to the pattern in `run.sh`.
+
+The simulator uses fixture outbounds, so a clean comparison says nothing about
+changes to real outbounds or to the selector's registration. Test those
+separately.
+
+Run the workflow manually with a baseline revision for full coverage. Download
+the recovery-results artifact to inspect individual trials.
+
+## Filters and output
+
+- `RECOVERYSIM_SEEDS` accepts a single unsigned seed or an inclusive range of up to 10,000 seeds. The default is 1–10.
+- `RECOVERYSIM_SET` selects `all` (default), `tuning` or `heldout`. Each comma-separated prefix in `RECOVERYSIM_SCENARIOS` must match a scenario in that set.
+- `RECOVERYSIM_SPREAD=1` rotates TCP setups across eight service ports.
+- `RECOVERYSIM_OUT` sets the output directory (runner default `build/recoverysim/`). A standalone run writes `summary.txt`, `trials.jsonl` and individual trial logs. Set `RECOVERYSIM_NO_LOGS=1` to skip the individual logs.
+
+## ClientInfo profile
+
+Run `RECOVERYSIM_SCENARIOS=CI- make recoverysim-compare BASE=origin/main`
+to isolate the profile. Full runs include it alongside the original
+scenarios. Compare matching scenario IDs and seeds with and without the
+`CI-` prefix to see how injection affects recovery and exit changes.
+
+The profile installs the real `clientcontext.Injector` on simulated member
+outbounds. The server's `clientcontext.Manager` consumes the frame before
+the simulated service reads the request. User connections carry synthetic
+metadata and probes send `CLIENTINFO2 {}`. Direct fixture checks bypass
+injection so they can verify path health independently.
+
+- Completed TCP handshakes send the frame before the dial returns.
+  Deferred handshakes combine it with the first write. `CI-kick` starts
+  the deferred handshake with an empty write and checks that the caller
+  sees zero bytes written.
+- `CI-write.*` fails the first frame write on the affected path or blocks
+  it until the 500 ms caller deadline. `TestClientInfoCancellation` checks
+  that cancellation and deadline expiry both release the connection.
+- `CI-R08*` covers UDP exchanges and sessions. `CI-udp.metadata-lost`
+  drops the metadata datagram and verifies that the server preserves the
+  first application datagram and its destination.
+- `CI-X03*` and `CI-X04*` include warm and cold connections. Cold trials
+  check the exact freeze point at 16 KiB or 25 downstream segments of
+  1 KiB each. Metadata travels upstream and does not consume these limits.
+  The simulator does not model TLS packetization or a bidirectional packet
+  counter.
+
+## Idle reads and concurrent cancellations
+
+K01–K04 poll a healthy service for 16 KiB replies. A copy loop keeps reading
+after the reply until local close. K01 waits three seconds, K02 waits five
+seconds and K03 closes immediately. K04 shortens the polling interval from
+ten seconds to six while keeping the five-second idle period. Each requires
+zero exit changes over ten minutes.
+
+K10–K12 freeze a persistent transfer after 16 KiB. K10 runs alone. K11 and
+K12 also cancel requests to another host after 50 ms, starting one every
+second or every 200 ms respectively. Those cancellations must not displace
+the foreground transfer's retry.
+
+K20 waits 25 seconds for a plaintext long-poll reply. K30 uploads 4 KiB
+every 250 ms for 30 seconds while waiting for a reply. Both give the
+server one minute to answer and require zero exit changes over ten
+minutes.
+
+K40–K43 poll every 40 or 60 seconds, even after a five-second timeout.
+The fastest two or three paths drop application traffic while their
+probes keep passing. Each ten-minute run allows two missed polls per
+blocked path and applies the churn limits. The caller waits longer than
+the 15-second recovery budget between attempts, so these cases stay out
+of the recovery-time distribution.
+
+## Short deadlines and persistent transfers
+
+F11 and F12 give each request 500 ms. The service stops answering while
+validation continues to work. In F12 validation also stops after two seconds.
+
+X03 freezes after 16 KiB per connection. X04 freezes after 25 simulated
+downstream segments of 1 KiB each. The fixture models stream delivery,
+without observing TLS records or network packets. X05 and X06 slow to
+4 KiB/s after 16 KiB. X05 keeps reading while bytes arrive. X06 reconnects
+after six seconds of slow progress and resumes at the verified offset.
+C06 checks continued service at 16 KiB/s. Warm connections may already
+have crossed the threshold at activation.
+
+X05, X06, C06 and C09 set the `throughput_recovery` option. A selector
+without that option, including the one in this checkout, ignores it. X05 and
+X06 then fail, while C06 and C09 pass without testing throughput recovery.
+
+C07 leaves the option unset and limits each path to 4 KiB/s after the
+initial burst. The caller retries as in X06 and must stay on the same exit
+for ten minutes.
+C08 models a three-second gap between bursts when four downloads share
+a cap. The caller gives up after 2.5 seconds and must keep the same exit.
+C07 and C08 model delivery timing without running the datacap tracker.
+C09 limits both paths to 4 KiB/s. It allows one round trip to another
+exit and requires traffic to stay on the original exit after the first
+30 seconds.
+
+## Known recovery limitations
+
+These limits describe the selector in this checkout. The scenarios named here
+fail on every seed from 1 to 80, so comparisons do not count them as
+regressions. The per-tree summaries list them. Update this section when a
+selector change alters one of them.
+
+- **Frozen transfers.** X01, X03, X04 and K10–K12 never leave the frozen
+  path. Closing the stalled connection counts as a failure, but each
+  reconnect receives data before it freezes again, and that answer ends the
+  failure streak before it reaches the limit of two.
+- **Slow transfers.** X05 and X06 stay on the throttled path because the
+  selector has no throughput rule.
+- **Short caller deadlines.** F04, F11 and F12 give up after 500 ms. A local
+  close before the first reply counts as a failure only after a
+  [two-second wait](../../protocol/group/mutableautoselect_timing.go).
+- **Slow first replies.** Ten seconds without a first reply counts as a
+  failure even if the reply arrives later. K20 and K30 change exits four or
+  five times in ten minutes on healthy paths.
+- **Patient callers.** R06-short.patient waits 20 seconds per attempt while
+  probes pass. The selector changes path only after two failed attempts, well
+  past the 15-second recovery budget.
+
+## Protocol diversity
+
+D01–D10 label paths by outbound type. The fixture models correlated
+failures and timing without implementing the wire protocols. D01 and
+D08 block one protocol for TCP and UDP. D02 freezes that protocol after
+16 KiB and D09 drops application traffic while validation still works.
+D03–D06 cover a single failed server, slow or unavailable alternatives,
+and failures spanning multiple protocols. These recovery cases require
+one change to a fastest working path. D07 requires a stable healthy exit.
+D10 combines a failed probe with freezes on other members of the same
+protocol and uses the ordinary recovery and stability budgets.
+
+V01–V07 count each outbound as a separate exit, including outbounds with
+the same protocol. V01 and V02 isolate a single frozen or silent server.
+V03 and V07 also disrupt the nearest different protocol while probes pass.
+V04 and V05 put a working protocol farther away. V06 drops UDP replies
+on one protocol while TCP validation succeeds. All except V04 and V05
+require one exit change and sustained service on a fastest working path.
+
+## Interpreting results
+
+**Acceptance** covers ordinary scenarios. **L** trials also require exactly
+one change to a fastest working path and uninterrupted best-path service on
+subsequent successful responses. **Z** trials report experimental outcomes.
+Fixture errors and integrity failures fail the run even in experiments.
+The simulator gives each foreground attempt a wire ID and detects repeated
+deliveries within each transport. This fixture does not inject network duplicates.
+These checks cannot establish replay attribution on real networks.
+
+Compare JSON lines by scenario and seed. Check the incumbent and faulted paths
+before comparing recovery times. Ordinary scenarios fault the incumbent, so
+the same seed can disrupt different physical paths. Repeat timing outliers
+because operations due on the same clock tick may run in different orders.
+
+Each row reports the verdict, verification status, fault set, recovery timing,
+attempt failures, release reason and route metrics. A null `recovery_ms` means
+there was no measured restoration, including controls. `landed_best` uses the
+path conditions at first restoration. `best` and `settled_best` refer to the end
+of the observation. Equal delays count as ties. `sustained_best` checks each
+successful response from landing onward. In F05 the top-level verdict covers
+both workloads, with TCP metrics at the top level and UDP under `udp`.
+
+- `member_changes` counts changes of serving path. `exit_changes` counts changes of simulated exit identity, also shown as churn in the summary. `all_exit_changes` includes warmup and earlier phases.
+- `healthy_departures` counts exit changes from paths still considered available by the fixture. This is a proxy for avoidable switches. `return_switches` counts A → B → A transitions.
+- `distinct_exits`, `min_residence_ms` and `peak_changes_5m` include the last successful exit before the measurement window as the initial exit. Residence is clipped to that window.
+- `time_on_best_ms` and `weighted_regret_us` use the last verified path until the next successful response, accounting for scheduled changes in latency and availability. `observed_ms` excludes time without a known available route. Regret is the time-weighted mean excess one-way latency. The summary shows final regret.
+
+## Additional scenarios
+
+| IDs | Workload and judgment |
+| --- | --- |
+| F01–F02 | Fail a predetermined primary or alternate. If another path is serving, require five minutes of uninterrupted service on the same exit. |
+| F03 | Two members share an exit. Fail the incumbent and require recovery without an exit change. |
+| F04, F10 | Use a 500 ms deadline from the start or after the first failed exchange. |
+| F05 | Concurrent TCP and UDP must both recover and remain stable. |
+| F06–F08 | Trigger a network update, a 300 ms pause and wake, or removal and re-addition during an alternate probe. |
+| F09 | Restore the fastest path after stability and allow at most one further switch over five minutes. |
+| N05, N08–N10 | Require zero exit changes during healthy jitter, alternating small advantages, equal delays and a two-hour healthy run. |
+| N07 | Require adaptation to a sustained latency reversal within 15 minutes. |
+| N06, N11 | Drop 5% of setups on all paths or only on the fastest incumbent. |
+
+Noise scenarios allow at most two changes over ten minutes. Set
+`RECOVERYSIM_MAX_CHANGES_5M` to tighten the rolling five-minute limit
+(default two). A value of zero prohibits changes. The full-window limit
+still applies.
+
+## Add a scenario
+
+1. Add a unique ID to `scenarios` in `recoverysim_test.go`. Choose a workload,
+   path pool, fault activation and any special judging rules. Keep the seed
+   independent of the selector implementation.
+2. Ensure the fault actually occurs and the judge can distinguish a fixture
+   problem from failed recovery. Exercise new judge logic in `judge_test.go`
+   and new traffic profiles in `coverage_test.go`.
+3. Run the new ID alone, then compare the same seeds against the baseline.
+   Document any new workload assumptions or limits here.
