@@ -104,11 +104,16 @@ injection so they can verify path health independently.
 - `CI-R08*` covers UDP exchanges and sessions. `CI-udp.metadata-lost`
   drops the metadata datagram and verifies that the server preserves the
   first application datagram and its destination.
-- `CI-X03*` and `CI-X04*` include warm and cold connections. Cold trials
-  check the exact freeze point at 16 KiB or 25 downstream segments of
-  1 KiB each. Metadata travels upstream and does not consume these limits.
+- `CI-X03*` and `CI-X04*` include warm and cold connections. In cold trials
+  a transfer that freezes must do so at exactly 16 KiB or 25 downstream
+  segments of 1 KiB each. The selector may avoid the frozen path, so
+  `TestClientInfoFreeze` checks both limits without it. Metadata travels
+  upstream and does not consume these limits.
   The simulator does not model TLS packetization or a bidirectional packet
   counter.
+- Incorrect framing or attribution is an acceptance failure, since it comes
+  from the real injector or decoder. A metadata fault that never happened,
+  an inexact freeze or a missing probe is a harness failure.
 
 ## Idle reads and concurrent cancellations
 

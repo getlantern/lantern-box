@@ -2659,7 +2659,9 @@ func (tr *trial) observeRecovery() result {
 func (tr *trial) finish(res result, logw io.Writer) result {
 	tr.fixtureWG.Wait()
 	if tr.info != nil {
-		tr.info.check(tr)
+		if reason := tr.info.check(tr); reason != "" && res.verdict != "harness_failure" {
+			res.verdict, res.reason = "acceptance_failure", reason
+		}
 	}
 	if tr.sc.cancelInterval > 0 && tr.measured && tr.lastCancel.Load() <= tr.tFault.UnixNano() {
 		tr.fixtureFailed("no background request canceled after activation")

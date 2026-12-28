@@ -37,6 +37,12 @@ jobs:
             export GIT_CONFIG_VALUE_0=https://github.com/
           fi
           go mod download
+          # Later steps have no credentials, so fetch the baseline's modules now too.
+          commit=$(git rev-parse --verify --end-of-options "$BASE^{commit}")
+          base=$(mktemp -d)
+          git show "$commit:go.mod" > "$base/go.mod"
+          git show "$commit:go.sum" > "$base/go.sum"
+          cd "$base" && go mod download
       - name: Test fixtures, judges and comparison
         run: go test -count=1 ./test/recoverysim
       - name: Compare selector changes

@@ -432,7 +432,7 @@ current retry or replenishment policy.
 
 R12 uses a pool with safe admission capacity. At a saturated pool of live flows,
 the preservation-first retention policy can make admission impossible; test that
-separately rather than assuming the 60-second success assertion is attainable.
+separately rather than assuming the 15-second success assertion is attainable.
 
 ### Explicit limitation and adversarial profiles
 

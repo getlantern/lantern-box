@@ -96,28 +96,36 @@ func installClientInfo(t *testing.T, ctx context.Context, mgr *simManager, paths
 	return info
 }
 
-func (i *infoProfile) check(tr *trial) {
-	if tr.sc.cold {
+// check returns why the injector, server decoder or selector failed the trial,
+// or "". An unrealized fault, an inexact freeze or a missing probe is recorded
+// as a fixture failure instead.
+func (i *infoProfile) check(tr *trial) string {
+	// A selector that keeps off the frozen path leaves frozenAt unset.
+	if got := i.frozenAt.Load(); tr.sc.cold && got != 0 {
 		p := tr.incumbent
 		p.mu.Lock()
 		cutoff := p.freezeAfter + p.freezeSegments*1024
 		p.mu.Unlock()
-		if got := i.frozenAt.Load(); cutoff == 0 || got != int64(cutoff) {
+		if got != int64(cutoff) {
 			tr.fixtureFailed("ClientInfo freeze after %d downstream bytes, expected %d", got, cutoff)
 		}
 	}
-	if !i.probe.Load() {
-		tr.fixtureFailed("no anonymous ClientInfo probe")
+	// A trial that failed before activation needn't have exercised either.
+	if tr.measured {
+		if !i.probe.Load() {
+			tr.fixtureFailed("no anonymous ClientInfo probe")
+		}
+		if (i.mode == infoFail || i.mode == infoBlock || i.mode == infoDropUDP) && !i.fault.Load() {
+			tr.fixtureFailed("ClientInfo fault did not occur")
+		}
 	}
-	if !i.user.Load() {
-		tr.fixtureFailed("no ClientInfo service traffic")
+	switch {
+	case i.invalid.Load():
+		return "incorrect ClientInfo framing or attribution"
+	case tr.measured && !i.user.Load():
+		return "no ClientInfo service traffic"
 	}
-	if i.invalid.Load() {
-		tr.fixtureFailed("incorrect ClientInfo framing or attribution")
-	}
-	if (i.mode == infoFail || i.mode == infoBlock || i.mode == infoDropUDP) && !i.fault.Load() {
-		tr.fixtureFailed("ClientInfo fault did not occur")
-	}
+	return ""
 }
 
 // infoPath keeps injected selector traffic separate from direct fixture checks.
@@ -267,6 +275,88 @@ func (c *infoPacket) WriteTo(b []byte, to net.Addr) (int, error) {
 	}
 	profile.user.Store(true)
 	return c.PacketConn.WriteTo(packet.Bytes(), to)
+}
+
+func TestClientInfoFreeze(t *testing.T) {
+	cutoffs := map[string]int{
+		"CI-X03-persistent.freeze-16k.cold":         16 << 10,
+		"CI-X04-persistent.freeze-25-segments.cold": 25 << 10,
+	}
+	var checked int
+	for _, sc := range scenarios {
+		if !sc.cold || sc.clientInfo == 0 {
+			continue
+		}
+		checked++
+		t.Run(sc.id, func(t *testing.T) {
+			cutoff, ok := cutoffs[sc.id]
+			if !ok {
+				t.Fatal("no expected cutoff")
+			}
+			synctest.Test(t, func(t *testing.T) {
+				path := newSimPath(1, sc.paths[0], 1)
+				sc.activate(sc.work, path, nil)
+				mgr := &simManager{outbounds: map[string]A.Outbound{}}
+				info := installClientInfo(t, t.Context(), mgr, []*simPath{path}, sc.clientInfo)
+				conn, err := mgr.outbounds[path.Tag()].DialContext(t.Context(), "tcp", serviceAddr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if _, err := conn.Write(request('P', 0)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.ReadFull(conn, make([]byte, cutoff)); err != nil {
+					t.Fatal(err)
+				}
+				defer closeAt(conn, time.Now().Add(2*time.Second)).Stop()
+				if n, err := conn.Read(make([]byte, 1)); n != 0 || err == nil {
+					t.Fatalf("got %d bytes and %v past the cutoff", n, err)
+				}
+				if got := info.frozenAt.Load(); got != int64(cutoff) {
+					t.Fatalf("froze after %d bytes, want %d", got, cutoff)
+				}
+			})
+		})
+	}
+	if checked != len(cutoffs) {
+		t.Fatalf("checked %d cold scenarios, want %d", checked, len(cutoffs))
+	}
+}
+
+func TestClientInfoVerdict(t *testing.T) {
+	const pass, acceptance, harness = "pass", "acceptance_failure", "harness_failure"
+	for _, tc := range []struct {
+		name   string
+		change func(tr *trial, info *infoProfile)
+		before string
+		want   string
+	}{
+		{"healthy", func(*trial, *infoProfile) {}, pass, pass},
+		{"frozen path avoided", func(tr *trial, _ *infoProfile) { tr.sc.cold = true }, pass, pass},
+		{"freeze at the cutoff", func(tr *trial, info *infoProfile) { tr.sc.cold = true; info.frozenAt.Store(16 << 10) }, pass, pass},
+		{"early freeze", func(tr *trial, info *infoProfile) { tr.sc.cold = true; info.frozenAt.Store(4 << 10) }, pass, harness},
+		{"incorrect framing", func(_ *trial, info *infoProfile) { info.invalid.Store(true) }, pass, acceptance},
+		{"no metadata decoded", func(_ *trial, info *infoProfile) { info.user.Store(false) }, pass, acceptance},
+		{"no probe", func(_ *trial, info *infoProfile) { info.probe.Store(false) }, pass, harness},
+		{"fault not realized", func(_ *trial, info *infoProfile) { info.mode = infoFail }, pass, harness},
+		{"failed before the fault", func(tr *trial, info *infoProfile) { info.mode = infoFail; tr.measured = false }, acceptance, acceptance},
+		{"harness failure kept", func(_ *trial, info *infoProfile) { info.invalid.Store(true) }, harness, harness},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := testTrial()
+			tr.sc.id = "CI-test"
+			tr.measured = true
+			tr.incumbent.freezeAfter = 16 << 10
+			tr.info = &infoProfile{mode: infoNormal}
+			tr.info.probe.Store(true)
+			tr.info.user.Store(true)
+			tc.change(tr, tr.info)
+			if got := tr.finish(result{verdict: tc.before}, io.Discard); got.verdict != tc.want {
+				t.Fatalf("got %s (%s), want %s", got.verdict, got.reason, tc.want)
+			}
+		})
+	}
 }
 
 func TestClientInfoCancellation(t *testing.T) {
