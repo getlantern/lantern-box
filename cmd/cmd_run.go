@@ -12,6 +12,7 @@ import (
 	"time"
 
 	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -42,6 +43,7 @@ func init() {
 	runCmd.Flags().String("datacap-url", "", "Datacap server URL")
 	runCmd.Flags().String("proxy-info", "", "Path to proxy info INI file")
 	runCmd.Flags().String("memtune-file", "", "JSON file of Go memory settings applied live (default: runtime.json next to the config file)")
+	runCmd.Flags().String("admission-file", "", "JSON file of per-client flow limits and memory overload thresholds applied live (default: admission.json next to the config file)")
 }
 
 var runCmd = &cobra.Command{
@@ -63,7 +65,11 @@ var runCmd = &cobra.Command{
 		if memtuneFile == "" {
 			memtuneFile = filepath.Join(filepath.Dir(path), "runtime.json")
 		}
-		return run(path, datacapURL, memtuneFile)
+		admissionFile, err := cmd.Flags().GetString("admission-file")
+		if err != nil {
+			return fmt.Errorf("get admission-file flag: %w", err)
+		}
+		return run(path, datacapURL, memtuneFile, admissionFilePath(admissionFile, path))
 	},
 }
 
@@ -97,31 +103,19 @@ func clientContextBounds() clientcontext.MatchBounds {
 	}
 }
 
-// create builds and starts a box. closeTrackers must be called after the box
-// is closed.
-func create(configPath string, datacapURL string) (instance *box.Box, cancel context.CancelFunc, closeTrackers func(), debugOptions *option.DebugOptions, err error) {
-	boxCtx, options, err := readConfig(configPath)
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("read config: %w", err)
-	}
-	if options.Experimental != nil {
-		debugOptions = options.Experimental.Debug
-	}
+// trackerRouter is the part of a box's router the trackers are added to.
+type trackerRouter interface {
+	AppendTracker(tracker adapter.ConnectionTracker)
+}
 
-	ctx, cancel := context.WithCancel(boxCtx)
-	instance, err = box.New(box.Options{
-		Context: ctx,
-		Options: options,
-	})
-	if err != nil {
-		cancel()
-		return nil, nil, nil, debugOptions, fmt.Errorf("create service: %w", err)
-	}
-
+// appendTrackers adds the proxy's connection trackers to router, which wraps
+// a routed connection in them in this order. closeTrackers must be called
+// after the box is closed, and after ctx is cancelled.
+func appendTrackers(ctx context.Context, router trackerRouter, datacapURL string, admissionFile *admissionSource) (closeTrackers func(), err error) {
 	clientCtxMgr := clientcontext.NewManager(clientContextBounds(), log.StdLogger())
 	// Register Manager before trackers that call clientcontext.InfoFromConn,
 	// because it wraps the connection they inspect.
-	instance.Router().AppendTracker(clientCtxMgr)
+	router.AppendTracker(clientCtxMgr)
 
 	var closers []func()
 	closeTrackers = func() {
@@ -131,7 +125,7 @@ func create(configPath string, datacapURL string) (instance *box.Box, cancel con
 	}
 	if lbotel.Enabled() {
 		metricsTracker := metrics.NewTracker(ctx)
-		instance.Router().AppendTracker(metricsTracker)
+		router.AppendTracker(metricsTracker)
 		// Adds the bytes its connections counted since its last flush, before
 		// main shuts the meter provider down.
 		closers = append(closers, func() { _ = metricsTracker.Close() })
@@ -151,12 +145,50 @@ func create(configPath string, datacapURL string) (instance *box.Box, cancel con
 			log.StdLogger(),
 		)
 		if err != nil {
-			cancel()
 			closeTrackers()
-			return nil, nil, nil, debugOptions, fmt.Errorf("create datacap tracker: %w", err)
+			return nil, fmt.Errorf("create datacap tracker: %w", err)
 		}
-		instance.Router().AppendTracker(datacapTracker)
+		router.AppendTracker(datacapTracker)
 		closers = append(closers, datacapTracker.Close)
+	}
+	// Last, so its wrapper is the outermost: it is the one the router reports
+	// a flow's destination connection to, and when it ends a flow it closes
+	// through the wrappers of the trackers before it, which then stop their
+	// own waits and record the flow's end.
+	admissionCtl := startAdmission(ctx, admissionFile)
+	router.AppendTracker(admissionCtl.registry)
+	// Its ladder and its file poll stop with ctx, and its registry when it
+	// is closed. It closes before the other trackers, which account for the
+	// flows it is still closing.
+	closers = append([]func(){admissionCtl.Close}, closers...)
+	return closeTrackers, nil
+}
+
+// create builds and starts a box. closeTrackers must be called after the box
+// is closed.
+func create(configPath string, datacapURL string, admissionFile *admissionSource) (instance *box.Box, cancel context.CancelFunc, closeTrackers func(), debugOptions *option.DebugOptions, err error) {
+	boxCtx, options, err := readConfig(configPath)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("read config: %w", err)
+	}
+	if options.Experimental != nil {
+		debugOptions = options.Experimental.Debug
+	}
+
+	ctx, cancel := context.WithCancel(boxCtx)
+	instance, err = box.New(box.Options{
+		Context: ctx,
+		Options: options,
+	})
+	if err != nil {
+		cancel()
+		return nil, nil, nil, debugOptions, fmt.Errorf("create service: %w", err)
+	}
+
+	closeTrackers, err = appendTrackers(ctx, instance.Router(), datacapURL, admissionFile)
+	if err != nil {
+		cancel()
+		return nil, nil, nil, debugOptions, err
 	}
 
 	osSignals := make(chan os.Signal, 1)
@@ -193,7 +225,7 @@ func closeMonitor(ctx context.Context) {
 	log.Fatal("sing-box did not close!")
 }
 
-func run(configPath string, datacapURL string, memtuneFile string) error {
+func run(configPath string, datacapURL string, memtuneFile string, admissionPath string) error {
 	log.Info("build info: version ", version, ", commit ", commit)
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -202,8 +234,11 @@ func run(configPath string, datacapURL string, memtuneFile string) error {
 	tunerCtx, stopTuner := context.WithCancel(context.Background())
 	defer stopTuner()
 	tunerStarted := false
+	// One for every box this process runs: a box started by a reload keeps
+	// the settings in force if the file has become invalid.
+	admissionFile := newAdmissionSource(admissionPath)
 	for {
-		instance, cancel, closeTrackers, debugOptions, err := create(configPath, datacapURL)
+		instance, cancel, closeTrackers, debugOptions, err := create(configPath, datacapURL, admissionFile)
 		// Building the box applied the new config's debug options, even if
 		// it then failed to start.
 		tuner.Resync(debugOptions)
@@ -234,7 +269,11 @@ func run(configPath string, datacapURL string, memtuneFile string) error {
 			err = instance.Close()
 			closed()
 			// After the box has closed its connections, so their last bytes
-			// are reported. Bounded by the tracker's final flush budget.
+			// are reported. Not everything in it has a deadline: the
+			// datacap reporter's final flush has a budget of five seconds
+			// and the flow registry gives its closes five, but the metrics
+			// tracker's last flush takes as long as it takes, and nothing
+			// watches over the whole.
 			closeTrackers()
 			if osSignal != syscall.SIGHUP {
 				if err != nil {

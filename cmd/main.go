@@ -16,7 +16,10 @@ import (
 	"gopkg.in/ini.v1"
 
 	box "github.com/getlantern/lantern-box"
+	"github.com/getlantern/lantern-box/internal/overload"
+	"github.com/getlantern/lantern-box/internal/thp"
 	"github.com/getlantern/lantern-box/otel"
+	"github.com/getlantern/lantern-box/tracker/admission"
 	"github.com/getlantern/lantern-box/tracker/metrics"
 	"github.com/sagernet/sing-box/log"
 	"github.com/spf13/cobra"
@@ -77,6 +80,9 @@ func preRun(cmd *cobra.Command, args []string) {
 	} else {
 		log.Info("no proxy-info path provided, skipping attribute addition")
 	}
+
+	admission.SetTrack(track)
+	overload.SetTrack(track)
 
 	meterShutdown, err := otel.InitGlobalMeterProvider(attrs...)
 	if err != nil {
@@ -179,6 +185,11 @@ func shutdownOtel() {
 }
 
 func main() {
+	// Before anything allocates much: memory already backed by huge pages
+	// stays that way.
+	if err := thp.Disable(); err != nil {
+		log.Warn("could not turn transparent huge pages off; memory released after a burst may not return to the host: ", err)
+	}
 	defer shutdownOtel()
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
