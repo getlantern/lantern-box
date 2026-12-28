@@ -1,0 +1,10 @@
+cache 300000000
+rss 1
+inactive_file 5
+hierarchical_memory_limit 1073741824
+total_cache 300000000
+total_rss 380000000
+total_inactive_anon 0
+total_active_anon 380000000
+total_inactive_file 250000000
+total_active_file 50000000

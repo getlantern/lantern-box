@@ -1,0 +1,5 @@
+anon 900000000
+file 60000000
+sock 30000000
+inactive_file 20000000
+active_file 40000000

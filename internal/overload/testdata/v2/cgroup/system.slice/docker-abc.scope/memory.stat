@@ -1,0 +1,14 @@
+anon 300000000
+file 150000000
+kernel 30000000
+kernel_stack 1048576
+pagetables 2097152
+sock 50000000
+shmem 0
+file_mapped 20000000
+inactive_anon 0
+active_anon 300000000
+inactive_file 100000000
+active_file 50000000
+unevictable 0
+slab 9000000
