@@ -38,6 +38,9 @@ type PacketConn struct {
 
 	// Throttling
 	throttler *Throttler
+	// throttleWait is told of the throttle waits of writes: see
+	// ObserveThrottle.
+	throttleWait func(waiting bool)
 
 	// pending holds the rest of a batch read while throttled, handed out a
 	// packet at a time. A packet handed out belongs to the copy loop.
@@ -121,7 +124,7 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 
 		// Apply throttling before write (token bucket wait)
 		if c.throttler.IsEnabled() {
-			if waitErr := c.throttler.WaitWrite(c.ctx, packetSize); waitErr != nil {
+			if waitErr := waitWrite(c.ctx, c.throttler, packetSize, c.throttleWait); waitErr != nil {
 				buffer.Release() // WritePacket owns it
 				return waitErr
 			}
@@ -129,6 +132,13 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 	}
 
 	return c.PacketConn.WritePacket(buffer, destination)
+}
+
+// ObserveThrottle is Conn.ObserveThrottle for a packet connection, whose
+// packets wait on the throttle before they are written, one by one in a
+// batch too.
+func (c *PacketConn) ObserveThrottle(observer func(waiting bool)) {
+	c.throttleWait = observer
 }
 
 // CreatePacketBatchWriter passes batch writes through to the connection

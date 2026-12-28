@@ -43,6 +43,9 @@ type Conn struct {
 
 	// Throttling
 	throttler *Throttler
+	// throttleWait is told of the throttle waits of writes: see
+	// ObserveThrottle.
+	throttleWait func(waiting bool)
 }
 
 // ConnConfig holds configuration for creating a datacap-tracked connection.
@@ -133,7 +136,7 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 
 		// Apply throttling after write (token bucket wait)
 		if c.throttler.IsEnabled() {
-			if waitErr := c.throttler.WaitWrite(c.ctx, n); waitErr != nil {
+			if waitErr := waitWrite(c.ctx, c.throttler, n, c.throttleWait); waitErr != nil {
 				// Context cancelled, but we already wrote the data
 				// Return the bytes written and the error
 				return n, waitErr
@@ -141,6 +144,26 @@ func (c *Conn) Write(b []byte) (n int, err error) {
 		}
 	}
 	return
+}
+
+// ObserveThrottle has observer called with true when a write to the
+// connection begins to wait on its device's throttle, and with false when
+// that wait is over. A wrapper above that times the connection's writes, to
+// tell a client that has stopped reading, learns from it which part of a
+// write's time was the throttle's. It must be called before the connection
+// is written to, and observer must not block.
+func (c *Conn) ObserveThrottle(observer func(waiting bool)) {
+	c.throttleWait = observer
+}
+
+// waitWrite waits for the throttle to let n bytes be written, telling
+// observer, if there is one, when the wait begins and when it is over.
+func waitWrite(ctx context.Context, throttler *Throttler, n int, observer func(waiting bool)) error {
+	if observer != nil {
+		observer(true)
+		defer observer(false)
+	}
+	return throttler.WaitWrite(ctx, n)
 }
 
 // countIfBidirectional counts the connection once it has both read and
