@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/getlantern/glamour"
+	C "github.com/sagernet/sing-box/constant"
 	sbOption "github.com/sagernet/sing-box/option"
 
 	"github.com/getlantern/lantern-box/constant"
@@ -155,10 +156,23 @@ func CheckShaping(options option.Hysteria2XOutboundOptions) error {
 }
 
 // CheckOptions validates the shaping of every hysteria2x outbound in
-// options and returns the first that fails. A box still starts with a bad
-// one, with that outbound disabled; a config check uses this to refuse it
-// instead.
+// options, and the QUIC limits of every hysteria2 inbound, which is
+// hysteria2x's server, and returns the first that fails. A box still starts
+// with a bad one, with that outbound disabled or that limit unchecked; a
+// config check uses this to refuse it instead.
 func CheckOptions(options sbOption.Options) error {
+	for _, in := range options.Inbounds {
+		if in.Type != C.TypeHysteria2 {
+			continue
+		}
+		o, ok := in.Options.(*sbOption.Hysteria2InboundOptions)
+		if !ok {
+			continue
+		}
+		if err := checkInboundLimits(o); err != nil {
+			return fmt.Errorf("inbound %s: %w", in.Tag, err)
+		}
+	}
 	for _, ob := range options.Outbounds {
 		if ob.Type != constant.TypeHysteria2X {
 			continue
