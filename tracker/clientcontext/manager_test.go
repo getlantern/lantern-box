@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,15 +38,18 @@ type scriptedRead struct {
 }
 
 // scriptedConn returns scripted reads in order, then io.EOF, and records
-// writes. It ignores deadlines, so tests can place a read timeout exactly.
+// writes and the size of the buffer each read was given. It ignores
+// deadlines, so tests can place a read timeout exactly.
 type scriptedConn struct {
 	net.Conn
 	reads    []scriptedRead
+	offered  []int
 	written  bytes.Buffer
 	writeErr error
 }
 
 func (c *scriptedConn) Read(p []byte) (int, error) {
+	c.offered = append(c.offered, len(p))
 	if len(c.reads) == 0 {
 		return 0, io.EOF
 	}
@@ -772,4 +776,37 @@ func TestSetReadDeadlineExtendsSetDeadline(t *testing.T) {
 	_, err := io.ReadFull(c, b)
 	require.NoError(t, err)
 	assert.Equal(t, "ab", string(b))
+}
+
+// Relayed by sing's copy loop, which reads the connection through the waiter
+// CreateReadWaiter returns, the frame is still stripped and what follows it,
+// the part read along with the frame included, reaches the destination
+// unaltered. While the stream is quiet the connection beneath is read into a
+// smaller buffer than the loop's own.
+func TestRelayDeliversStreamAfterFrame(t *testing.T) {
+	payload := strings.Repeat(testRequest, 500)
+	conn, scripted := newScriptedReadConn(
+		scriptedRead{data: clientInfoPrefix + testInfoJSON + payload[:10]},
+		scriptedRead{data: payload[10:20]},
+		scriptedRead{data: payload[20:]},
+	)
+	info, err := conn.readInfo()
+	require.NoError(t, err)
+	assert.Equal(t, testInfo, info)
+	_, found := bufio.CreateReadWaiter(bufio.NewExtendedReader(conn))
+	require.True(t, found, "the copy loop finds no read waiter on the connection")
+	scripted.offered = nil
+
+	var relayed bytes.Buffer
+	n, err := bufio.Copy(&relayed, conn)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(payload)), n)
+	assert.Equal(t, payload, relayed.String())
+
+	// The relay's first read returns the bytes read along with the frame, so
+	// the first to reach the connection beneath follows a small read. The
+	// last follows the large rest of the payload.
+	offered := scripted.offered
+	require.GreaterOrEqual(t, len(offered), 2)
+	assert.Less(t, offered[0], offered[len(offered)-1], "a quiet stream was read into a full-size buffer: %v", offered)
 }

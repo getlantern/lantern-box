@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/log"
+	N "github.com/sagernet/sing/common/network"
 
+	"github.com/getlantern/lantern-box/internal/readwait"
 	"github.com/getlantern/lantern-box/tracker/clientcontext"
 )
 
@@ -107,6 +109,13 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		}
 	}
 	return
+}
+
+// CreateReadWaiter has sing's relay loop read the connection through a
+// readwait.Waiter, so an idle connection holds a small buffer rather than
+// one of the loop's.
+func (c *Conn) CreateReadWaiter() (N.ReadWaiter, bool) {
+	return readwait.New(c), true
 }
 
 // Write tracks bytes sent and applies throttling if enabled.

@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"github.com/getlantern/geo"
 	semconv "github.com/getlantern/semconv"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -781,4 +783,49 @@ func TestDownloadWindowSpansOutOfOrderWrites(t *testing.T) {
 	storeMax(&last, 5)
 	assert.Equal(t, int64(1), first.Load(), "the window opens at the earliest start")
 	assert.Equal(t, int64(5), last.Load(), "and closes at the latest return")
+}
+
+// readSizeConn notes the size of the buffer each Read is given.
+type readSizeConn struct {
+	net.Conn
+	offered []int
+}
+
+func (c *readSizeConn) Read(b []byte) (int, error) {
+	c.offered = append(c.offered, len(b))
+	return c.Conn.Read(b)
+}
+
+// Relayed by sing's copy loop, which reads the connection through the waiter
+// CreateReadWaiter returns, every byte is still counted as received. Once the
+// stream is quiet the connection beneath is read into a smaller buffer than
+// the loop's own.
+func TestRelayCountsReceivedBytes(t *testing.T) {
+	reader := newAggregateReader(t)
+	tracker := NewTracker(context.Background())
+	defer func() { _ = tracker.Close() }()
+
+	opening, payload := []byte("ping"), bytes.Repeat([]byte("0123456789"), 10_000)
+	client, server := net.Pipe()
+	go func() {
+		_, _ = client.Write(opening)
+		_, _ = client.Write(payload)
+		_ = client.Close()
+	}()
+	under := &readSizeConn{Conn: server}
+	conn := tracker.RoutedConnection(context.Background(), infoConn{Conn: under, info: testInfo}, adapter.InboundContext{}, nil, nil)
+	_, found := bufio.CreateReadWaiter(bufio.NewExtendedReader(conn))
+	require.True(t, found, "the copy loop finds no read waiter on the connection")
+
+	var relayed bytes.Buffer
+	_, err := bufio.Copy(&relayed, conn)
+	require.NoError(t, err)
+	want := append(opening, payload...)
+	require.Equal(t, want, relayed.Bytes())
+	assert.Equal(t, int64(len(want)), conn.(*Conn).rxBytes.Load())
+	require.GreaterOrEqual(t, len(under.offered), 2)
+	assert.Less(t, under.offered[1], under.offered[0], "the read after a small opening was given a full-size buffer: %v", under.offered)
+
+	require.NoError(t, conn.Close())
+	assert.Equal(t, int64(len(want)), sumByDirection(collectAgg(t, reader), "proxy.io")["receive"])
 }

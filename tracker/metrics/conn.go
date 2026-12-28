@@ -4,6 +4,10 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	N "github.com/sagernet/sing/common/network"
+
+	"github.com/getlantern/lantern-box/internal/readwait"
 )
 
 // Conn wraps a net.Conn and tracks metrics such as bytes sent and received.
@@ -42,6 +46,13 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		c.tracker.TrackIO(rx, n, c.attrs)
 	}
 	return
+}
+
+// CreateReadWaiter has sing's relay loop read the connection through a
+// readwait.Waiter, so an idle connection holds a small buffer rather than
+// one of the loop's.
+func (c *Conn) CreateReadWaiter() (N.ReadWaiter, bool) {
+	return readwait.New(c), true
 }
 
 // Write overrides net.Conn's Write method to track sent bytes.

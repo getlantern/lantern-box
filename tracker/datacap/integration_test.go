@@ -1,6 +1,7 @@
 package datacap
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -1252,4 +1254,50 @@ func TestSharedThrottler_MultipleConnections(t *testing.T) {
 	// they would all complete in ~0.5s. Shared throttling means total = 2.5s.
 	assert.Greater(t, duration.Seconds(), 1.5,
 		"If duration < 1.5s, throttlers are NOT shared (BUG!)")
+}
+
+// readSizeConn notes the size of the buffer each Read is given.
+type readSizeConn struct {
+	net.Conn
+	offered []int
+}
+
+func (c *readSizeConn) Read(b []byte) (int, error) {
+	c.offered = append(c.offered, len(b))
+	return c.Conn.Read(b)
+}
+
+// Relayed by sing's copy loop, which reads the connection through the waiter
+// CreateReadWaiter returns, every byte is still counted toward the device's
+// usage. Once the stream is quiet the connection beneath is read into a
+// smaller buffer than the loop's own.
+func TestRelayCountsUsage(t *testing.T) {
+	opening, payload := []byte("ping"), bytes.Repeat([]byte("0123456789"), 10_000)
+	client, server := net.Pipe()
+	go func() {
+		_, _ = client.Write(opening)
+		_, _ = client.Write(payload)
+		_ = client.Close()
+	}()
+	under := &readSizeConn{Conn: server}
+	reporter := NewReporter(nil, noopLogger, time.Hour)
+	defer reporter.Close()
+	conn := NewConn(ConnConfig{
+		Conn:       under,
+		Logger:     noopLogger,
+		ClientInfo: clientcontext.ClientInfo{DeviceID: "test-device"},
+		Reporter:   reporter,
+	})
+	defer conn.Close()
+	_, found := bufio.CreateReadWaiter(bufio.NewExtendedReader(conn))
+	require.True(t, found, "the copy loop finds no read waiter on the connection")
+
+	var relayed bytes.Buffer
+	_, err := bufio.Copy(&relayed, conn)
+	require.NoError(t, err)
+	want := append(opening, payload...)
+	require.Equal(t, want, relayed.Bytes())
+	assert.Equal(t, int64(len(want)), conn.GetBytesConsumed())
+	require.GreaterOrEqual(t, len(under.offered), 2)
+	assert.Less(t, under.offered[1], under.offered[0], "the read after a small opening was given a full-size buffer: %v", under.offered)
 }

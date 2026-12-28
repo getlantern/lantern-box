@@ -23,6 +23,8 @@ import (
 	"github.com/sagernet/sing/common/bufio/deadline"
 	"github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
+	"github.com/getlantern/lantern-box/internal/readwait"
 )
 
 // MatchBounds specifies inbound and outbound matching rules.
@@ -217,6 +219,13 @@ func (c *readConn) Read(b []byte) (n int, err error) {
 		return 0, c.readErr
 	}
 	return c.reader.Read(b)
+}
+
+// CreateReadWaiter has sing's relay loop read the connection through a
+// readwait.Waiter, so an idle connection holds a small buffer rather than
+// one of the loop's.
+func (c *readConn) CreateReadWaiter() (N.ReadWaiter, bool) {
+	return readwait.New(c), true
 }
 
 func (c *readConn) ClientInfo() (ClientInfo, bool) {
