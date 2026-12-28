@@ -201,16 +201,25 @@ func (c *infoConn) Write(b []byte) (int, error) {
 	return c.simConn.Write(b)
 }
 
-func (i *infoProfile) decodeTCP(c *simConn) net.Conn {
-	conn := i.server.RoutedConnection(context.Background(), c.server, A.InboundContext{Inbound: "proxy"}, nil, c.path)
-	if got, ok := clientcontext.InfoFromConn(conn); ok {
-		if c.probe || got != simulatedInfo {
-			i.invalid.Store(true)
-		} else {
-			i.user.Store(true)
-		}
+// decodeTCP returns c's server side past any metadata, and whether it carried
+// client info.
+func (i *infoProfile) decodeTCP(c *simConn) (conn net.Conn, attributed bool) {
+	conn = i.server.RoutedConnection(context.Background(), c.server, A.InboundContext{Inbound: "proxy"}, nil, c.path)
+	got, attributed := clientcontext.InfoFromConn(conn)
+	if attributed && (c.probe || got != simulatedInfo) {
+		i.invalid.Store(true)
 	}
-	return conn
+	return conn, attributed
+}
+
+// noteRequest records a complete service request and whether it arrived with
+// client info, as every one must.
+func (i *infoProfile) noteRequest(attributed bool) {
+	if attributed {
+		i.user.Store(true)
+	} else {
+		i.invalid.Store(true)
+	}
 }
 
 // packetInput supplies one datagram synchronously to the server's packet reader.
@@ -322,6 +331,37 @@ func TestClientInfoFreeze(t *testing.T) {
 	if checked != len(cutoffs) {
 		t.Fatalf("checked %d cold scenarios, want %d", checked, len(cutoffs))
 	}
+}
+
+func TestClientInfoEveryRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := newSimPath(1, pair(true)[0], 1)
+		mgr := &simManager{outbounds: map[string]A.Outbound{}}
+		info := installClientInfo(t, t.Context(), mgr, []*simPath{path}, infoNormal)
+		exchange := func() {
+			conn, err := mgr.outbounds[path.Tag()].DialContext(t.Context(), "tcp", serviceAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := conn.Write(request('S', 1)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(conn, make([]byte, shortSize)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exchange()
+		if !info.user.Load() || info.invalid.Load() {
+			t.Fatal("attributed request not accepted")
+		}
+		// A server matching no inbound leaves requests unattributed.
+		info.server = clientcontext.NewManager(clientcontext.MatchBounds{}, log.NewNOPFactory().NewLogger("unmatched"))
+		exchange()
+		if !info.invalid.Load() {
+			t.Fatal("unattributed request accepted after an attributed one")
+		}
+	})
 }
 
 func TestClientInfoVerdict(t *testing.T) {

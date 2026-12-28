@@ -139,6 +139,46 @@ func TestJudgeReplay(t *testing.T) {
 	}
 }
 
+func TestJudgeSessionReply(t *testing.T) {
+	reply := func(id uint64) simDatagram { return simDatagram{frame(datagramSize, id, 2), serviceUDPAddr} }
+	corrupt := reply(2)
+	corrupt.b[20]++
+	corruptLate := reply(1)
+	corruptLate.b[20]++
+	for _, tc := range []struct {
+		name    string
+		replies []simDatagram
+		want    string // error prefix; "" for the reply's egress
+	}{
+		{"reply", []simDatagram{reply(2)}, ""},
+		{"late reply first", []simDatagram{reply(1), reply(2)}, ""},
+		{"only a late reply", []simDatagram{reply(1)}, "read: caller deadline"},
+		{"unissued ID first", []simDatagram{reply(3), reply(2)}, "integrity"},
+		{"ID zero", []simDatagram{reply(0)}, "integrity"},
+		{"corrupt", []simDatagram{corrupt}, "integrity"},
+		{"corrupt late reply", []simDatagram{corruptLate, reply(2)}, "integrity"},
+		{"wrong source", []simDatagram{{reply(2).b, silentUDPAddr}, reply(2)}, "integrity"},
+		{"short", []simDatagram{{reply(2).b[:50], serviceUDPAddr}}, "integrity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				replies := make(chan simDatagram, len(tc.replies))
+				for _, d := range tc.replies {
+					replies <- d
+				}
+				egress, err := awaitReply(replies, nil, 2, time.Now().Add(udpTimeout))
+				if tc.want == "" {
+					if err != nil || egress != 2 {
+						t.Fatalf("got egress %d, %v", egress, err)
+					}
+				} else if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+					t.Fatalf("got %v, want %s", err, tc.want)
+				}
+			})
+		})
+	}
+}
+
 func TestJudgeExitMetrics(t *testing.T) {
 	tr := testTrial()
 	tr.faulted = nil

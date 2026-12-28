@@ -549,15 +549,18 @@ func (p *simPath) serve(c *simConn, info *infoProfile) {
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		server := c.server
+		server, attributed := c.server, false
 		if info != nil {
-			server = info.decodeTCP(c)
+			server, attributed = info.decodeTCP(c)
 		}
 		r := bufio.NewReader(server)
 		if c.service {
 			req := make([]byte, requestSize)
 			if _, err := io.ReadFull(r, req); err != nil {
 				return
+			}
+			if info != nil {
+				info.noteRequest(attributed)
 			}
 			if req[0] == 'U' {
 				if _, err := io.CopyN(io.Discard, r, uploadChunks*chunkSize); err != nil {
@@ -1422,7 +1425,7 @@ func runUDP(g A.Outbound, j *journal, stop <-chan struct{}, pacing time.Duration
 func runUDPSession(g A.Outbound, j *journal, stop <-chan struct{}, pacing time.Duration, paused *atomic.Bool) {
 	var (
 		pc      net.PacketConn
-		replies chan []byte
+		replies chan simDatagram
 		dead    chan struct{}
 	)
 	defer func() {
@@ -1458,8 +1461,8 @@ func runUDPSession(g A.Outbound, j *journal, stop <-chan struct{}, pacing time.D
 					time.Sleep(retryDelay)
 					continue
 				}
-				pc, replies, dead = conn, make(chan []byte, 8), make(chan struct{})
-				go func(conn net.PacketConn, replies chan<- []byte, dead chan<- struct{}) {
+				pc, replies, dead = conn, make(chan simDatagram, 8), make(chan struct{})
+				go func(conn net.PacketConn, replies chan<- simDatagram, dead chan<- struct{}) {
 					defer close(dead)
 					for {
 						b := make([]byte, datagramSize+16)
@@ -1467,11 +1470,8 @@ func runUDPSession(g A.Outbound, j *journal, stop <-chan struct{}, pacing time.D
 						if err != nil {
 							return
 						}
-						if !fromService(from) {
-							continue
-						}
 						select {
-						case replies <- b[:n]:
+						case replies <- simDatagram{b[:n], from}:
 						default:
 						}
 					}
@@ -1511,22 +1511,27 @@ func runUDPSession(g A.Outbound, j *journal, stop <-chan struct{}, pacing time.D
 }
 
 // awaitReply waits until deadline for the reply to id, skipping late replies
-// to earlier exchanges.
-func awaitReply(replies <-chan []byte, dead <-chan struct{}, id uint64, deadline time.Time) (byte, error) {
+// to earlier exchanges. IDs are issued in order from 1, so a reply to any other
+// ID is an integrity failure.
+func awaitReply(replies <-chan simDatagram, dead <-chan struct{}, id uint64, deadline time.Time) (byte, error) {
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for {
 		select {
-		case b := <-replies:
-			if len(b) != datagramSize {
-				return 0, fmt.Errorf("integrity: datagram length %d", len(b))
+		case d := <-replies:
+			if len(d.b) != datagramSize || !fromService(d.from) {
+				return 0, fmt.Errorf("integrity: %d-byte datagram from %v", len(d.b), d.from)
 			}
-			if binary.BigEndian.Uint64(b) != id {
-				continue
-			}
-			egress, ok := verify(b, id)
+			got := binary.BigEndian.Uint64(d.b)
+			egress, ok := verify(d.b, got)
 			if !ok {
-				return 0, fmt.Errorf("integrity")
+				return 0, fmt.Errorf("integrity: corrupt reply to %d", got)
+			}
+			if got == 0 || got > id {
+				return 0, fmt.Errorf("integrity: reply to %d while awaiting %d", got, id)
+			}
+			if got < id {
+				continue
 			}
 			return egress, nil
 		case <-timer.C:
