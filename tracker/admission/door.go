@@ -36,12 +36,16 @@ func (s doorState) String() string {
 // closed stays closed.
 type thresholds struct{ reopen, closeAt, stop float64 }
 
+const never = 2
+
 var (
 	// Clients on the proxy use more after the door closes; what is above
 	// closeAt is theirs.
 	ownThresholds = thresholds{0.62, 0.70, 0.90}
-	// Of a host that runs the proxy in a container, next to others.
-	hostThresholds = thresholds{0.80, 0.85, 0.93}
+	// Of a host that runs the proxy in a container, next to others. It never
+	// closes the door to the clients on the proxy: the memory is mostly other
+	// proxies', and all of them would turn their clients away at once.
+	hostThresholds = thresholds{0.80, 0.85, never}
 )
 
 const (
@@ -54,6 +58,10 @@ const (
 	// maxFailures is after how many failed readings in a row the door opens:
 	// a proxy that cannot tell how full it is must not stay shut.
 	maxFailures = 30
+	// returnWindow is how long after its start a proxy lets everyone in while
+	// only its host is full. It does not know yet who was on it before it was
+	// restarted. It reports itself closed, so nobody new is sent to it.
+	returnWindow = 10 * time.Minute
 )
 
 func (th thresholds) next(cur doorState, used float64) doorState {
@@ -72,6 +80,15 @@ type memory struct{ own, host float64 }
 
 func (m memory) next(cur doorState) doorState {
 	return max(ownThresholds.next(cur, m.own), hostThresholds.next(cur, m.host))
+}
+
+// admitBy is the state to admit flows by when the door's is state and the
+// proxy has been up for age.
+func (m memory) admitBy(state doorState, age time.Duration) doorState {
+	if age < returnWindow && m.own < ownThresholds.closeAt {
+		return open
+	}
+	return state
 }
 
 // readMemory reads the host's memory from proc and the container's from
@@ -130,7 +147,7 @@ func (t *Tracker) watch(ctx context.Context) {
 	state, err1 := meter.Int64ObservableGauge("proxy.door.state", metric.WithDescription("Who may open new flows: 0 everyone, 1 the clients on the proxy, 2 nobody"))
 	used, err2 := meter.Float64ObservableGauge("proxy.door.memory", metric.WithDescription("Used share of the memory the proxy can run out of"))
 	reg, err3 := meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
-		o.ObserveInt64(state, int64(t.door.Load()))
+		o.ObserveInt64(state, int64(t.reported.Load()))
 		o.ObserveFloat64(used, math.Float64frombits(share.Load()))
 		return nil
 	}, state, used)
@@ -144,6 +161,7 @@ func (t *Tracker) watch(ctx context.Context) {
 		read:    func() (memory, error) { return readMemory("/proc", "/sys/fs/cgroup") },
 		release: debug.FreeOSMemory,
 	}
+	started := time.Now()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for n := 1; ; n++ {
@@ -151,13 +169,14 @@ func (t *Tracker) watch(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			on, was := t.enabled(), doorState(t.door.Load())
+			on, was := t.enabled(), doorState(t.reported.Load())
 			m, next, err := k.step(was, now)
 			if !on {
 				next = open
 			}
 			t.enforce.Store(on)
-			t.door.Store(int32(next))
+			t.reported.Store(int32(next))
+			t.door.Store(int32(m.admitBy(next, now.Sub(started))))
 			share.Store(math.Float64bits(m.own))
 			if next != was {
 				t.log.Warn(fmt.Sprintf("door: %s -> %s, memory=%.3f host=%.3f err=%v", was, next, m.own, m.host, err))

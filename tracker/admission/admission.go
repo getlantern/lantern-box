@@ -28,8 +28,10 @@ const (
 	// maxFlowsPerDevice is how many flows one device may have open.
 	maxFlowsPerDevice = 512
 	// stayFor is how long a client still counts as on the proxy after its
-	// last flow closed, so that one that reconnects gets in.
-	stayFor = 30 * time.Minute
+	// last flow closed, so that one that reconnects gets in. lantern-cloud
+	// goes on giving a device its proxy for up to an hour after it was last
+	// seen (bandit.FullRouteStay); it must not be refused there meanwhile.
+	stayFor = time.Hour
 )
 
 // client is a device or a source address with a flow open, or one closed
@@ -48,8 +50,9 @@ type Tracker struct {
 	log      log.ContextLogger
 	refusals metric.Int64Counter
 
-	enforce atomic.Bool  // enabled, as of the last sample
-	door    atomic.Int32 // a doorState
+	enforce  atomic.Bool  // enabled, as of the last sample
+	door     atomic.Int32 // the doorState flows are admitted by
+	reported atomic.Int32 // the doorState lantern-cloud is told
 
 	mu      sync.Mutex
 	clients map[string]*client

@@ -135,10 +135,18 @@ func TestDoorStates(t *testing.T) {
 		{closedToAll, memory{own: 0.10}, open},
 		{open, memory{own: 0.10, host: 0.85}, closedToNew},
 		{closedToNew, memory{own: 0.10, host: 0.81}, closedToNew},
-		{open, memory{own: 0.10, host: 0.93}, closedToAll},
+		{open, memory{own: 0.10, host: 0.99}, closedToNew},
 	} {
 		assert.Equal(t, tt.want, tt.m.next(tt.cur), "%v at %+v", tt.cur, tt.m)
 	}
+}
+
+func TestRestartedProxyLetsItsClientsBackIn(t *testing.T) {
+	fullHost := memory{own: 0.05, host: 0.96}
+	assert.Equal(t, open, fullHost.admitBy(closedToNew, time.Minute))
+	assert.Equal(t, closedToNew, fullHost.admitBy(closedToNew, returnWindow))
+	fullItself := memory{own: 0.75, host: 0.96}
+	assert.Equal(t, closedToNew, fullItself.admitBy(closedToNew, time.Minute))
 }
 
 func TestKeeper(t *testing.T) {
