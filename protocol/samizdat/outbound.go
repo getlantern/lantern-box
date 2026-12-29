@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -53,6 +54,26 @@ func (d *samizdatDialer) DialContext(ctx context.Context, network string, destin
 
 func (d *samizdatDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return nil, os.ErrInvalid
+}
+
+// lowMemoryReceiveBufferPerConn is the receive window of each samizdat
+// connection in low-memory builds. A burst of new tunnels can fill a
+// connection's window before anything reads them, and the iOS network
+// extension is killed at its memory cap. It limits one connection's downloads
+// to 4 MiB per round trip, about 110 Mbit/s at 300 ms. It must hold several
+// per-tunnel windows: a tunnel whose reader stops keeps its window full, and
+// with samizdat's default 512 KiB per tunnel, 8 of them leave every other
+// tunnel on the connection only HTTP/2's initial 64 KiB. Per-tunnel windows
+// keep that default, which sets a single download's speed on long paths.
+const lowMemoryReceiveBufferPerConn = 4 << 20
+
+// maxReceiveBufferPerConn returns the connection receive window for
+// samizdat.ClientConfig, where 0 selects samizdat's default.
+func maxReceiveBufferPerConn() int {
+	if common.LowMemory {
+		return lowMemoryReceiveBufferPerConn
+	}
+	return 0
 }
 
 // NewOutbound creates a new Samizdat outbound adapter.
@@ -113,20 +134,21 @@ func NewOutbound(
 	}
 
 	config := samizdat.ClientConfig{
-		ServerAddr:           serverAddr,
-		ServerName:           options.ServerName,
-		PublicKey:            pubKey,
-		ShortID:              shortID,
-		Fingerprint:          options.Fingerprint,
-		TCPFragmentation:     !options.DisableTCPFragmentation,
-		RecordFragmentation:  !options.DisableRecordFragmentation,
-		DisableShaping:       options.DisableShaping,
-		LegacyAuth:           options.LegacyAuth,
-		ServerCertSPKISHA256: certPin,
-		MaxStreamsPerConn:    options.MaxStreamsPerConn,
-		IdleTimeout:          idleTimeout,
-		ConnectTimeout:       connectTimeout,
-		Logger:               slog.New(L.NewLogHandler(logger)),
+		ServerAddr:              serverAddr,
+		ServerName:              options.ServerName,
+		PublicKey:               pubKey,
+		ShortID:                 shortID,
+		Fingerprint:             options.Fingerprint,
+		TCPFragmentation:        !options.DisableTCPFragmentation,
+		RecordFragmentation:     !options.DisableRecordFragmentation,
+		DisableShaping:          options.DisableShaping,
+		LegacyAuth:              options.LegacyAuth,
+		ServerCertSPKISHA256:    certPin,
+		MaxStreamsPerConn:       options.MaxStreamsPerConn,
+		MaxReceiveBufferPerConn: maxReceiveBufferPerConn(),
+		IdleTimeout:             idleTimeout,
+		ConnectTimeout:          connectTimeout,
+		Logger:                  slog.New(L.NewLogHandler(logger)),
 		Dialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 			return outboundDialer.DialContext(ctx, network, M.ParseSocksaddr(address))
 		},
