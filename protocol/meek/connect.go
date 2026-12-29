@@ -155,7 +155,7 @@ func (c *connectConn) advance() error {
 	}
 	// Request: VER, CMD, RSV, ATYP, address, 2-byte port. A domain address
 	// starts with its length byte.
-	if len(c.handshake) < 5 {
+	if len(c.handshake) < 4 {
 		return nil
 	}
 	var n int
@@ -165,6 +165,9 @@ func (c *connectConn) advance() error {
 	case socksAddrIPv6:
 		n = 4 + 16 + 2
 	case socksAddrDomain:
+		if len(c.handshake) < 5 {
+			return nil
+		}
 		n = 4 + 1 + int(c.handshake[4]) + 2
 	default:
 		c.refuse(socks5.ReplyCodeAddressTypeUnsupported)

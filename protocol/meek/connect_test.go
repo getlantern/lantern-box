@@ -206,7 +206,8 @@ func TestConnectConn_RejectsBytesBeforeConnected(t *testing.T) {
 
 func TestConnectConn_RefusesHandshakeWithoutDialing(t *testing.T) {
 	udpAssociate := socksRequest(t, socks5.CommandUDPAssociate, "8.8.8.8:53")
-	unknownAddressType := []byte{socks5.Version, socks5.CommandConnect, 0, 0x05, 0, 0, 0, 0, 0, 0}
+	// Only the header: the refusal must not wait for an address.
+	unknownAddressType := []byte{socks5.Version, socks5.CommandConnect, 0, 0x05}
 	nonZeroReserved := socksRequest(t, socks5.CommandConnect, "8.8.8.8:53")
 	nonZeroReserved[2] = 1
 	for name, tc := range map[string]struct {
