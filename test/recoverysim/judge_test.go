@@ -2,6 +2,7 @@ package recoverysim
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"math"
 	"strings"
@@ -139,8 +140,24 @@ func TestJudgeReplay(t *testing.T) {
 	}
 }
 
+func TestReplyIDIntegrity(t *testing.T) {
+	for bit := range 64 {
+		b := frame(datagramSize, 1, 2)
+		id := uint64(1) ^ (uint64(1) << bit)
+		binary.BigEndian.PutUint64(b, id)
+		if _, ok := verify(b, id); ok {
+			t.Errorf("accepted a reply with ID bit %d flipped", bit)
+		}
+	}
+}
+
 func TestJudgeSessionReply(t *testing.T) {
 	reply := func(id uint64) simDatagram { return simDatagram{frame(datagramSize, id, 2), serviceUDPAddr} }
+	changedID := func(from, to uint64) simDatagram {
+		d := reply(from)
+		binary.BigEndian.PutUint64(d.b, to)
+		return d
+	}
 	corrupt := reply(2)
 	corrupt.b[20]++
 	corruptLate := reply(1)
@@ -154,6 +171,8 @@ func TestJudgeSessionReply(t *testing.T) {
 		{"late reply first", []simDatagram{reply(1), reply(2)}, ""},
 		{"only a late reply", []simDatagram{reply(1)}, "read: caller deadline"},
 		{"unissued ID first", []simDatagram{reply(3), reply(2)}, "integrity"},
+		{"late ID changed to current", []simDatagram{changedID(1, 2)}, "integrity"},
+		{"current ID changed to late", []simDatagram{changedID(2, 1), reply(2)}, "integrity"},
 		{"ID zero", []simDatagram{reply(0)}, "integrity"},
 		{"corrupt", []simDatagram{corrupt}, "integrity"},
 		{"corrupt late reply", []simDatagram{corruptLate, reply(2)}, "integrity"},

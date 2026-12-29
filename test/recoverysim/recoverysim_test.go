@@ -750,7 +750,7 @@ func frame(size int, id uint64, path byte) []byte {
 // patternByte is byte i of a frame. It depends on path, so a changed path byte
 // fails verification.
 func patternByte(id uint64, path byte, i int) byte {
-	return byte(id>>12) + byte(i*31) + path*101
+	return byte(id>>(8*(i%8))) + byte(i*31) + path*101
 }
 
 // fromService reports whether a datagram came from the service's address.

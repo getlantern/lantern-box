@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The reply pattern now covers all eight bytes of the attempt ID. Previously,
+  changing a late UDP reply's ID to the current ID could satisfy the current
+  exchange, and the reverse could hide corruption as a late reply. Both
+  cases reproduced against the original judge. Regression tests cover both
+  directions and single-bit changes across the entire ID.
+  The original and revised judges agreed on verdicts and exit counts for
+  all 17,120 trials on the selector shared by 64311be and 130d536.
+
 - Added the recovery simulator, scenario fixtures, judges, comparison tests
   and acceptance guide to the repository so developers can reproduce selector
   regressions locally. Added Make targets and a CI workflow for comparing
