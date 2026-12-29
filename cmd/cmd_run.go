@@ -23,6 +23,7 @@ import (
 	lbotel "github.com/getlantern/lantern-box/otel"
 	"github.com/getlantern/lantern-box/peerrules"
 	"github.com/getlantern/lantern-box/protocol/unbounded/exit"
+	"github.com/getlantern/lantern-box/tracker/admission"
 	"github.com/getlantern/lantern-box/tracker/clientcontext"
 	"github.com/getlantern/lantern-box/tracker/datacap"
 	"github.com/getlantern/lantern-box/tracker/metrics"
@@ -99,7 +100,7 @@ func clientContextBounds() clientcontext.MatchBounds {
 
 // create builds and starts a box. closeTrackers must be called after the box
 // is closed.
-func create(configPath string, datacapURL string) (instance *box.Box, cancel context.CancelFunc, closeTrackers func(), debugOptions *option.DebugOptions, err error) {
+func create(configPath string, datacapURL string, door func() bool) (instance *box.Box, cancel context.CancelFunc, closeTrackers func(), debugOptions *option.DebugOptions, err error) {
 	boxCtx, options, err := readConfig(configPath)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("read config: %w", err)
@@ -158,6 +159,8 @@ func create(configPath string, datacapURL string) (instance *box.Box, cancel con
 		instance.Router().AppendTracker(datacapTracker)
 		closers = append(closers, datacapTracker.Close)
 	}
+	// Last, so that its wrapper is the one the router closes.
+	instance.Router().AppendTracker(admission.New(ctx, door, log.StdLogger()))
 
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
@@ -203,7 +206,7 @@ func run(configPath string, datacapURL string, memtuneFile string) error {
 	defer stopTuner()
 	tunerStarted := false
 	for {
-		instance, cancel, closeTrackers, debugOptions, err := create(configPath, datacapURL)
+		instance, cancel, closeTrackers, debugOptions, err := create(configPath, datacapURL, tuner.Door)
 		// Building the box applied the new config's debug options, even if
 		// it then failed to start.
 		tuner.Resync(debugOptions)
