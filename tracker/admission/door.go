@@ -50,7 +50,7 @@ var (
 
 const (
 	// hostReserve is the share of its memory a host without containers needs
-	// free: earlyoom kills the proxy under 10%.
+	// free: earlyoom kills the proxy on a VPS when 8% is left.
 	hostReserve = 0.08
 	// stopMargin is how far under stop memory has to be before the clients on
 	// the proxy may open flows again.
@@ -78,17 +78,22 @@ func (th thresholds) next(cur doorState, used float64) doorState {
 // container and the container's host or, with no container, its host alone.
 type memory struct{ own, host float64 }
 
-func (m memory) next(cur doorState) doorState {
-	return max(ownThresholds.next(cur, m.own), hostThresholds.next(cur, m.host))
+// doors is the state each memory calls for.
+type doors struct{ own, host doorState }
+
+func (d doors) next(m memory) doors {
+	return doors{ownThresholds.next(d.own, m.own), hostThresholds.next(d.host, m.host)}
 }
 
-// admitBy is the state to admit flows by when the door's is state and the
-// proxy has been up for age.
-func (m memory) admitBy(state doorState, age time.Duration) doorState {
-	if age < returnWindow && m.own < ownThresholds.closeAt {
-		return open
+// state is the door's state.
+func (d doors) state() doorState { return max(d.own, d.host) }
+
+// admitBy is the state to admit flows by for a proxy that has been up for age.
+func (d doors) admitBy(age time.Duration) doorState {
+	if age < returnWindow {
+		return d.own
 	}
-	return state
+	return d.state()
 }
 
 // readMemory reads the host's memory from proc and the container's from
@@ -99,8 +104,8 @@ func readMemory(proc, cgroup string) (memory, error) {
 		return memory{}, err
 	}
 	total, available := field(info, "MemTotal:"), field(info, "MemAvailable:")
-	if total == 0 {
-		return memory{}, errors.New("no MemTotal in meminfo")
+	if total == 0 || available == 0 {
+		return memory{}, errors.New("no MemTotal or MemAvailable in meminfo")
 	}
 	host := 1 - available/total
 
@@ -109,7 +114,7 @@ func readMemory(proc, cgroup string) (memory, error) {
 		return memory{}, err
 	}
 	limit, err := strconv.ParseFloat(string(bytes.TrimSpace(content)), 64)
-	if err != nil || limit >= total*1024 {
+	if err != nil {
 		// No cgroup, or "max": the host is the limit.
 		return memory{own: host / (1 - hostReserve)}, nil
 	}
@@ -160,8 +165,8 @@ func (t *Tracker) watch(ctx context.Context) {
 	k := keeper{
 		read:    func() (memory, error) { return readMemory("/proc", "/sys/fs/cgroup") },
 		release: debug.FreeOSMemory,
+		started: time.Now(),
 	}
-	started := time.Now()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for n := 1; ; n++ {
@@ -169,18 +174,8 @@ func (t *Tracker) watch(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
-			on, was := t.enabled(), doorState(t.reported.Load())
-			m, next, err := k.step(was, now)
-			if !on {
-				next = open
-			}
-			t.enforce.Store(on)
-			t.reported.Store(int32(next))
-			t.door.Store(int32(m.admitBy(next, now.Sub(started))))
+			m := t.sample(&k, now)
 			share.Store(math.Float64bits(m.own))
-			if next != was {
-				t.log.Warn(fmt.Sprintf("door: %s -> %s, memory=%.3f host=%.3f err=%v", was, next, m.own, m.host, err))
-			}
 			if n%60 == 0 {
 				t.forgetGone(now)
 			}
@@ -188,32 +183,53 @@ func (t *Tracker) watch(ctx context.Context) {
 	}
 }
 
+// sample reads memory and moves the door.
+func (t *Tracker) sample(k *keeper, now time.Time) memory {
+	on, was := t.enabled(), k.doors.state()
+	m, err := k.step(on, now)
+	next := k.doors.state()
+	t.enforce.Store(on)
+	t.reported.Store(int32(next))
+	t.door.Store(int32(k.doors.admitBy(now.Sub(k.started))))
+	if next != was {
+		t.log.Warn(fmt.Sprintf("door: %s -> %s, memory=%.3f host=%.3f err=%v", was, next, m.own, m.host, err))
+	}
+	return m
+}
+
 // keeper decides on the door's state.
 type keeper struct {
 	read    func() (memory, error)
 	release func() // collects garbage and returns it to the host
+	started time.Time
 
+	doors    doors
 	released time.Time
 	failures int
 }
 
-// step returns the state after cur. What closed flows held counts as used
-// until it is collected, so it collects before it closes the door, and every
-// 15 seconds while the door is closed.
-func (k *keeper) step(cur doorState, now time.Time) (memory, doorState, error) {
+// step reads memory and updates the doors, which stay open while on is false.
+// What closed flows held counts as used until it is collected, so it collects
+// before it closes the door, and every 15 seconds while the door is closed.
+func (k *keeper) step(on bool, now time.Time) (memory, error) {
 	m, err := k.read()
-	since := now.Sub(k.released)
-	if err == nil && (m.next(cur) > cur && since >= 5*time.Second || cur != open && since >= 15*time.Second) {
+	if !on {
+		k.doors = doors{}
+		return m, err
+	}
+	cur, since := k.doors.state(), now.Sub(k.released)
+	if err == nil && (k.doors.next(m).state() > cur && since >= 5*time.Second || cur != open && since >= 15*time.Second) {
 		k.released = now
 		k.release()
 		m, err = k.read()
 	}
 	if err != nil {
 		if k.failures++; k.failures >= maxFailures {
-			cur = open
+			k.doors = doors{}
 		}
-		return memory{}, cur, err
+		return memory{}, err
 	}
 	k.failures = 0
-	return m, m.next(cur), nil
+	k.doors = k.doors.next(m)
+	return m, nil
 }

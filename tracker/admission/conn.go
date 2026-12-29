@@ -41,14 +41,19 @@ func (c *flowPacketConn) WriterReplaceable() bool { return true }
 
 // refusedConn is the connection of a refused stream flow. The router cannot
 // be told of a refusal and still opens the flow's destination; the relay then
-// ends on its first read and closes both.
+// ends on its first read and closes both. The connection beneath is closed
+// already: closing it again could hold up the relay.
 type refusedConn struct{ net.Conn }
+
+func (*refusedConn) Close() error { return nil }
 
 func (*refusedConn) Read([]byte) (int, error)  { return 0, net.ErrClosed }
 func (*refusedConn) Write([]byte) (int, error) { return 0, net.ErrClosed }
 
 // refusedPacketConn is refusedConn for a packet flow.
 type refusedPacketConn struct{ N.PacketConn }
+
+func (*refusedPacketConn) Close() error { return nil }
 
 func (*refusedPacketConn) ReadPacket(*buf.Buffer) (M.Socksaddr, error) {
 	return M.Socksaddr{}, net.ErrClosed

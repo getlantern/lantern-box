@@ -6,6 +6,7 @@ package admission
 
 import (
 	"context"
+	"hash/maphash"
 	"net"
 	"net/netip"
 	"sync"
@@ -29,9 +30,12 @@ const (
 	maxFlowsPerDevice = 512
 	// stayFor is how long a client still counts as on the proxy after its
 	// last flow closed, so that one that reconnects gets in. lantern-cloud
-	// goes on giving a device its proxy for up to an hour after it was last
+	// goes on giving a device its proxy for up to two hours after it was last
 	// seen (bandit.FullRouteStay); it must not be refused there meanwhile.
-	stayFor = time.Hour
+	stayFor = 2 * time.Hour
+	// maxClients is how many clients are remembered before those without an
+	// open flow are forgotten early: the names are the clients' to choose.
+	maxClients = 100_000
 )
 
 // client is a device or a source address with a flow open, or one closed
@@ -44,7 +48,8 @@ type client struct {
 func (c *client) gone(now time.Time) bool { return c.flows == 0 && now.Sub(c.left) > stayFor }
 
 // Tracker counts the open flows of each client and refuses new ones. Add it to
-// the router last, so that its wrapper is the one the router closes.
+// the router after the clientcontext Manager, whose client info it reads, and
+// before the trackers that must not count a refused flow as a client's.
 type Tracker struct {
 	enabled  func() bool
 	log      log.ContextLogger
@@ -55,7 +60,8 @@ type Tracker struct {
 	reported atomic.Int32 // the doorState lantern-cloud is told
 
 	mu      sync.Mutex
-	clients map[string]*client
+	seed    maphash.Seed
+	clients map[uint64]*client // by the hash of their name
 }
 
 var _ adapter.ConnectionTracker = (*Tracker)(nil)
@@ -72,7 +78,7 @@ func New(ctx context.Context, enabled func() bool, logger log.ContextLogger) *Tr
 }
 
 func newTracker(enabled func() bool, logger log.ContextLogger) *Tracker {
-	t := &Tracker{enabled: enabled, log: logger, refusals: noop.Int64Counter{}, clients: make(map[string]*client)}
+	t := &Tracker{enabled: enabled, log: logger, refusals: noop.Int64Counter{}, seed: maphash.MakeSeed(), clients: make(map[uint64]*client)}
 	if c, err := otel.Meter("lantern-box").Int64Counter("proxy.admission.refusals", metric.WithDescription("New flows refused, by reason")); err == nil {
 		t.refusals = c
 	}
@@ -85,10 +91,10 @@ func newTracker(enabled func() bool, logger log.ContextLogger) *Tracker {
 // source address. A device keeps its address on the proxy too, for its flows
 // that carry no client info.
 func (t *Tracker) admit(ctx context.Context, conn any, metadata adapter.InboundContext, now time.Time) (release func(), ok bool) {
-	names := []string{sourceName(metadata.Source.Addr)}
+	names := []uint64{maphash.String(t.seed, sourceName(metadata.Source.Addr))}
 	info, _ := clientcontext.InfoFromConn(conn)
 	if info.DeviceID != "" {
-		names = append(names, "device:"+info.DeviceID)
+		names = append(names, maphash.String(t.seed, "device:"+info.DeviceID))
 	}
 	state := doorState(t.door.Load())
 
@@ -121,7 +127,7 @@ func (t *Tracker) admit(ctx context.Context, conn any, metadata adapter.InboundC
 	return sync.OnceFunc(func() { t.release(names, time.Now()) }), true
 }
 
-func (t *Tracker) release(names []string, now time.Time) {
+func (t *Tracker) release(names []uint64, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, name := range names {
@@ -135,8 +141,9 @@ func (t *Tracker) release(names []string, now time.Time) {
 func (t *Tracker) forgetGone(now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	crowded := len(t.clients) > maxClients
 	for name, c := range t.clients {
-		if c.gone(now) {
+		if c.gone(now) || crowded && c.flows == 0 {
 			delete(t.clients, name)
 		}
 	}
@@ -174,7 +181,7 @@ func (t *Tracker) RoutedPacketConnection(ctx context.Context, conn N.PacketConn,
 	return &flowPacketConn{conn, release}
 }
 
-// RoutedFlow returns nil: an L3-forwarded flow has no connection to refuse.
+// RoutedFlow returns nil: L3-forwarded TUN flows never reach a proxy server.
 func (t *Tracker) RoutedFlow(context.Context, adapter.InboundContext, adapter.Rule, adapter.Outbound) tun.FlowTracker {
 	return nil
 }

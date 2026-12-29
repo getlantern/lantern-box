@@ -123,6 +123,8 @@ func create(configPath string, datacapURL string, door func() bool) (instance *b
 	// Register Manager before trackers that call clientcontext.InfoFromConn,
 	// because it wraps the connection they inspect.
 	instance.Router().AppendTracker(clientCtxMgr)
+	// Before the metrics, so that a refused device isn't recorded as connected.
+	instance.Router().AppendTracker(admission.New(ctx, door, log.StdLogger()))
 
 	var closers []func()
 	closeTrackers = func() {
@@ -159,8 +161,6 @@ func create(configPath string, datacapURL string, door func() bool) (instance *b
 		instance.Router().AppendTracker(datacapTracker)
 		closers = append(closers, datacapTracker.Close)
 	}
-	// Last, so that its wrapper is the one the router closes.
-	instance.Router().AppendTracker(admission.New(ctx, door, log.StdLogger()))
 
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
