@@ -3,6 +3,7 @@ package admission
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"net"
 	"net/netip"
 	"os"
@@ -63,10 +64,10 @@ func TestFullProxyTurnsAwayOnlyNewClients(t *testing.T) {
 	for _, r := range []func(){release, release, second, unnamed} {
 		r()
 	}
-	last, ok := admit("here", "192.0.2.1", time.Now().Add(stayFor-time.Minute))
+	last, ok := admit("here", "192.0.2.1", time.Now().Add(59*time.Minute))
 	require.True(t, ok, "it is still on the proxy a while after its last flow")
 	last()
-	tr.forgetGone(time.Now().Add(stayFor + time.Minute))
+	tr.forgetGone(time.Now().Add(61 * time.Minute))
 	assert.Empty(t, tr.clients, "every flow was counted out once")
 	_, ok = admit("here", "192.0.2.1", now)
 	assert.False(t, ok, "it has left")
@@ -77,6 +78,25 @@ func TestFullProxyTurnsAwayOnlyNewClients(t *testing.T) {
 	tr.door.Store(int32(closedToAll))
 	_, ok = admit("new", "192.0.2.2", now)
 	assert.False(t, ok, "nobody opens flows on a proxy about to run out")
+}
+
+// An idle client only checks now and then whether the proxy is reachable,
+// without client info.
+func TestAnIdleClientStaysOnTheProxy(t *testing.T) {
+	tr, now := testTracker(open), time.Now()
+	admit := func(device string, at time.Time) (func(), bool) {
+		return tr.admit(context.Background(), deviceConn{device: device}, from("192.0.2.1"), at)
+	}
+	release, ok := admit("idle", now)
+	require.True(t, ok)
+	release()
+	tr.door.Store(int32(closedToNew))
+	tr.clients[maphash.String(tr.seed, "device:idle")].left = now.Add(-2 * time.Hour)
+	check, ok := admit("", now)
+	require.True(t, ok)
+	check()
+	_, ok = admit("idle", now)
+	assert.True(t, ok)
 }
 
 func TestDeviceLimit(t *testing.T) {

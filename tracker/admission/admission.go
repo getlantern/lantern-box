@@ -9,6 +9,7 @@ import (
 	"hash/maphash"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -88,8 +89,8 @@ func newTracker(enabled func() bool, logger log.ContextLogger) *Tracker {
 // admit counts a flow in under each of its names, or refuses it.
 //
 // A flow belongs to the device its client info names or, without one, to its
-// source address. A device keeps its address on the proxy too, for its flows
-// that carry no client info.
+// source address. A device keeps its address on the proxy too, and its address
+// keeps it there: an idle client's connectivity checks carry no client info.
 func (t *Tracker) admit(ctx context.Context, conn any, metadata adapter.InboundContext, now time.Time) (release func(), ok bool) {
 	names := []uint64{maphash.String(t.seed, sourceName(metadata.Source.Addr))}
 	info, _ := clientcontext.InfoFromConn(conn)
@@ -100,14 +101,17 @@ func (t *Tracker) admit(ctx context.Context, conn any, metadata adapter.InboundC
 
 	t.mu.Lock()
 	c := t.clients[names[len(names)-1]]
-	known := c != nil && !c.gone(now)
+	known := slices.ContainsFunc(names, func(name uint64) bool {
+		c := t.clients[name]
+		return c != nil && !c.gone(now)
+	})
 	refused := ""
 	switch {
 	case state == closedToAll:
 		refused = "full"
 	case state == closedToNew && !known:
 		refused = "door_closed"
-	case t.enforce.Load() && info.DeviceID != "" && known && c.flows >= maxFlowsPerDevice:
+	case t.enforce.Load() && info.DeviceID != "" && c != nil && c.flows >= maxFlowsPerDevice:
 		refused = "device_limit"
 	default:
 		for _, name := range names {
