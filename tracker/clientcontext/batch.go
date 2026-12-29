@@ -27,10 +27,11 @@ func (c *readPacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter,
 	if !ok {
 		return nil, false
 	}
-	return &readPacketBatchReader{reader: reader, cached: cached}, true
+	return &readPacketBatchReader{conn: c, reader: reader, cached: cached}, true
 }
 
 type readPacketBatchReader struct {
+	conn    *readPacketConn
 	reader  N.PacketBatchReadWaiter
 	cached  *bufio.CachedPacketConn
 	options N.ReadWaitOptions
@@ -63,6 +64,7 @@ func (r *readPacketBatchReader) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr,
 		kept := 0
 		for i, buffer := range buffers {
 			if marker, _ := matchMarker(buffer.Bytes()); marker != "" {
+				r.conn.lateFrame()
 				buffer.Release()
 				continue
 			}

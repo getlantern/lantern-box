@@ -13,8 +13,10 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	otelsemconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 
 	lbAdapter "github.com/getlantern/lantern-box/adapter"
+	"github.com/getlantern/lantern-box/tracker/clientcontext"
 )
 
 // Connections that carry no client info are relayed like any other but are
@@ -25,12 +27,12 @@ import (
 //
 // Their point attributes are deliberately few, since an unidentified
 // connection has no client attributes to add: the inbound, its type, the
-// protocol, the direction for bytes, and the bare "track" key, which is
-// queryable where the "proxy.track" resource attribute is not (see
-// recordGoodput).
+// protocol, the transport, why client info is missing, the direction for
+// bytes, and the bare "track" key, which is queryable where the "proxy.track"
+// resource attribute is not (see recordGoodput).
 
-// unidentifiedAttrs is the attribute set shared by every unidentified metric
-// for one connection.
+const unidentifiedReasonKey = attribute.Key("proxy.unidentified.reason")
+
 func unidentifiedAttrs(metadata adapter.InboundContext) []attribute.KeyValue {
 	return []attribute.KeyValue{
 		semconv.NetworkProtocolNameKey.String(metadata.Protocol),
@@ -47,10 +49,18 @@ type unidentifiedIO struct {
 }
 
 // newUnidentifiedIO counts a new unidentified connection and returns the byte
-// counters for it.
-func newUnidentifiedIO(metadata adapter.InboundContext) unidentifiedIO {
-	attrs := unidentifiedAttrs(metadata)
-	metrics.unidentifiedConns.Add(context.Background(), 1, metric.WithAttributeSet(attribute.NewSet(attrs...)))
+// counters for it. It must be called before conn is read, so that a late frame
+// is counted.
+func newUnidentifiedIO(conn any, transport attribute.KeyValue, metadata adapter.InboundContext) unidentifiedIO {
+	attrs := append(unidentifiedAttrs(metadata),
+		unidentifiedReasonKey.String(clientcontext.MissingReason(conn)),
+		transport,
+	)
+	connAttrs := metric.WithAttributeSet(attribute.NewSet(attrs...))
+	metrics.unidentifiedConns.Add(context.Background(), 1, connAttrs)
+	clientcontext.OnLateFrame(conn, func() {
+		metrics.unidentifiedLateFrames.Add(context.Background(), 1, connAttrs)
+	})
 	withDirection := func(d ioAttr) metric.AddOption {
 		return metric.WithAttributeSet(attribute.NewSet(append(attrs[:len(attrs):len(attrs)], semconv.NetworkIODirectionKey.String(string(d)))...))
 	}
@@ -82,7 +92,7 @@ type unidentifiedConn struct {
 // sing-box's connection manager half-closes a destination only if it is itself
 // an N.WriteCloser, so the wrapper must be one precisely when conn is.
 func newUnidentifiedConn(conn net.Conn, metadata adapter.InboundContext) net.Conn {
-	c := &unidentifiedConn{Conn: conn, io: newUnidentifiedIO(metadata)}
+	c := &unidentifiedConn{Conn: conn, io: newUnidentifiedIO(conn, otelsemconv.NetworkTransportTCP, metadata)}
 	if wc, ok := conn.(N.WriteCloser); ok {
 		return &unidentifiedDuplexConn{unidentifiedConn: c, closeWriter: wc}
 	}
@@ -132,7 +142,7 @@ type unidentifiedPacketConn struct {
 }
 
 func newUnidentifiedPacketConn(conn N.PacketConn, metadata adapter.InboundContext) N.PacketConn {
-	return &unidentifiedPacketConn{PacketConn: conn, io: newUnidentifiedIO(metadata)}
+	return &unidentifiedPacketConn{PacketConn: conn, io: newUnidentifiedIO(conn, otelsemconv.NetworkTransportUDP, metadata)}
 }
 
 func (c *unidentifiedPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
