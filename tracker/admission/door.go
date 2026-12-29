@@ -50,7 +50,7 @@ var (
 
 const (
 	// hostReserve is the share of its memory a host without containers needs
-	// free: earlyoom kills the proxy on a VPS when 8% is left.
+	// free: on a VPS, earlyoom kills the proxy before the kernel would.
 	hostReserve = 0.08
 	// stopMargin is how far under stop memory has to be before the clients on
 	// the proxy may open flows again.
@@ -104,7 +104,7 @@ func readMemory(proc, cgroup string) (memory, error) {
 		return memory{}, err
 	}
 	total, available := field(info, "MemTotal:"), field(info, "MemAvailable:")
-	if total == 0 || available == 0 {
+	if total == 0 || available == 0 && !bytes.Contains(info, []byte("MemAvailable:")) {
 		return memory{}, errors.New("no MemTotal or MemAvailable in meminfo")
 	}
 	host := 1 - available/total
@@ -210,7 +210,8 @@ type keeper struct {
 
 // step reads memory and updates the doors, which stay open while on is false.
 // What closed flows held counts as used until it is collected, so it collects
-// before it closes the door, and every 15 seconds while the door is closed.
+// before it closes the door, at most every 5 seconds, and every 15 seconds
+// while the door is closed.
 func (k *keeper) step(on bool, now time.Time) (memory, error) {
 	m, err := k.read()
 	if !on {

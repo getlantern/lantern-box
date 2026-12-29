@@ -30,9 +30,9 @@ const (
 	maxFlowsPerDevice = 512
 	// stayFor is how long a client still counts as on the proxy after its
 	// last flow closed, so that one that reconnects gets in. lantern-cloud
-	// goes on giving a device its proxy for up to two hours after it was last
+	// goes on giving a device its proxy for up to an hour after it was last
 	// seen (bandit.FullRouteStay); it must not be refused there meanwhile.
-	stayFor = 2 * time.Hour
+	stayFor = time.Hour
 	// maxClients is how many clients are remembered before those without an
 	// open flow are forgotten early: the names are the clients' to choose.
 	maxClients = 100_000

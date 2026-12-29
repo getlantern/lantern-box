@@ -115,6 +115,8 @@ func TestRoutedConnection(t *testing.T) {
 	assert.NoError(t, err)
 
 	client, refused := route("new", "192.0.2.2")
+	assert.False(t, Refused(admitted))
+	assert.True(t, Refused(refused))
 	_, err = refused.Read(make([]byte, 1))
 	assert.ErrorIs(t, err, net.ErrClosed)
 	_, err = client.Read(make([]byte, 1))
@@ -155,6 +157,8 @@ func TestRoutedPacketConnection(t *testing.T) {
 	_, admitted := route("here", "192.0.2.1")
 	tr.door.Store(int32(closedToNew))
 	beneath, refused := route("new", "192.0.2.2")
+	assert.False(t, Refused(admitted))
+	assert.True(t, Refused(refused))
 	_, err := refused.ReadPacket(nil)
 	assert.ErrorIs(t, err, net.ErrClosed)
 	select {
@@ -214,6 +218,7 @@ func TestDoorStates(t *testing.T) {
 func TestSample(t *testing.T) {
 	on := true
 	tr := testTracker(open)
+	tr.enforce.Store(false)
 	tr.enabled = func() bool { return on }
 	var m memory
 	var err error
@@ -228,6 +233,7 @@ func TestSample(t *testing.T) {
 	admits, reports := sample(time.Minute)
 	assert.Equal(t, open, admits, "a restarted proxy lets its clients back in on a full host")
 	assert.Equal(t, closedToNew, reports, "and is sent nobody new")
+	assert.True(t, tr.enforce.Load())
 	m.own = 0.95
 	admits, _ = sample(2 * time.Minute)
 	assert.Equal(t, closedToAll, admits, "but not when it is full itself")
@@ -316,4 +322,8 @@ func TestReadMemory(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "meminfo"), []byte("MemTotal: 1000 kB\n"), 0o644))
 	_, err = readMemory(dir, dir)
 	assert.Error(t, err, "not a full host")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "meminfo"), []byte("MemTotal: 1000 kB\nMemAvailable: 0 kB\n"), 0o644))
+	m, err := readMemory(dir, dir)
+	require.NoError(t, err)
+	assert.Greater(t, m.own, ownThresholds.closeAt, "a full host")
 }

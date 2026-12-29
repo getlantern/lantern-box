@@ -39,6 +39,16 @@ func (c *flowPacketConn) Upstream() any           { return c.PacketConn }
 func (c *flowPacketConn) ReaderReplaceable() bool { return true }
 func (c *flowPacketConn) WriterReplaceable() bool { return true }
 
+// Refused reports whether conn, as a tracker added to the router after this
+// one gets it, is that of a refused flow.
+func Refused(conn any) bool {
+	switch conn.(type) {
+	case *refusedConn, *refusedPacketConn:
+		return true
+	}
+	return false
+}
+
 // refusedConn is the connection of a refused stream flow. The router cannot
 // be told of a refusal and still opens the flow's destination; the relay then
 // ends on its first read and closes both. The connection beneath is closed
