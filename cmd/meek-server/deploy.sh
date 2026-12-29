@@ -8,15 +8,17 @@
 #
 # MEEK_HOST is REQUIRED (no default) so an env-less run can't silently deploy to a
 # live origin. The host's service layout isn't pinned in-repo, so the rest is
-# overridable via env (defaults below). Confirm these match the host before the
+# overridable via env (defaults and examples below). Confirm these match the host before the
 # first real run; use --dry-run to preview.
 #
-#   MEEK_HOST=139.162.181.47   (required)   MEEK_SSH_USER=root   MEEK_SSH_KEY=~/.ssh/id
+#   MEEK_HOST=203.0.113.10   (required)   MEEK_SSH_USER=root   MEEK_SSH_KEY=~/.ssh/id
+#   MEEK_SSH_JUMP=bastion.example.com   (optional: the host SSH has to go through)
 #   MEEK_REMOTE_BIN=/usr/local/bin/meek-server      MEEK_SERVICE=meek-server
 #   MEEK_RESTART_CMD="systemctl restart $MEEK_SERVICE"
 #   MEEK_STATUS_CMD="systemctl is-active $MEEK_SERVICE"
-#   MEEK_HEALTHZ_URL=https://meek.getiantem.org/healthz
+#   MEEK_HEALTHZ_URL=https://meek.example.com/healthz
 #   MEEK_SSH_STRICT=accept-new   (set to "yes" for strict host-key checking)
+#   INNER_HOST=meek.example.com   (optional: runs smoketest/socks5.sh after the deploy)
 #
 # Usage: cmd/meek-server/deploy.sh [-n|--dry-run] [-h|--help]
 set -euo pipefail
@@ -24,6 +26,7 @@ set -euo pipefail
 HOST="${MEEK_HOST:-}"
 SSH_USER="${MEEK_SSH_USER:-root}"
 SSH_KEY="${MEEK_SSH_KEY:-}"
+SSH_JUMP="${MEEK_SSH_JUMP:-}"
 REMOTE_BIN="${MEEK_REMOTE_BIN:-/usr/local/bin/meek-server}"
 SERVICE="${MEEK_SERVICE:-meek-server}"
 RESTART_CMD="${MEEK_RESTART_CMD:-systemctl restart $SERVICE}"
@@ -36,13 +39,13 @@ HEALTHZ_URL="${MEEK_HEALTHZ_URL:-}"
 DRY_RUN=0
 case "${1:-}" in
   -n|--dry-run) DRY_RUN=1 ;;
-  -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
   "") ;;
   *) echo "unknown arg: $1 (try --help)" >&2; exit 2 ;;
 esac
 
 # Required (checked after --help/-h so those don't need it): never default to a live host.
-: "${HOST:?required — set MEEK_HOST to the target origin (e.g. 139.162.181.47); refusing to default to a live host}"
+: "${HOST:?required — set MEEK_HOST to the target origin (e.g. 203.0.113.10); refusing to default to a live host}"
 
 cd "$(dirname "$0")/../.." # repo root
 
@@ -51,6 +54,7 @@ cd "$(dirname "$0")/../.." # repo root
 SSH_STRICT="${MEEK_SSH_STRICT:-accept-new}"
 SSH_OPTS=(-o "StrictHostKeyChecking=$SSH_STRICT" -o ConnectTimeout=15)
 [ -n "$SSH_KEY" ] && SSH_OPTS+=(-i "$SSH_KEY")
+[ -n "$SSH_JUMP" ] && SSH_OPTS+=(-J "$SSH_JUMP")
 ssh_h() { ssh "${SSH_OPTS[@]}" "${SSH_USER}@${HOST}" "$@"; }
 say()   { printf '\n=== %s ===\n' "$*"; }
 
@@ -77,9 +81,9 @@ if [ "$DRY_RUN" = 1 ]; then
   scp  -> /tmp/meek-server.new   (then verify sha256 == $LSHA)
   cp   $REMOTE_BIN -> ${REMOTE_BIN}.bak.<ts>   (backup, if present)
   install /tmp/meek-server.new -> $REMOTE_BIN
-  run  $RESTART_CMD   ;   check  $STATUS_CMD
+  run  $RESTART_CMD   ;   check  $STATUS_CMD   (else stop with an error)
   verify $HEALTHZ_URL returns "ok"   (else roll back)
-  smoke test: cmd/meek-server/smoketest/socks5.sh
+  smoke test: cmd/meek-server/smoketest/socks5.sh   (only when INNER_HOST is set)
 PLAN
   exit 0
 fi
@@ -98,15 +102,22 @@ echo "verified on host"
 
 say "backup + atomic swap + restart"
 BAK="${REMOTE_BIN}.bak.$(date -u +%Y%m%dT%H%M%SZ)"
-ssh_h bash -s <<REMOTE
+# No rollback here: a service whose command line this build rejects needs its
+# unit changed, not its binary restored (see "Upgrading" in smoketest/README.md).
+if ! ssh_h bash -s <<REMOTE
 set -euo pipefail
 if [ -f "$REMOTE_BIN" ]; then cp -a "$REMOTE_BIN" "$BAK"; echo "backed up -> $BAK"; fi
 install -m 0755 /tmp/meek-server.new "$REMOTE_BIN"
 rm -f /tmp/meek-server.new
 $RESTART_CMD
 sleep 2
-echo -n "service: "; $STATUS_CMD || true
+echo -n "service: "; $STATUS_CMD
 REMOTE
+then
+  echo "the swap or the restart failed, or the service is not running after it — NOT deployed cleanly." >&2
+  echo "check the service's log and command line on the host; the previous binary, if any, is $BAK" >&2
+  exit 1
+fi
 
 if [ -z "$HEALTHZ_URL" ]; then
   say "verify /healthz (skipped — set MEEK_HEALTHZ_URL for an HTTP health gate)"
@@ -130,9 +141,16 @@ REMOTE
 fi
 
 say "end-to-end smoke test (best-effort)"
-if [ -x cmd/meek-server/smoketest/socks5.sh ]; then
-  if bash cmd/meek-server/smoketest/socks5.sh; then
+if [ -z "${INNER_HOST:-}" ]; then
+  echo "(skipped — set INNER_HOST to the hostname the CDN routes to this origin)"
+elif [ -x cmd/meek-server/smoketest/socks5.sh ]; then
+  rc=0
+  bash cmd/meek-server/smoketest/socks5.sh || rc=$?
+  if [ "$rc" = 0 ]; then
     echo "smoke test PASSED"
+  elif [ "$rc" = 3 ]; then
+    echo "the deployed server does not refuse a destination on its own loopback interface." >&2
+    exit 1
   else
     echo "NOTE: smoke test did not pass — often httpbin.org being down, not the deploy."
     echo "      re-run against a reliable target, e.g. edit TARGET_HOST to example.com."
