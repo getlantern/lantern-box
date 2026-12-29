@@ -131,7 +131,12 @@ the foreground transfer's retry.
 K20 waits 25 seconds for a plaintext long-poll reply. K30 uploads 4 KiB
 every 250 ms for 30 seconds while waiting for a reply. Both give the
 server one minute to answer and require zero exit changes over ten
-minutes.
+minutes. A late first reply withdraws that stream's no-response failure.
+A connection that closes without a reply gets no such exemption.
+
+K21 sends plaintext HTTP POST requests to a responsive service. After
+warmup, one reply takes an extra 14 seconds. The caller allows 20 seconds.
+The request must complete without a retry or an exit change.
 
 K40–K43 poll every 40 or 60 seconds, even after a five-second timeout.
 The fastest two or three paths drop application traffic while their
@@ -154,8 +159,8 @@ C06 checks continued service at 16 KiB/s. Warm connections may already
 have crossed the threshold at activation.
 
 X05, X06, C06 and C09 set the `throughput_recovery` option. A selector
-without that option, including the one in this checkout, ignores it. X05 and
-X06 then fail, while C06 and C09 pass without testing throughput recovery.
+without that option ignores it. X05 and X06 then fail, while C06 and C09
+pass without testing throughput recovery.
 
 C07 leaves the option unset and limits each path to 4 KiB/s after the
 initial burst. The caller retries as in X06 and must stay on the same exit
@@ -169,26 +174,97 @@ exit and requires traffic to stay on the original exit after the first
 
 ## Known recovery limitations
 
-These limits describe the selector in this checkout. The scenarios named here
-fail on every seed from 1 to 80, so comparisons do not count them as
-regressions. The per-tree summaries list them. Update this section when a
-selector change alters one of them.
+Three scenarios failed on all 80 seeds on both `main` and this branch.
+The reasons below describe this branch.
 
-- **Frozen transfers.** X01, X03, X04 and K10–K12 never leave the frozen
-  path. Closing the stalled connection counts as a failure, but each
-  reconnect receives data before it freezes again, and that answer ends the
-  failure streak before it reaches the limit of two.
-- **Slow transfers.** X05 and X06 stay on the throttled path because the
-  selector has no throughput rule.
-- **Short caller deadlines.** F04, F11 and F12 give up after 500 ms. A local
-  close before the first reply counts as a failure only after a
-  [two-second wait](../../protocol/group/mutableautoselect_timing.go).
-- **Slow first replies.** Ten seconds without a first reply counts as a
-  failure even if the reply arrives later. K20 and K30 change exits four or
-  five times in ten minutes on healthy paths.
-- **Patient callers.** R06-short.patient waits 20 seconds per attempt while
-  probes pass. The selector changes path only after two failed attempts, well
-  past the 15-second recovery budget.
+- **X05** keeps reading at 4 KiB/s. Even with throughput recovery enabled,
+  the selector leaves a progressing stream open. The caller never retries,
+  so there is no opportunity to try another path.
+- **D02** freezes several paths using the same protocol. Traffic recovers
+  on the fastest working path, but takes two exit changes. The scenario
+  allows only one.
+- **Z28** starts without a history of successful UDP replies. The initial
+  path and its fastest alternate drop UDP replies while TCP probes succeed.
+  This experimental case misses the 15-second recovery budget.
+
+The selector can [close a blocked TCP read](../../protocol/group/autoselect/retry.go)
+before the caller's deadline. On a previously responsive destination, the
+default first-reply timeout is ten seconds. After two more seconds, the
+selector can close the stream if the read is still blocked, the selected
+path has had no other TCP answer during the wait and a replacement passed
+a recent probe. A successful probe on the selected path alone cannot rule
+out blocked application traffic. This check requires five minutes without
+another qualifying first-reply timeout.
+
+After repeated failures on the previous exit, a fallback to the same
+destination can also stall. The selector can close that read as early as
+2.5 seconds after the first write if another validated path is available.
+In either case, the caller chooses whether to retry. The selector never
+replays the request. A retry can change the exit IP or duplicate work the
+server already performed.
+
+Both timers leave a stream open if it starts with GET, HEAD, POST, PUT,
+DELETE, CONNECT, OPTIONS, TRACE or PATCH followed by a space. Detection
+works across writes and checks only the method prefix. If the method is
+recognized by the first-reply timeout, the stalled-read check skips
+replacement probes and leaves the five-minute window available for other
+traffic. Blocked plaintext HTTP may wait for the caller's own timeout.
+Other protocols and unrecognized methods can still lose a slow first
+reply. A separate path failure can close unanswered connections when
+the selector switches.
+
+An idle pooled connection can look like a frozen download. To limit exit
+IP changes, [freeze detection](../../protocol/group/internal/dataplane/transfer.go)
+requires multiple reads, at least 16 KiB received and a blocked read lasting
+4–8 seconds at close. The caller must retry the same destination within
+three seconds. In supplemental tests with a 250 ms retry delay, callers
+that gave up after 5 or 7 seconds recovered. Those that waited 9, 10, 15
+or 30 seconds kept retrying the frozen path. The selector treats longer
+waits as idle to avoid sending healthy traffic through another exit when
+a caller replaces an expired connection.
+
+A [trial connection](../../protocol/group/autoselect/retry.go) can expose
+a different exit IP even when the selected outbound stays the same.
+For example, someone downloading a file without a VPN might switch from
+Wi-Fi to cellular data if the download stalls. When they retry, the
+service may see a new IP. We accept a similar temporary change during
+recovery and limit repeated trials to reduce disruption during healthy
+browsing.
+
+The alternate has 30 seconds from the freeze report to qualify as the
+default. It must deliver at least 4 KiB more than the stalled connection
+received. A resumed download can finish successfully with too few bytes
+left to meet that threshold.
+
+Freeze trials share a budget across destinations. After two trials, the
+selector waits five minutes from the last trial before trying again.
+Healthy traffic can consume that budget and delay recovery elsewhere.
+In one ten-minute test, a healthy client read 16 KiB, waited 4.5 seconds
+in a read, closed and reconnected two seconds later. Four connections
+used an alternate without changing the default.
+
+If a destination goes silent on two consecutive TCP selections while
+connectivity probes pass, the selector keeps its five-minute cooldown.
+During that cooldown, a caller retrying the same destination can try
+another path even after a gap longer than 30 seconds.
+
+Supplemental ten-minute simulations before the HTTP safeguard illustrate
+three limits. Selection changes count switches of the default outbound.
+The other column counts
+individual connections made through a different outbound at dial time.
+Neither count directly measures the IP changes a service observes.
+
+| Workload | Selection changes | Connections through a non-default outbound |
+| --- | ---: | ---: |
+| One unreachable host polled every 10 seconds | 2 | 8 |
+| Two unreachable hosts, each polled every 10 seconds | 59 | 5 |
+| Plaintext long-poll renewed after 20 seconds without a reply | 22 | 7 |
+
+With healthy traffic to another host alongside the single unreachable
+host, the default stayed unchanged. When multiple hosts go silent, the
+selector treats that as stronger evidence of a path failure and can
+bypass the cooldown. A long-poll closed before the first reply leaves
+no answer to distinguish an idle service from a blocked path.
 
 ## Protocol diversity
 

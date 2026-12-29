@@ -206,24 +206,29 @@ func fillPlaceholders(body string, subs map[string]string) string {
 // had been lost. Counting is what makes "one tunnel" an assertion rather than a
 // comment.
 type countingRelay struct {
-	port  uint16
-	conns atomic.Int64
+	port   uint16
+	conns  atomic.Int64
+	reject atomic.Bool
+	latest atomic.Pointer[net.TCPConn]
 }
 
 func startCountingRelay(t *testing.T, upstreamPort uint16) *countingRelay {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { ln.Close() })
+	ln := listenLoopbackTCP(t)
 
 	r := &countingRelay{port: uint16(ln.Addr().(*net.TCPAddr).Port)}
 	go func() {
 		for {
-			down, err := ln.Accept()
+			down, err := ln.AcceptTCP()
 			if err != nil {
 				return
 			}
+			r.latest.Store(down)
 			r.conns.Add(1)
+			if r.reject.Load() {
+				down.Close()
+				continue
+			}
 			go func() {
 				defer down.Close()
 				up, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", upstreamPort))
@@ -231,7 +236,10 @@ func startCountingRelay(t *testing.T, upstreamPort uint16) *countingRelay {
 					return
 				}
 				defer up.Close()
-				go io.Copy(up, down)
+				go func() {
+					io.Copy(up, down)
+					up.Close()
+				}()
 				io.Copy(down, up)
 			}()
 		}

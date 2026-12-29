@@ -117,7 +117,7 @@ func (s *MutableAutoSelect) requestFailureConfirmationLocked(tag, replacement st
 		return
 	}
 	state := s.members[tag]
-	if state == nil || s.behaviorOf(state.outbound).excludeFromPool || probe.ValidateURL(s.probeURLForLocked(tag)) != nil {
+	if state == nil || behaviorFor(state.outbound.Type()).excludeFromPool || probe.ValidateURL(s.probeURLForLocked(tag)) != nil {
 		return
 	}
 	s.requestProbesLocked([]string{tag}, probeForced, false)

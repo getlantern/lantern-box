@@ -36,7 +36,7 @@ func TestSilentDestinationRetryWindow(t *testing.T) {
 }
 
 func TestRetryFirstResponse(t *testing.T) {
-	for _, mode := range []string{"stalled", "resumed", "no alternate", "new destination", "network change", "not reading"} {
+	for _, mode := range []string{"stalled", "resumed", "no alternate", "new destination", "network change", "not reading", "slow POST", "late method"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, obs := passingProbesGroup(t, "a", "b")
@@ -56,20 +56,27 @@ func TestRetryFirstResponse(t *testing.T) {
 				raw := newScriptedConn()
 				conn := s.stream("tcp", dest).wrap(raw, o, nil)
 				defer conn.Close()
-				_, err := conn.Write([]byte("once"))
-				require.NoError(t, err)
+				writes := []string{"once"}
+				if mode == "slow POST" {
+					writes = []string{"PO", "ST /submit HTTP/1.1\r\nHost: service.test\r\nContent-Length: 0\r\n\r\n"}
+				} else if mode == "late method" {
+					writes = []string{"PO"}
+				}
+				for _, write := range writes {
+					_, err := conn.Write([]byte(write))
+					require.NoError(t, err)
+				}
 				if mode != "not reading" {
 					go conn.Read(make([]byte, 1))
 				}
 				synctest.Wait()
 				time.Sleep(defaultFirstResponseTimeout + time.Millisecond)
 				synctest.Wait()
-				select {
-				case <-raw.closed:
-					t.Fatal("closed before validation window ended")
-				default:
-				}
+				require.False(t, channelClosed(raw.closed), "closed before validation window ended")
 				switch mode {
+				case "late method":
+					_, err := conn.Write([]byte("ST /submit HTTP/1.1\r\nHost: service.test\r\n\r\n"))
+					require.NoError(t, err)
 				case "resumed":
 					raw.reads <- scriptedRead{data: []byte("x")}
 				case "network change":
@@ -80,12 +87,7 @@ func TestRetryFirstResponse(t *testing.T) {
 				synctest.Wait()
 				time.Sleep(streakProbeWait)
 				synctest.Wait()
-				closed := false
-				select {
-				case <-raw.closed:
-					closed = true
-				default:
-				}
+				closed := channelClosed(raw.closed)
 				require.Equal(t, mode == "stalled", closed)
 				require.Equal(t, "a", s.selected("tcp"))
 				_, ok := s.takeTrial("tcp", key+1)
@@ -102,6 +104,49 @@ func TestRetryFirstResponse(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestSlowHTTPPreservesStalledReadRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := passingProbesGroup(t, "a", "b")
+		s.cfg.dataPlaneFirstResponseTimeout = defaultFirstResponseTimeout
+		dest := metadata.ParseSocksaddr("service.test:443")
+		key := destKey(dest)
+		o := s.originAt("a", s.detector.networkGeneration.Load())
+		s.noteAnswer(o, "tcp", "", key, time.Now(), time.Now())
+		open := func(request string) (*scriptedConn, net.Conn) {
+			o.setupStarted = time.Now()
+			raw := newScriptedConn()
+			conn := s.stream("tcp", dest).wrap(raw, o, nil)
+			_, err := conn.Write([]byte(request))
+			require.NoError(t, err)
+			go conn.Read(make([]byte, 1))
+			synctest.Wait()
+			return raw, conn
+		}
+
+		time.Sleep(time.Second)
+		httpStart := time.Now()
+		raw, conn := open("GET / HTTP/1.1\r\nHost: service.test\r\n\r\n")
+		time.Sleep(14 * time.Second)
+		raw.reads <- scriptedRead{data: []byte("x")}
+		synctest.Wait()
+		conn.Close()
+		s.access.Lock()
+		probed := s.passedHereSinceLocked("b", httpStart)
+		s.access.Unlock()
+		require.False(t, probed, "HTTP timeout triggered a replacement probe")
+
+		time.Sleep(time.Minute)
+		stalled, next := open("opaque")
+		defer next.Close()
+		time.Sleep(defaultFirstResponseTimeout + streakProbeWait + time.Millisecond)
+		synctest.Wait()
+		require.True(t, channelClosed(stalled.closed), "slow HTTP reply suppressed recovery for the next stalled read")
+		trial, ok := s.takeTrial("tcp", key)
+		require.True(t, ok)
+		require.Equal(t, "b", trial.out.Tag())
+	})
 }
 
 func TestRetryShortDeadlines(t *testing.T) {
@@ -237,11 +282,7 @@ func testRetryTransfer(t *testing.T, cfg mutableAutoSelectConfig) {
 						}
 					}
 				}
-				select {
-				case <-raw.closed:
-					t.Fatal("transfer interrupted")
-				default:
-				}
+				require.False(t, channelClosed(raw.closed), "transfer interrupted")
 				require.NoError(t, conn.Close())
 				synctest.Wait()
 				if mode != "blocked" && mode != "read timeout" {
@@ -299,11 +340,7 @@ func TestRetrySameTickSwitchDuringSetup(t *testing.T) {
 		conn, err := s.DialContext(context.Background(), "tcp", metadata.ParseSocksaddr("service.test:443"))
 		require.NoError(t, err)
 		defer conn.Close()
-		select {
-		case <-raw.closed:
-		default:
-			t.Fatal("returned a connection through the failed member")
-		}
+		require.True(t, channelClosed(raw.closed), "returned a connection through the failed member")
 	})
 }
 

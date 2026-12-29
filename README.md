@@ -898,16 +898,22 @@ reproduce a trial, interpret failures and run the full comparison.
 ## Local protocol integration tests
 
 Run `make protocol-integration` after changing dial, handshake or I/O behavior.
-It runs Shadowsocks 2022, VLESS, Samizdat, Twiddle and Hysteria2X (with `with_quic`)
-against two local proxies per protocol. The probes, TCP destination and UDP
-echo server all use loopback. No cloud credentials or Docker are needed.
+It runs Shadowsocks 2022, VLESS, Samizdat, Twiddle, Twiddle2 in schedule mode
+and Hysteria2X (with `with_quic`). The proxies, probes, TCP destinations and
+UDP echo server all use loopback. No cloud credentials or Docker are needed.
 
-The tests check ClientInfo delivery, anonymous probes, the first UDP datagram,
-canceled dials, TCP read deadlines and peer closure. Samizdat, Twiddle and Hysteria2X
-also exercise cancellation during a cold handshake. After 16 KiB of TCP data,
-the origin pauses for six seconds. The caller closes the stalled connection
-and retries. The test checks which proxy receives the retry and verifies that
-the selector waits for progress beyond the stall before switching exits.
+The first TCP request runs with background probes paused to exercise a cold
+connection. The suite then enables probes and checks ClientInfo delivery,
+anonymous probes, the first UDP datagram and peer closure. For every protocol,
+the selector rejects a dial canceled before setup. Samizdat, Twiddle,
+Twiddle2 and Hysteria2X also exercise cancellation during a cold handshake.
+
+After 16 KiB of TCP data, one stream stalls for six seconds. The caller
+closes it and retries. The test verifies that the alternate carries the retry,
+the default changes only after further progress, and a healthy stream on
+the original exit remains usable. A mixed pair exercises VLESS and Twiddle
+together. Separate tests check cold failover, a paused transfer that resumes
+on the same exit, and reconnection after a shared Twiddle tunnel breaks.
 
 Verbose output reports setup, first-write and delivery times. These local
 measurements are diagnostic. The assertions cover observable behavior, and

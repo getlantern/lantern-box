@@ -70,6 +70,7 @@ const (
 	uploadChunks   = 120
 	uploadInterval = 250 * time.Millisecond
 	longPollWait   = 25 * time.Second
+	slowPostWait   = 14 * time.Second
 
 	recoveryBudget  = 15 * time.Second
 	stabilityWindow = 30 * time.Second
@@ -181,6 +182,7 @@ type simPath struct {
 	conns map[*simConn]struct{}
 	// silentDelivered counts datagrams that reached silentService.
 	silentDelivered atomic.Int32
+	delayNextPost   *atomic.Bool
 	tcpTries        []time.Time
 	udpTries        []time.Time
 }
@@ -555,8 +557,8 @@ func (p *simPath) serve(c *simConn, info *infoProfile) {
 		}
 		r := bufio.NewReader(server)
 		if c.service {
-			req := make([]byte, requestSize)
-			if _, err := io.ReadFull(r, req); err != nil {
+			req := readServiceRequest(r, c.foreground && p.delayNextPost != nil)
+			if req == nil {
 				return
 			}
 			if info != nil {
@@ -642,6 +644,13 @@ func (p *simPath) respond(c *simConn, req []byte, closed <-chan struct{}) (silen
 		return silenced
 	}
 	id := binary.BigEndian.Uint64(req[1:9])
+	if c.foreground && p.delayNextPost != nil {
+		if p.delayNextPost.Swap(false) && !wait0(slowPostWait, closed) {
+			return true
+		}
+		silenced, _ = p.send(c, append([]byte(postResponseHeader), frame(shortSize, id, p.id)...))
+		return silenced
+	}
 	switch req[0] {
 	case 'L':
 		if !wait0(longPollWait, closed) {
@@ -1008,6 +1017,39 @@ func (sc *scenario) shortSize() int {
 	return shortSize
 }
 
+var (
+	postRequestHeader  = fmt.Sprintf("POST / HTTP/1.1\r\nHost: service.test\r\nContent-Length: %d\r\n\r\n", requestSize)
+	postResponseHeader = fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", shortSize)
+)
+
+func readServiceRequest(r *bufio.Reader, post bool) []byte {
+	var body io.Reader = r
+	if post {
+		req, err := http.ReadRequest(r)
+		if err != nil || req.Method != http.MethodPost || req.ContentLength != requestSize {
+			return nil
+		}
+		defer req.Body.Close()
+		body = req.Body
+	}
+	b := make([]byte, requestSize)
+	if _, err := io.ReadFull(body, b); err != nil {
+		return nil
+	}
+	return b
+}
+
+func readPostHeader(r io.Reader, deadline time.Time) error {
+	header := make([]byte, len(postResponseHeader))
+	if _, err := io.ReadFull(r, header); err != nil {
+		return fmt.Errorf("read: %w", deadlineErr(err, deadline))
+	}
+	if string(header) != postResponseHeader {
+		return fmt.Errorf("integrity: invalid HTTP response")
+	}
+	return nil
+}
+
 func shortAttempt(g A.Outbound, j *journal, id uint64, start time.Time, timeout time.Duration, sc *scenario, stop <-chan struct{}, idle *sync.WaitGroup) (egress byte, err error) {
 	deadline := start.Add(timeout)
 	conn, err := dialGuarded(g, j, start, deadline)
@@ -1036,8 +1078,16 @@ func shortAttempt(g A.Outbound, j *journal, id uint64, start time.Time, timeout 
 	kind := cmp.Or(sc.requestKind, byte('S'))
 	req := request(kind, id)
 	binary.BigEndian.PutUint64(req[9:], id)
+	if kind == 'H' {
+		req = append([]byte(postRequestHeader), req...)
+	}
 	if _, err := conn.Write(req); err != nil {
 		return 0, fmt.Errorf("write: %w", deadlineErr(err, deadline))
+	}
+	if kind == 'H' {
+		if err := readPostHeader(conn, deadline); err != nil {
+			return 0, err
+		}
 	}
 	resp := make([]byte, sc.shortSize())
 	if kind == 'U' {
@@ -2314,8 +2364,12 @@ func runTrialBubble(t *testing.T, sc scenario, seed uint64, logw io.Writer) resu
 	tr := &trial{sc: sc, j: &journal{paths: len(sc.paths)}, faulted: map[byte]bool{}, restoredAt: map[byte]time.Time{}}
 	mgr := &simManager{outbounds: map[string]A.Outbound{}}
 	var labels []string
+	var delayNextPost atomic.Bool
 	for i, spec := range sc.paths {
 		p := newProtocolPath(byte(i+1), spec, seed, cmp.Or(sc.protocols[spec.label], "shadowsocks"))
+		if sc.requestKind == 'H' {
+			p.delayNextPost = &delayNextPost
+		}
 		p.probeJitter = sc.jitter
 		p.tcp, p.udp = &tr.tcp, &tr.udp
 		tr.paths = append(tr.paths, p)
@@ -2341,6 +2395,9 @@ func runTrialBubble(t *testing.T, sc scenario, seed uint64, logw io.Writer) resu
 	}
 	activate := func(inc *simPath) {
 		tr.tFault, tr.incumbent, tr.measured = time.Now(), inc, true
+		if sc.requestKind == 'H' {
+			delayNextPost.Store(true)
+		}
 		target := inc
 		if sc.fixed != 0 {
 			target = tr.paths[sc.fixed-1]
@@ -2599,6 +2656,9 @@ func runTrialBubble(t *testing.T, sc scenario, seed uint64, logw io.Writer) resu
 	case sc.control > 0:
 		tr.trialEnd = tr.tFault.Add(sc.control)
 		tr.observeEnd()
+		if delayNextPost.Load() {
+			tr.fixtureFailed("no delayed POST")
+		}
 		res = tr.judgeControl(tr.tFault, tr.trialEnd)
 	case sc.restoreAfter > 0:
 		restored := tr.awaitRestoration(tr.tFault.Add(recoveryBudget))

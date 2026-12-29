@@ -353,7 +353,7 @@ func (r *connReport) checkFallbackRead() {
 }
 
 func (r *connReport) checkStalledRead(since time.Time) {
-	if r.stream == nil || r.destKey == 0 || !r.confirms() || !r.stream.Reading() {
+	if r.stream == nil || r.destKey == 0 || !r.confirms() || !r.stream.Reading() || r.stream.StartsWithHTTPMethod() {
 		return
 	}
 	s := r.s
@@ -371,7 +371,7 @@ func (r *connReport) checkStalledRead(since time.Time) {
 	s.probeTCPReplacementsLocked(r.origin.out.Tag(), since)
 	time.AfterFunc(streakProbeWait, func() {
 		s.access.Lock()
-		ok := r.armReadRetryLocked(since)
+		ok := r.canRetryReadLocked(since) && r.reserveReadRetryLocked(since)
 		s.access.Unlock()
 		if ok && r.stream.Reading() && r.stream.AwaitingFirstResponse(time.Now(), dataplane.UnansweredAfter) {
 			r.stream.Close()
@@ -387,14 +387,12 @@ func (r *connReport) canRetryReadLocked(since time.Time) bool {
 		s.streakReleaseAllowedLocked(N.NetworkTCP, o.out.Tag(), since) && !s.detector.outageSuspectedLocked()
 }
 
-func (r *connReport) armReadRetryLocked(since time.Time) bool {
-	if !r.canRetryReadLocked(since) {
+func (r *connReport) reserveReadRetryLocked(since time.Time) bool {
+	// An HTTP server may still be processing the request. Closing the stream
+	// could prompt the caller to submit it twice.
+	if r.stream.StartsWithHTTPMethod() {
 		return false
 	}
-	return r.reserveReadRetryLocked(since)
-}
-
-func (r *connReport) reserveReadRetryLocked(since time.Time) bool {
 	s := r.s
 	now := time.Now()
 	t := s.trialsLocked(N.NetworkTCP)

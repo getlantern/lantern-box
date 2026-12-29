@@ -1261,9 +1261,11 @@ func listenScripted(obs map[string]*grouptest.Outbound, handles map[string][]*sc
 	}
 }
 
-func isClosed(c *scriptedPacketConn) bool {
+func isClosed(c *scriptedPacketConn) bool { return channelClosed(c.closed) }
+
+func channelClosed(closed <-chan struct{}) bool {
 	select {
-	case <-c.closed:
+	case <-closed:
 		return true
 	default:
 		return false

@@ -185,7 +185,7 @@ func TestProtocolBiasOnlyOnRecovery(t *testing.T) {
 }
 
 func TestRecoveryFallbackRead(t *testing.T) {
-	for _, mode := range []string{"blocked", "answered", "unknown destination", "different destination", "unvalidated", "network change", "other traffic", "late read", "outage"} {
+	for _, mode := range []string{"blocked", "answered", "unknown destination", "different destination", "unvalidated", "network change", "other traffic", "late read", "outage", "slow GET"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s, _ := passingProbesGroup(t, "a", "b", "c")
@@ -222,7 +222,11 @@ func TestRecoveryFallbackRead(t *testing.T) {
 				raw := newScriptedConn()
 				conn := s.stream("tcp", dest).wrap(raw, o, nil)
 				defer conn.Close()
-				_, err := conn.Write([]byte("hello"))
+				request := "hello"
+				if mode == "slow GET" {
+					request = "GET / HTTP/1.1\r\nHost: service.test\r\n\r\n"
+				}
+				_, err := conn.Write([]byte(request))
 				require.NoError(t, err)
 				if mode == "late read" {
 					time.Sleep(dataplane.EarlyConfirmAfter - time.Millisecond)
@@ -231,11 +235,7 @@ func TestRecoveryFallbackRead(t *testing.T) {
 				synctest.Wait()
 				time.Sleep(time.Until(o.setupStarted.Add(dataplane.EarlyConfirmAfter + time.Millisecond)))
 				synctest.Wait()
-				select {
-				case <-raw.closed:
-					t.Fatal("fallback closed before its grace period")
-				default:
-				}
+				require.False(t, channelClosed(raw.closed), "fallback closed before its grace period")
 				switch mode {
 				case "answered":
 					raw.reads <- scriptedRead{data: []byte("x")}
@@ -251,14 +251,13 @@ func TestRecoveryFallbackRead(t *testing.T) {
 				synctest.Wait()
 				time.Sleep(fallbackReadGrace)
 				synctest.Wait()
-				closed := false
-				select {
-				case <-raw.closed:
-					closed = true
-				default:
-				}
+				closed := channelClosed(raw.closed)
 				require.Equal(t, mode == "blocked", closed)
 				require.Equal(t, "b", s.selected("tcp"))
+				if mode == "slow GET" {
+					_, ok := s.takeTrial("tcp", key)
+					require.False(t, ok)
+				}
 				if closed {
 					trial, ok := s.takeTrial("tcp", key)
 					require.True(t, ok)

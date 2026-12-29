@@ -19,7 +19,6 @@ import (
 
 	"github.com/getlantern/glamour"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/protocol/socks"
@@ -205,13 +204,6 @@ func runHysteria2X(t *testing.T, serverExtra, clientExtra string) *recordingUDPR
 func isQUICv1Initial(b []byte) bool {
 	return len(b) >= 1200 && b[0]&0xf0 == 0xc0 &&
 		b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 1
-}
-
-func mustOptions(ctx context.Context, t *testing.T, raw string) option.Options {
-	t.Helper()
-	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(raw))
-	require.NoError(t, err)
-	return opts
 }
 
 // recordingUDPRelay forwards one client flow to the server and keeps a copy of

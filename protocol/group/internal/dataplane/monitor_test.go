@@ -22,6 +22,27 @@ import (
 
 type dataPlaneHooks = grouptest.MonitorHooks[IOState]
 
+func TestStreamHTTPMethod(t *testing.T) {
+	for _, method := range []string{"GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"} {
+		for split := 1; split <= len(method); split++ {
+			var stream Stream
+			stream.noteFirstWrite([]byte(method[:split]))
+			require.False(t, stream.StartsWithHTTPMethod())
+			first := stream.FirstWrite()
+			stream.noteFirstWrite([]byte(method[split:] + " / HTTP/1.1\r\n"))
+			require.True(t, stream.StartsWithHTTPMethod(), "%s split at %d", method, split)
+			require.Equal(t, first, stream.FirstWrite())
+		}
+	}
+	for _, opening := range []string{"GETX ", "POST\x00", "\x16\x03\x01", "xGET ", "POT "} {
+		var stream Stream
+		for _, b := range []byte(opening + "GET /") {
+			stream.noteFirstWrite([]byte{b})
+		}
+		require.False(t, stream.StartsWithHTTPMethod(), "%q", opening)
+	}
+}
+
 func refusedErr() error {
 	return &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}
 }

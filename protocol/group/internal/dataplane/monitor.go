@@ -115,8 +115,6 @@ type watchdog struct {
 	slowPending   bool
 	noResponseAt  time.Time
 	firstWriteAt  time.Time // guarded by ioMu
-	// wroteFirst is set once firstWriteAt is.
-	wroteFirst atomic.Bool
 	// udp is a UDP handle's exchanges, nil for a stream.
 	udp                  *datagramExchanges
 	readBytes            atomic.Uint64
@@ -444,28 +442,70 @@ func (w *Stream) AwaitingFirstResponse(now time.Time, minWait time.Duration) boo
 
 // noteWriteStarting starts waiting for a response as a write begins, since a
 // first write can block on a deferred handshake while its caller waits.
-func (w *watchdog) noteWriteStarting() {
-	if w.stalled.Load() {
-		return
-	}
+func (w *Stream) noteWriteStarting(p []byte) {
 	if w.UnansweredAfter > 0 {
-		w.noteFirstWrite()
+		w.noteFirstWrite(p)
 	}
-	if w.needsResponseTracking() {
+	if !w.stalled.Load() && w.needsResponseTracking() {
 		w.startFirstResponseTimer()
 	}
 }
 
-func (w *watchdog) noteFirstWrite() {
-	if w.wroteFirst.Load() {
+func (w *Stream) noteFirstWrite(p []byte) {
+	if w.prefixDone.Load() {
 		return
 	}
 	w.ioMu.Lock()
 	defer w.ioMu.Unlock()
 	if w.firstWriteAt.IsZero() {
+		if w.stalled.Load() {
+			return
+		}
 		w.firstWriteAt = time.Now()
-		w.wroteFirst.Store(true)
 	}
+	if !w.prefixDone.Load() && w.method.consume(p) {
+		w.prefixDone.Store(true)
+	}
+}
+
+// A methodPrefix tracks candidate methods across writes without retaining request bytes.
+type methodPrefix struct {
+	possible uint16
+	offset   uint8
+}
+
+func (m *methodPrefix) consume(p []byte) bool {
+	if m.offset == 0 && len(p) > 0 && (p[0] < 'A' || p[0] > 'Z') {
+		return true
+	}
+	methods := [...]string{"GET ", "HEAD ", "POST ", "PUT ", "DELETE ", "CONNECT ", "OPTIONS ", "TRACE ", "PATCH "}
+	if m.offset == 0 {
+		m.possible = 1<<len(methods) - 1
+	}
+	for i, method := range methods {
+		bit := uint16(1 << i)
+		if m.possible&bit == 0 {
+			continue
+		}
+		rest := method[m.offset:]
+		n := min(len(rest), len(p))
+		if string(p[:n]) != rest[:n] {
+			m.possible &^= bit
+		} else if n == len(rest) {
+			return true
+		}
+	}
+	if m.possible == 0 {
+		return true
+	}
+	m.offset += uint8(len(p))
+	return false
+}
+
+// StartsWithHTTPMethod reports whether the stream opened with a recognized
+// HTTP method followed by a space. Tracking requires a positive UnansweredAfter.
+func (w *Stream) StartsWithHTTPMethod() bool {
+	return w.prefixDone.Load() && w.method.possible != 0
 }
 
 // datagramWait identifies the wait a send began or joined, the send's place
@@ -748,7 +788,8 @@ func (w *watchdog) reportUnanswered(waitingSince time.Time, dest string) {
 }
 
 // closeUnanswered can request a probe before UnansweredAfter, but only
-// a full wait counts as a miss. Idle keep-alive connections are exempt.
+// a full wait counts as a miss. After a short reply, a parked read can
+// still look like an interrupted transfer.
 func (w *watchdog) closeUnanswered() {
 	if w.UnansweredAfter <= 0 || w.peerClosed.Load() {
 		return
@@ -855,6 +896,9 @@ func (w *watchdog) fireResetFailure(cause error) {
 type Stream struct {
 	net.Conn
 	watchdog
+	// ioMu protects method until prefixDone publishes the immutable result.
+	prefixDone atomic.Bool
+	method     methodPrefix
 }
 
 // NewStream wraps c with independent stall and response tracking. Set optional thresholds before the first I/O.
@@ -906,7 +950,7 @@ func (d *Stream) Read(p []byte) (int, error) {
 // Write starts tracking the first request before a potentially blocking write.
 func (d *Stream) Write(p []byte) (int, error) {
 	if len(p) > 0 {
-		d.noteWriteStarting()
+		d.noteWriteStarting(p)
 	}
 	n, err := d.Conn.Write(p)
 	d.noteIO(n, err, false)

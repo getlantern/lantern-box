@@ -312,7 +312,7 @@ func (s *MutableAutoSelect) newProbeWaiterLocked(filtered bool) *probeWaiter {
 		if state == nil {
 			continue
 		}
-		beh := s.behaviorOf(state.outbound)
+		beh := behaviorFor(state.outbound.Type())
 		if beh.excludeFromPool || beh.lastResort {
 			continue
 		}
@@ -397,7 +397,7 @@ func (s *MutableAutoSelect) evaluateProbesLocked(waiter *probeWaiter) {
 	// member counts, so one added or re-added meanwhile isn't overlooked.
 	for _, tag := range s.tags {
 		state := s.members[tag]
-		if state == nil || state.outcome == nil || s.behaviorOf(state.outbound).lastResort || s.scheduler.stuckProbeLocked(state.outbound) {
+		if state == nil || state.outcome == nil || behaviorFor(state.outbound.Type()).lastResort || s.scheduler.stuckProbeLocked(state.outbound) {
 			continue
 		}
 		outcome := state.outcome

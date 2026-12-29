@@ -61,13 +61,9 @@ func (e *decisionEngine) selectMember(network, sticky string, pool, candidates [
 	}
 	if best.tag != sticky {
 		delay = delayContender(pool, sticky, heldOff)
-		measured := best
-		if heldOff(best.tag) {
-			measured = delay
-		}
 		switch {
-		case measured.tag != "" && (current.delayMs == 0) != (measured.delayMs == 0) && !streakOnly(measured) && !(current.delayMs > 0 && measured.probeFailed):
-			return decision{candidate: measured, reason: switchReason{text: "unmeasured"}}
+		case delay.tag != "" && (current.delayMs == 0) != (delay.delayMs == 0) && !streakOnly(delay) && !(current.delayMs > 0 && delay.probeFailed):
+			return decision{candidate: delay, reason: switchReason{text: "unmeasured"}}
 		case current.lastResort && !best.lastResort && best.demote <= current.demote:
 			return decision{candidate: best, reason: switchReason{text: "last resort no longer needed"}}
 		case current.demote > best.demote && e.pastRetention(current):

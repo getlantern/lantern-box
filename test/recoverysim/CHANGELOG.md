@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Added K21 to cover a single slow HTTP POST after quick replies. K20's
+  repeated long polls keep refreshing the timeout history. Before the fix,
+  K21 seeds 1–3 passed on main but lost the request and changed exits on
+  the selector branch. With the fix, those seeds passed both K21 and the
+  existing R06 patient-caller recovery check.
+  Isolated the HTTP framing in fixture helpers to keep the shared exchange
+  logic readable. The wire format, delay and scoring are unchanged.
+- Restored the selector's recovery limitations and trial exit-IP example
+  in the guide so the documented behavior matches the rebased selector.
+  Documented why X05, D02 and Z28 still fail and when slow HTTP requests
+  leave the stalled-read recovery window available.
+
 - The reply pattern now covers all eight bytes of the attempt ID. Previously,
   changing a late UDP reply's ID to the current ID could satisfy the current
   exchange, and the reverse could hide corruption as a late reply. Both

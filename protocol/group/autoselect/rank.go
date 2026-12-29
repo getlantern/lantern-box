@@ -244,12 +244,11 @@ func (s *MutableAutoSelect) splitHealthyForLocked(ranked []rankedCandidate, netw
 // rankLocked requires s.access to be held.
 func (s *MutableAutoSelect) rankLocked(now time.Time) []rankedCandidate {
 	return s.decisions.rank(s.tags, s.hist, func(tag string) (rankedCandidate, bool) {
-
 		state := s.members[tag]
 		if state == nil {
 			return rankedCandidate{}, false
 		}
-		beh := s.behaviorOf(state.outbound)
+		beh := behaviorFor(state.outbound.Type())
 		if beh.excludeFromPool {
 			return rankedCandidate{}, false
 		}

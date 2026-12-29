@@ -87,6 +87,7 @@ func additionalScenarios() []scenario {
 		{id: "K11-freeze.aborts-1s", work: persistentTCP, paths: pair(true), activate: freezeInc(16 << 10), cancelInterval: time.Second},
 		{id: "K12-freeze.aborts-200ms", work: persistentTCP, paths: pair(true), activate: freezeInc(16 << 10), cancelInterval: 200 * time.Millisecond},
 		{id: "K20-plaintext.long-poll", work: shortTCP, paths: pool(), activate: noFault, control: 10 * time.Minute, strict: true, requestKind: 'L', pacing: longPollWait, clientTimeout: time.Minute},
+		{id: "K21-plaintext.isolated-post", work: shortTCP, paths: pair(true), activate: noFault, control: time.Minute, strict: true, requestKind: 'H', clientTimeout: patientTimeout, minSuccesses: 45},
 		{id: "K30-plaintext.upload", work: shortTCP, paths: pool(), activate: noFault, control: 10 * time.Minute, strict: true, requestKind: 'U', pacing: uploadChunks * uploadInterval, clientTimeout: time.Minute, warmup: 105 * time.Second},
 		{id: "V01-persistent.single-freeze", work: persistentTCP, paths: near, protocols: mixed, activate: freezeInc(16 << 10), requireBest: true},
 		{id: "V02-short.single-silent", work: shortTCP, paths: near, protocols: mixed, activate: appBlackholeInc, probes: probesUp, requireBest: true},
