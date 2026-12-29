@@ -888,6 +888,13 @@ A single lantern-box instance can serve multiple protocols. Just put them all in
 
 ---
 
+## Selector recovery tests
+
+Run `make recoverysim-compare BASE=main` to check the working tree against
+the same simulated outages, traffic and exit-IP changes on `main`. The
+[recovery simulator guide](test/recoverysim/README.md) explains how to
+reproduce a trial, interpret failures and run the full comparison.
+
 ## E2E Testing
 
 The E2E test suite spins up a DigitalOcean droplet, deploys lantern-box, and runs traffic through ALGeneva, Samizdat, and WATER.

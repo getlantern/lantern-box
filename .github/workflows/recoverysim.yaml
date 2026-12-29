@@ -1,0 +1,68 @@
+name: Recovery simulation
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Git revision to compare against
+        default: origin/main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Download dependencies
+        env:
+          TOKEN: ${{ secrets.CI_PRIVATE_REPOS_GH_TOKEN }}
+        run: |
+          if [[ -n "$TOKEN" ]]; then
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="url.https://${TOKEN}:x-oauth-basic@github.com/.insteadOf"
+            export GIT_CONFIG_VALUE_0=https://github.com/
+          fi
+          go mod download
+          # Later steps have no credentials, so fetch the baseline's modules now too.
+          commit=$(git rev-parse --verify --end-of-options "$BASE^{commit}")
+          base=$(mktemp -d)
+          git show "$commit:go.mod" > "$base/go.mod"
+          git show "$commit:go.sum" > "$base/go.sum"
+          cd "$base" && go mod download
+      - name: Test fixtures, judges and comparison
+        run: go test -count=1 ./test/recoverysim
+      - name: Compare selector changes
+        if: github.event_name == 'pull_request'
+        env:
+          RECOVERYSIM_SEEDS: 1-5
+        run: |
+          affected=$(./test/recoverysim/run.sh affected "$BASE")
+          if [[ -z "$affected" ]]; then
+            exit 0
+          fi
+          make recoverysim-compare
+      - name: Compare all recovery and landing trials
+        if: github.event_name == 'workflow_dispatch'
+        run: make recoverysim-full
+      - name: Save comparison reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-results
+          path: build/recoverysim/
+          if-no-files-found: ignore
+          retention-days: 7

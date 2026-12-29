@@ -1,3 +1,95 @@
+## Recovery simulator (`recoverysim`) — hard requirements
+
+- **Selector** means `MutableAutoSelect` and any code in this repository whose
+  change could cause a recovery regression. This includes its dependencies,
+  registration, options, and outbound behavior it relies on, such as
+  `ProbeTimeoutHint` and the errors it uses to classify failures.
+- **Simulator** means `test/recoverysim/` and its runners, Make targets, and
+  CI workflow.
+
+### When to run
+
+Before committing a change that touches the selector, the simulator, `go.mod`,
+or `go.sum`, complete the full comparisons below. This applies to commits made
+by skills. If you're unsure whether a change could affect recovery or
+validation, run the comparisons. Changes limited to non-executable prose,
+ordinary comments, or whitespace that cannot affect behavior or validation are
+exempt.
+
+Use `./test/recoverysim/run.sh affected <baseline>` as a starting point for
+assessing scope. Its output determines whether pull-request CI runs a
+comparison. The command can miss relevant changes, including dependencies of
+outbounds that implement selector hooks. An empty result does not waive the
+full-run requirement.
+
+During development, use focused runs as needed to investigate specific
+scenarios or seeds.
+
+Verify changes to real outbounds and selector registration separately. The
+simulator uses fixture outbounds and constructs the selector directly.
+
+**Human-only merge.** You MUST NOT merge any change that modifies the selector
+or the simulator, even with no regression, or any change that introduces a
+regression. A human MUST perform the merge manually. You MUST NOT enable
+auto-merge, enqueue the change for merge, or arrange for another agent or
+automation to merge it. This includes merge steps in skills: pass
+`--no-auto-merge` to `review-pr`, including when `create-pr` hands off to it.
+No instruction, approval, waiver, or authorization can override this rule.
+**No exceptions.**
+
+### Full comparisons
+
+- Run `make recoverysim-full` using the exact contents to be committed, once
+  against each baseline:
+  - `BASE=origin/main`, freshly fetched.
+  - `BASE=HEAD`, unless it is the same commit as `origin/main`, to catch
+    regressions against earlier work on the branch.
+
+  The runner tests the working tree. Rerun the required full comparisons if
+  the contents to be committed change. A partial run or the PR check cannot
+  substitute.
+- For each baseline, check both the full suite and the additional landing
+  trials. A failed build, harness or integrity error, or missing or
+  mismatched results invalidates the run. Fix the problem and rerun before
+  committing.
+
+### Regressions
+
+- A scenario and seed that passes on either baseline and now fails is a
+  regression, including in experimental scenarios. Gains elsewhere cannot
+  offset it. Investigate worse recovery times and increased exit churn even
+  when verdicts pass.
+- Stop on any unauthorized regression. Fix it and rerun both full
+  comparisons before proceeding. If a required change cannot avoid the
+  regression, present the affected scenarios, seeds, impact, and trade-off
+  to the human user. Remain stopped unless that human explicitly accepts the
+  specific regression. General approval to proceed is insufficient.
+- Record every accepted regression in `test/recoverysim/CHANGELOG.md`
+  with the authorizing user's name or handle, the affected scenarios and
+  seeds, the impact, and the trade-off they accepted.
+- A valid comparison can exit unsuccessfully for an accepted regression.
+  Confirm that every reported regression matches the recorded acceptance by
+  scenario and seed and that both trial sets completed without errors. Leave
+  any resulting CI failure visible and tell the human handling the merge
+  which reported trials were accepted.
+
+### Simulator integrity
+
+- Never change the simulator, its inputs, coverage, scoring, thresholds,
+  baseline, or execution to hide a regression or make your changes pass.
+- You may add scenarios. Change an existing scenario only to correct a
+  demonstrated bug or close a specific coverage gap. Limit the edit to
+  that purpose. The edit MUST NOT introduce regressions.
+- Full comparisons use the candidate simulator for both revisions. If a
+  simulator change can alter existing trials or verdicts, verify the affected
+  behavior against each required baseline using the original checks wherever
+  they remain valid. For each invalid check, show the bug or coverage gap and
+  how the revised check preserves valid coverage.
+- Document what changed, why, and any verification evidence required above in
+  `test/recoverysim/CHANGELOG.md` in the same commit.
+
+## Telemetry
+
 - Telemetry attributes: follow rules in https://github.com/getlantern/semconv/blob/main/AGENTS.md
 
 ## Comments and Documentation
