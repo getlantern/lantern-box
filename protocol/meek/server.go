@@ -1,6 +1,7 @@
 package meek
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -15,12 +16,9 @@ import (
 
 // ServerConfig configures a Server.
 type ServerConfig struct {
-	// Upstream is dialed for each new session and gets the bytes the
-	// client posts; bytes from the upstream flow back as response
-	// bodies. The server pipes bytes verbatim and is agnostic to the
-	// upstream protocol, but the bundled meek outbound opens each session
-	// with a SOCKS5 CONNECT, so a SOCKS5 proxy on the same host
-	// (e.g. microsocks at "127.0.0.1:1080") is the expected deployment.
+	// Upstream is the TCP address that receives each session verbatim and so
+	// decides which destinations a client can reach. When empty, the server
+	// answers the SOCKS5 CONNECT that opens each session itself.
 	Upstream string
 
 	// MaxBodyBytes caps both the request-body the server accepts (larger
@@ -43,12 +41,13 @@ type ServerConfig struct {
 	// Dialer optionally overrides net.Dial for upstream connections.
 	Dialer func(network, address string) (net.Conn, error)
 
-	// AuthToken, when non-empty, is a shared secret every request must
-	// present in the X-Meek-Auth header. Without it the server is an
-	// open relay into Upstream — anyone who reaches the endpoint can
-	// create sessions and tunnel arbitrary traffic — so production
-	// deployments on a public/fronted hostname MUST set it. Empty
-	// disables the check (intended only for local tests).
+	// DialDestination dials CONNECT destinations when Upstream is empty. The
+	// default refuses non-public addresses and this host's own, on the
+	// resolved address of each connection attempt.
+	DialDestination func(ctx context.Context, network, address string) (net.Conn, error)
+
+	// AuthToken, when non-empty, must match the X-Meek-Auth header of every
+	// POST request.
 	AuthToken string
 
 	Logger *slog.Logger
@@ -68,6 +67,9 @@ func (c *ServerConfig) defaults() {
 		c.Dialer = func(network, address string) (net.Conn, error) {
 			return net.DialTimeout(network, address, 10*time.Second)
 		}
+	}
+	if c.DialDestination == nil {
+		c.DialDestination = newPublicDialer(nil, net.InterfaceAddrs).DialContext
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -89,9 +91,6 @@ type Server struct {
 // NewServer constructs a Server and starts the session reaper goroutine.
 // Call Close to stop the reaper and tear down all sessions.
 func NewServer(cfg ServerConfig) (*Server, error) {
-	if cfg.Upstream == "" {
-		return nil, errors.New("meek server: Upstream required")
-	}
 	cfg.defaults()
 	s := &Server{
 		cfg:      cfg,
@@ -240,16 +239,22 @@ func (s *Server) getOrCreateSession(sid string) (*session, bool, error) {
 	}
 	s.mu.Unlock()
 
-	conn, err := s.cfg.Dialer("tcp", s.cfg.Upstream)
-	if err != nil {
-		return nil, false, fmt.Errorf("dial upstream %s: %w", s.cfg.Upstream, err)
+	var upstream io.ReadWriteCloser
+	if s.cfg.Upstream == "" {
+		upstream = newConnectConn(s.cfg.DialDestination, s.cfg.Logger, sid)
+	} else {
+		conn, err := s.cfg.Dialer("tcp", s.cfg.Upstream)
+		if err != nil {
+			return nil, false, fmt.Errorf("dial upstream %s: %w", s.cfg.Upstream, err)
+		}
+		upstream = conn
 	}
-	sess = newSession(sid, conn)
+	sess = newSession(sid, upstream)
 	go sess.readPump(s.cfg.MaxBodyBytes * 4)
 
 	s.mu.Lock()
 	if existing, ok := s.sessions[sid]; ok {
-		conn.Close()
+		upstream.Close()
 		existing.touch()
 		s.mu.Unlock()
 		return existing, false, nil
@@ -312,7 +317,7 @@ func (s *Server) SessionCount() int {
 
 type session struct {
 	id       string
-	upstream net.Conn
+	upstream io.ReadWriteCloser
 
 	mu           sync.Mutex
 	pending      []byte
@@ -349,7 +354,7 @@ var errUpstreamClosed = errors.New("meek: upstream closed")
 // finish. Anything else is surfaced as an error, which is the honest answer.
 var errUpstreamBroken = errors.New("meek: upstream failed")
 
-func newSession(id string, upstream net.Conn) *session {
+func newSession(id string, upstream io.ReadWriteCloser) *session {
 	s := &session{
 		id:           id,
 		upstream:     upstream,
