@@ -122,15 +122,8 @@ func NewOutbound(
 	return o, nil
 }
 
-// DialContext opens a meek-tunneled TCP connection to destination.
-//
-// sing-box treats this as a terminal outbound and writes the application
-// stream straight into the returned conn, so the destination must be
-// conveyed to the meek server's upstream before we hand the conn back.
-// That upstream is a SOCKS5 proxy (microsocks in the standard
-// deployment), so we run a SOCKS5 CONNECT to destination over the tunnel
-// first; without it the upstream would read the application's opening
-// bytes as a malformed SOCKS handshake and the connection would fail.
+// DialContext returns a meek-tunneled TCP connection to destination after
+// completing a SOCKS5 CONNECT to it.
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if N.NetworkName(network) != N.NetworkTCP {
 		return nil, fmt.Errorf("meek: unsupported network %q", network)
@@ -156,15 +149,8 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	return conn, nil
 }
 
-// socks5ConnectSequenced performs the SOCKS5 no-auth CONNECT handshake over the
-// meek Conn with reads done via io.ReadFull. sing's socks.ClientHandshake5 reads
-// the replies byte-at-a-time through varbin's stub ReadByte (which issues a
-// 1-byte Read and ignores n); over the meek polling Conn that desyncs the
-// handshake — DialContext returns instantly while microsocks actually replies
-// 0x05 0xFF ("no acceptable methods"), and that rejection leaks into the
-// application stream so every transfer stalls. io.ReadFull tolerates short/zero
-// reads and the explicit method-select→reply→CONNECT→reply ordering matches what
-// microsocks requires (strict, no pipelining).
+// socks5ConnectSequenced completes a SOCKS5 no-auth CONNECT without pipelining
+// and tolerates short and zero-length reads.
 func socks5ConnectSequenced(conn net.Conn, dst M.Socksaddr) error {
 	// 1. Offer only NO_AUTH, then read the 2-byte method-select reply.
 	if err := socks5.WriteAuthRequest(conn, socks5.AuthRequest{Methods: []byte{socks5.AuthTypeNotRequired}}); err != nil {

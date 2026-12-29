@@ -61,10 +61,6 @@ func (m *mockRouter) RouteConnectionEx(ctx context.Context, conn net.Conn, metad
 func (m *mockRouter) RoutePacketConnectionEx(context.Context, N.PacketConn, adapter.InboundContext, N.CloseHandlerFunc) {
 }
 
-// TestInbound_HandleSocks_RoutesConnect drives the SOCKS5 no-auth CONNECT the
-// meek outbound sends (over a loopback pair, as the meek server does in prod)
-// and checks the inbound terminates it, routes to the right destination, and
-// pipes bytes — i.e. the microsocks-free data path works.
 func TestInbound_HandleSocks_RoutesConnect(t *testing.T) {
 	captured := make(chan adapter.InboundContext, 1)
 	router := &mockRouter{

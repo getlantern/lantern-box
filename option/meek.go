@@ -12,7 +12,7 @@ import "github.com/sagernet/sing-box/option"
 type MeekOutboundOptions struct {
 	option.DialerOptions
 
-	URL    string      `json:"url"`              // meek server URL (e.g. https://meek.dsa.akamai.getiantem.org/)
+	URL    string      `json:"url"`
 	Fronts []FrontSpec `json:"fronts"`           // candidate fronts
 	Header MeekHeaders `json:"header,omitempty"` // extra HTTP headers per request
 
@@ -38,10 +38,7 @@ type MeekHeaders map[string]string
 
 // MeekInboundOptions configures a meek server inbound: an HTTP meek-v1 endpoint
 // (plain HTTP — TLS and CDN fronting are terminated by Caddy/a CDN in front)
-// whose tunneled sessions are routed through sing-box. Each session opens with a
-// SOCKS5 CONNECT (as the bundled meek outbound sends), which the inbound
-// terminates in-process and hands to the router — so no external SOCKS5 proxy
-// (microsocks) is required, unlike the standalone cmd/meek-server.
+// whose tunneled sessions are routed through sing-box.
 type MeekInboundOptions struct {
 	option.ListenOptions
 

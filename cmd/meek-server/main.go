@@ -1,16 +1,10 @@
-// Command meek-server is a domain-frontable HTTP endpoint that
-// terminates the meek-v1 protocol and forwards each session's bytes to
-// a configured TCP upstream (typically a SOCKS5 inbound on localhost).
+// Meek-server serves the meek-v1 protocol over plain HTTP. It answers the
+// SOCKS5 CONNECT that opens each session and connects only to public addresses
+// other than its host's own.
 //
-// Deployment: runs behind a CDN (Akamai DSA, CloudFront alt-domain
-// distribution) that terminates TLS and forwards plain HTTP to the
-// server's --listen address. The CDN's inner Host header carries the
-// client's session over the fronted connection.
-//
-// Example, running on Linode behind nginx-as-TLS-terminator on :443
-// with a sing-box SOCKS5 inbound on localhost:1080:
-//
-//	meek-server -listen :8080 -upstream 127.0.0.1:1080
+// With -upstream it instead relays each session verbatim to that address,
+// whose listener then decides which destinations are reachable; that requires
+// -allow-unfiltered-upstream.
 package main
 
 import (
@@ -29,43 +23,83 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "meek-server: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	listen := flag.String("listen", ":8080", "address to listen on")
-	upstream := flag.String("upstream", "", "upstream TCP address (e.g. 127.0.0.1:1080)")
-	path := flag.String("path", "/", "URL path the server handles (other paths get 404)")
-	maxBody := flag.Int("max-body", 256*1024, "max request/response body bytes per poll (matches the client's 256 KiB default)")
-	holdoff := flag.Duration("holdoff", 50*time.Millisecond, "how long to wait for upstream bytes before responding")
-	idleTimeout := flag.Duration("idle-timeout", 5*time.Minute, "session idle reap threshold")
-	authToken := flag.String("auth-token", "", "shared secret required in the X-Meek-Auth header; empty disables auth (open relay — only for local testing)")
-	debug := flag.Bool("debug", false, "verbose logging")
-	flag.Parse()
+type options struct {
+	listen      string
+	upstream    string
+	path        string
+	maxBody     int
+	holdoff     time.Duration
+	idleTimeout time.Duration
+	authToken   string
+	debug       bool
+}
 
-	if *upstream == "" {
-		return errors.New("-upstream is required")
+func parseOptions(args []string) (options, error) {
+	var o options
+	var allowUnfilteredUpstream bool
+	fs := flag.NewFlagSet("meek-server", flag.ContinueOnError)
+	fs.StringVar(&o.listen, "listen", "127.0.0.1:8080", "address to listen on")
+	fs.StringVar(&o.upstream, "upstream", "", "relay each session verbatim to this TCP address (e.g. a SOCKS5 proxy) instead of dialing destinations in-process; requires -allow-unfiltered-upstream")
+	fs.BoolVar(&allowUnfilteredUpstream, "allow-unfiltered-upstream", false, "permit -upstream, whose target decides which destinations clients can reach, including this host and its private networks")
+	fs.StringVar(&o.path, "path", "/", "http.ServeMux pattern the server handles; one ending in / also matches every path below it")
+	fs.IntVar(&o.maxBody, "max-body", 256*1024, "max request/response body bytes per poll (matches the client's 256 KiB default)")
+	fs.DurationVar(&o.holdoff, "holdoff", 50*time.Millisecond, "how long to wait for upstream bytes before responding")
+	fs.DurationVar(&o.idleTimeout, "idle-timeout", 5*time.Minute, "session idle reap threshold")
+	fs.StringVar(&o.authToken, "auth-token", "", "shared secret required in the X-Meek-Auth header; empty disables the check")
+	fs.BoolVar(&o.debug, "debug", false, "verbose logging")
+	if err := fs.Parse(args); err != nil {
+		return options{}, err
+	}
+	// Flag parsing stops at the first positional argument, so any flag after
+	// one would be silently ignored.
+	if fs.NArg() > 0 {
+		return options{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	// http.Server listens on every interface, port 80, for an empty address.
+	if o.listen == "" {
+		return options{}, errors.New("-listen must not be empty")
+	}
+	if o.upstream != "" && !allowUnfilteredUpstream {
+		return options{}, errors.New("-upstream relays sessions to a proxy that meek-server cannot filter; " +
+			"drop -upstream to dial public destinations in-process, or pass -allow-unfiltered-upstream to accept that")
+	}
+	if o.upstream == "" && allowUnfilteredUpstream {
+		return options{}, errors.New("-allow-unfiltered-upstream is set without -upstream")
+	}
+	return o, nil
+}
+
+func run(args []string) error {
+	opts, err := parseOptions(args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
 	}
 
 	logLevel := slog.LevelInfo
-	if *debug {
+	if opts.debug {
 		logLevel = slog.LevelDebug
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 
-	if *authToken == "" {
-		logger.Warn("meek-server: -auth-token not set; running as an OPEN RELAY into the upstream (fine for local testing, never in production)")
+	if opts.upstream != "" {
+		logger.Warn("meek-server: relaying sessions to -upstream without filtering destinations", slog.String("upstream", opts.upstream))
 	}
 
 	srv, err := meek.NewServer(meek.ServerConfig{
-		Upstream:           *upstream,
-		MaxBodyBytes:       *maxBody,
-		ResponseHoldoff:    *holdoff,
-		SessionIdleTimeout: *idleTimeout,
-		AuthToken:          *authToken,
+		Upstream:           opts.upstream,
+		MaxBodyBytes:       opts.maxBody,
+		ResponseHoldoff:    opts.holdoff,
+		SessionIdleTimeout: opts.idleTimeout,
+		AuthToken:          opts.authToken,
 		Logger:             logger,
 	})
 	if err != nil {
@@ -74,13 +108,13 @@ func run() error {
 	defer srv.Close()
 
 	mux := http.NewServeMux()
-	mux.Handle(*path, srv)
+	mux.Handle(opts.path, srv)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "ok sessions=%d\n", srv.SessionCount())
 	})
 
 	httpServer := &http.Server{
-		Addr:    *listen,
+		Addr:    opts.listen,
 		Handler: mux,
 		// Bound slow/abusive clients. Generous vs meek's poll model: each POST
 		// sends its body then gets a response within ResponseHoldoff, so these
@@ -94,9 +128,9 @@ func run() error {
 	errCh := make(chan error, 1)
 	go func() {
 		logger.Info("meek-server starting",
-			slog.String("listen", *listen),
-			slog.String("upstream", *upstream),
-			slog.String("path", *path),
+			slog.String("listen", opts.listen),
+			slog.String("upstream", opts.upstream),
+			slog.String("path", opts.path),
 		)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err

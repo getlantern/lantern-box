@@ -36,10 +36,7 @@ func RegisterInbound(registry *inbound.Registry) {
 // The bundled meek outbound opens every session with a SOCKS5 CONNECT, so the
 // inbound runs a tiny in-process SOCKS5 acceptor on loopback as the meek
 // server's upstream: it terminates the CONNECT, extracts the destination, and
-// hands the post-CONNECT stream to the router. This replaces the external SOCKS5
-// proxy (microsocks) that the standalone cmd/meek-server relies on, so the data
-// plane is native sing-box (routing rules, the configured outbound, metrics all
-// apply).
+// hands the post-CONNECT stream to the router.
 type Inbound struct {
 	inbound.Adapter
 	ctx         context.Context
@@ -91,9 +88,6 @@ func NewInbound(
 		return nil, fmt.Errorf("meek: idle_timeout: %w", err)
 	}
 
-	// In-process SOCKS5 acceptor on loopback. The meek server dials this per
-	// session (replacing microsocks); handleSocks terminates the CONNECT and
-	// routes through sing-box. Loopback-only, so it isn't externally reachable.
 	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("meek: loopback socks listener: %w", err)
