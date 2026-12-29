@@ -114,7 +114,8 @@ func (s *MutableSelector) SelectOutbound(tag string) bool {
 	return ok
 }
 
-// warmSelected ignores the manual selector's default member while auto mode is active.
+// warmSelected warms the selected member only while this selector is active.
+// A mode change can precede selection of the new member.
 func (s *MutableSelector) warmSelected() {
 	mode := service.PtrFromContext[clashmode.Manager](s.ctx)
 	if mode == nil || mode.Mode() != s.Tag() {

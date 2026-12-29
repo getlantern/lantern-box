@@ -60,6 +60,11 @@ func TestMutableSelectorWarmsOnlyActiveSelection(t *testing.T) {
 				require.True(t, s.SelectOutbound("first"))
 				assert.Equal(t, 1, replacement.warmups)
 				assert.Zero(t, second.warmups, "switching modes must not warm the previous selection")
+				modes.SetMode("auto")
+				modes.SetMode("manual")
+				assert.Equal(t, 1, replacement.warmups, "wait for the explicit selection")
+				require.True(t, s.SelectOutbound(s.Now()))
+				assert.Equal(t, 2, replacement.warmups, "returning to the same tag must warm it again")
 				return
 			}
 			assert.Equal(t, 1, first.warmups)
