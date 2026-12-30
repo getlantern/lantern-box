@@ -130,15 +130,11 @@ jobs:
           # may narrow it for a scoped test; nothing else should.
           # 6 not added because luxembourg is a "special" region
           #
-          # 18 and 68 are deliberately absent: lantern-cloud has ZERO routes with
-          # provider_region_id 18 or 68, so importing there buys nothing and each import
+          # 68 (Chicago) is deliberately absent: no servers run there, and each import
           # occupies one of the few concurrent slots gcore grants the project (see
-          # MAX_INFLIGHT in deploy/packer/gcore-publish.sh). They are NOT excluded for
-          # being broken — both failed runs 32154320626/32158844992 reaped them with the
-          # same generic "not started within 10 minutes" scheduler message that also hit
-          # 30/64/76, and both regions do hold a healthy lantern-box image today. Add
-          # them back if we ever route there.
-          default_regions="196,184,180,176,164,152,148,140,136,128,124,116,108,104,100,92,88,84,80,76,64,50,46,34,30,26,14"
+          # MAX_INFLIGHT in deploy/packer/gcore-publish.sh). It is not broken. Add it
+          # back before routing there, or new servers boot its last, stale image.
+          default_regions="196,184,180,176,164,152,148,140,136,128,124,116,108,104,100,92,88,84,80,76,64,50,46,34,30,26,18,14"
           regions="${INPUT_REGIONS:-$default_regions}"
           echo "regions=$regions" >> "$GITHUB_OUTPUT"
           echo "gcore regions: $regions"
@@ -147,7 +143,7 @@ jobs:
           # strand those against the account's image quota with nothing left to collect
           # them. Retired regions only ever shrink this list's work, since there is
           # nothing new to find there.
-          retired_regions="18,68"
+          retired_regions="68"
           echo "prune_regions=${regions},${retired_regions}" >> "$GITHUB_OUTPUT"
           echo "gcore prune regions: ${regions},${retired_regions}"
           # Budgeted here because GitHub expressions have no arithmetic, so
@@ -307,7 +303,10 @@ jobs:
                 # The unfiltered pass can surface another project's public image that
                 # matches the prefix. Not ours to delete, not a failure.
                 echo "  Not ours to delete (403), skipping."
-              elif [ "$http_code" = "409" ]; then
+              elif [ "$http_code" = "409" ] ||
+                { [ "$http_code" = "400" ] && jq -e '.type == "resource-in-use"' <<<"$body" >/dev/null 2>&1; }; then
+                # Gcore reports this as a 409 or as a 400 of type "resource-in-use". Any
+                # other 400 is a real failure and falls through.
                 # Still referenced by a live volume, so gcore refuses — and it is right
                 # to. These are the images the running VPS boxes booted from; the whole
                 # point of keeping them is that deleting one is destructive. An image
@@ -318,7 +317,7 @@ jobs:
                 # Plain text, not ::notice::: a workflow command is only parsed at the
                 # start of a line, and this is routine steady state that would otherwise
                 # annotate every run for every in-use image. Matches the 404/403 lines.
-                echo "  Still in use by a live volume (409), skipping — it will prune once those boxes are replaced."
+                echo "  Still in use by a live volume (${http_code}), skipping — it will prune once those boxes are replaced."
               elif [ "$http_code" -ge 400 ]; then
                 # Body printed on its own indented lines rather than interpolated into
                 # the ::error::, which is a single line by definition: gcore's message
