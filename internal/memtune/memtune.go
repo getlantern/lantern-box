@@ -4,13 +4,14 @@
 //
 // The file is JSON:
 //
-//	{"memory_limit_bytes": 4294967296, "gc_percent": 50}
+//	{"memory_limit_bytes": 4294967296, "gc_percent": 50, "door": true}
 //
 // memory_limit_bytes is passed to debug.SetMemoryLimit as is (unlike sing-box's
 // experimental.debug.memory_limit, which is divided by 1.5). Either field may be
 // omitted to leave that setting at its baseline: the running config's
 // experimental.debug value, else the process's startup value. The baseline is
-// restored when the file is removed or a field is dropped.
+// restored when the file is removed or a field is dropped. door turns on
+// tracker/admission, which refuses new clients when memory is short.
 package memtune
 
 import (
@@ -45,6 +46,7 @@ const (
 type Settings struct {
 	MemoryLimitBytes *int64 `json:"memory_limit_bytes,omitempty"`
 	GCPercent        *int   `json:"gc_percent,omitempty"`
+	Door             bool   `json:"door,omitempty"`
 }
 
 func (s Settings) validate() error {
@@ -83,6 +85,13 @@ func New(path string, interval time.Duration) *Tuner {
 		interval = DefaultInterval
 	}
 	return &Tuner{path: path, interval: interval, startup: readRuntime()}
+}
+
+// Door returns the file's door setting.
+func (t *Tuner) Door() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.settings.Door
 }
 
 // Resync sets the baseline from the running config's debug options and

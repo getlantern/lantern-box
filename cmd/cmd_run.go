@@ -23,6 +23,7 @@ import (
 	lbotel "github.com/getlantern/lantern-box/otel"
 	"github.com/getlantern/lantern-box/peerrules"
 	"github.com/getlantern/lantern-box/protocol/unbounded/exit"
+	"github.com/getlantern/lantern-box/tracker/admission"
 	"github.com/getlantern/lantern-box/tracker/clientcontext"
 	"github.com/getlantern/lantern-box/tracker/datacap"
 	"github.com/getlantern/lantern-box/tracker/metrics"
@@ -99,7 +100,7 @@ func clientContextBounds() clientcontext.MatchBounds {
 
 // create builds and starts a box. closeTrackers must be called after the box
 // is closed.
-func create(configPath string, datacapURL string) (instance *box.Box, cancel context.CancelFunc, closeTrackers func(), debugOptions *option.DebugOptions, err error) {
+func create(configPath string, datacapURL string, door func() bool) (instance *box.Box, cancel context.CancelFunc, closeTrackers func(), debugOptions *option.DebugOptions, err error) {
 	boxCtx, options, err := readConfig(configPath)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("read config: %w", err)
@@ -122,6 +123,8 @@ func create(configPath string, datacapURL string) (instance *box.Box, cancel con
 	// Register Manager before trackers that call clientcontext.InfoFromConn,
 	// because it wraps the connection they inspect.
 	instance.Router().AppendTracker(clientCtxMgr)
+	// Before the metrics, so that a refused device isn't recorded as connected.
+	instance.Router().AppendTracker(admission.New(ctx, door, log.StdLogger()))
 
 	var closers []func()
 	closeTrackers = func() {
@@ -203,7 +206,7 @@ func run(configPath string, datacapURL string, memtuneFile string) error {
 	defer stopTuner()
 	tunerStarted := false
 	for {
-		instance, cancel, closeTrackers, debugOptions, err := create(configPath, datacapURL)
+		instance, cancel, closeTrackers, debugOptions, err := create(configPath, datacapURL, tuner.Door)
 		// Building the box applied the new config's debug options, even if
 		// it then failed to start.
 		tuner.Resync(debugOptions)

@@ -46,6 +46,20 @@ func TestResyncAppliesFileOverBaseline(t *testing.T) {
 	assert.Equal(t, 50, got.gcPercent, "an omitted field keeps the baseline")
 }
 
+func TestDoorFollowsFile(t *testing.T) {
+	withRuntime(t, 1<<30, 100)
+	path := filepath.Join(t.TempDir(), "runtime.json")
+	tuner := New(path, time.Hour)
+	tuner.Resync(nil)
+	assert.False(t, tuner.Door())
+	writeSettings(t, path, `{"door": true}`)
+	tuner.checkLocked(false)
+	assert.True(t, tuner.Door())
+	require.NoError(t, os.Remove(path))
+	tuner.checkLocked(false)
+	assert.False(t, tuner.Door())
+}
+
 func TestChangesAndRemovalFollowFile(t *testing.T) {
 	withRuntime(t, 1<<30, 100)
 	path := filepath.Join(t.TempDir(), "runtime.json")
