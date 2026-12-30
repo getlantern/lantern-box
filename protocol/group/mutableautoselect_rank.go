@@ -479,13 +479,12 @@ func (s *MutableAutoSelect) eligibleReplacementLocked(now time.Time, tag string)
 // findProbedReplacementLocked returns the highest-ranked member of
 // pool whose latest probe passed no earlier than since and
 // that has no recovery gate, or "" if there is none. A soft-demoted member is
-// returned only once every clean one has a probe outcome since since.
+// returned once each clean member has a recent result or skipped its probe.
 func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, pool []rankedCandidate, since time.Time) string {
 	cleanUndecided := false
 	for _, c := range pool {
 		if c.demote == demoteClean {
-			state := s.members[c.tag]
-			cleanUndecided = cleanUndecided || state == nil || state.outcome == nil || state.outcome.completed.Before(since)
+			cleanUndecided = cleanUndecided || s.needsReplacementProbeLocked(c.tag, since)
 		} else if cleanUndecided {
 			break
 		}

@@ -204,6 +204,19 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	if s.isClosed() {
 		return none, net.ErrClosed
 	}
+	// Background probes must not consume a trial or count as user traffic.
+	if adapter.IsBackgroundProbe(ctx) {
+		origin, err := s.selectOrigin(network, primaryRoute)
+		if err != nil {
+			return none, err
+		}
+		conn, err := k.dial(ctx, origin.out)
+		if err == nil && s.isClosed() {
+			conn.Close()
+			return none, net.ErrClosed
+		}
+		return conn, err
+	}
 	// A trial due goes first: the probes a release waits on can't decide.
 	trial, ok := s.takeTrial(network)
 	if !ok {

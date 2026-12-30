@@ -40,6 +40,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -67,11 +68,8 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 // Outbound is the consumer-side Unbounded outbound.
 //
-// Construction (NewOutbound) collects options and produces a zero-value
-// broflake tree. The WebRTC + QUIC machinery doesn't spin up until Start is
-// called at PostStart — that's when the tunnel's direct outbound is ready to
-// accept dials, so any earlier attempt would hit "no available network
-// interface" on Android.
+// Pool consumers discover peers on demand. A rooms-only consumer keeps
+// discovering while idle so its helper's availability stays visible.
 type Outbound struct {
 	outbound.Adapter
 	logger logger.ContextLogger
@@ -81,12 +79,17 @@ type Outbound struct {
 	egOpt  *UBClientcore.EgressOptions
 	tlsCfg *tlsProvider
 
-	// Set at Start():
-	broflakeConn *UBClientcore.BroflakeConn
-	dial         UBClientcore.SOCKS5Dialer
-	ui           UBClientcore.UI
-	ql           *UBClientcore.QUICLayer
-	uot          *uot.Client
+	mu         sync.Mutex
+	ready      bool
+	closed     bool
+	current    *consumer
+	startErr   error
+	retryAfter time.Time
+	newExits   func() *exitPaths
+	users      int
+	idle       *time.Timer
+	retention  time.Duration
+
 	// consumerSlots reports broflake's WebRTC slots. A rooms-only consumer
 	// reads it before each dial so it can fail at once when no helper is
 	// connected.
@@ -101,14 +104,8 @@ type Outbound struct {
 	// gated on a follow-up that adds a re-pairing API in broflake. See
 	// watchdog.go for the trip heuristic.
 	watchdog *dialWatchdog
-
-	// exits holds the volunteers' direct exits; nil when the outbound takes none.
-	exits *exitPaths
 }
 
-// tlsProvider carries the inputs needed to generate a TLS config lazily at
-// Start time, so a key-generation failure surfaces as a Start error rather
-// than an option-parsing error.
 type tlsProvider struct {
 	insecure   bool
 	ca         string
@@ -194,21 +191,18 @@ func NewOutbound(
 			[]string{N.NetworkTCP, N.NetworkUDP},
 			opts.DialerOptions,
 		),
-		logger: lg,
-		rtcOpt: rtcOpt,
-		bfOpt:  bfOpt,
-		egOpt:  egOpt,
+		logger:    lg,
+		retention: 2 * time.Minute,
+		watchdog:  newDialWatchdog(),
+		rtcOpt:    rtcOpt,
+		bfOpt:     bfOpt,
+		egOpt:     egOpt,
 		tlsCfg: &tlsProvider{
 			insecure:   opts.InsecureDoNotVerifyClientCert,
 			ca:         opts.EgressCA,
 			serverName: opts.EgressServerName,
 		},
 	}
-	o.uot = &uot.Client{
-		Dialer:  (*uotDialer)(o),
-		Version: uot.Version,
-	}
-	o.watchdog = newDialWatchdog()
 	if opts.DirectExit != nil && opts.DirectExit.ServerName != "" {
 		// nil in a build without with_quic.
 		allowlist, err := newPoolAllowlist(ctx, lg, opts.DirectExit.PoolAllowlist)
@@ -217,22 +211,47 @@ func NewOutbound(
 			lg.WarnContext(ctx, "unbounded direct exit pool allowlist ignored: ", err)
 			allowlist = nil
 		}
-		if exits := newExitPaths(ctx, lg, opts.DirectExit.ServerName, allowlist); exits != nil {
-			o.exits = exits
-			rtcOpt.OnExitPath = exits.onExitPath
-			rtcOpt.TakeExit = exits.takeExit
-		}
+		name := opts.DirectExit.ServerName
+		state := &exitPathState{}
+		o.newExits = func() *exitPaths { return newExitPaths(ctx, lg, name, allowlist, state) }
 	}
 	return o, nil
 }
 
-// Start brings broflake up and begins maintaining the QUIC connection to the
-// paired peer. Runs at PostStart so the tunnel's direct outbound is ready.
+// Start enables dialing at PostStart, when the tunnel interfaces are ready.
 func (o *Outbound) Start(stage adapter.StartStage) error {
 	if stage != adapter.StartStatePostStart {
 		return nil
 	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return net.ErrClosed
+	}
+	o.ready = true
+	if o.rtcOpt.ConsumerRoomsOnly {
+		return o.startLocked()
+	}
+	return nil
+}
 
+// startLocked shares a single startup attempt and its retry delay across concurrent dials.
+func (o *Outbound) startLocked() error {
+	if o.current != nil {
+		return nil
+	}
+	if o.startErr != nil && time.Now().Before(o.retryAfter) {
+		return o.startErr
+	}
+	o.startErr = o.startConsumerLocked()
+	if o.startErr != nil {
+		o.retryAfter = time.Now().Add(5 * time.Second)
+	}
+	return o.startErr
+}
+
+// startConsumerLocked starts discovery without waiting for a peer.
+func (o *Outbound) startConsumerLocked() error {
 	startCtx := context.Background()
 	o.logger.InfoContext(startCtx, "unbounded Start begin",
 		"tag", lbAdapter.RedactHelperTags(o.Tag()),
@@ -250,61 +269,44 @@ func (o *Outbound) Start(stage adapter.StartStage) error {
 		return fmt.Errorf("unbounded: build TLS config: %w", err)
 	}
 
-	bfConn, ui, err := UBClientcore.NewBroflake(o.bfOpt, o.rtcOpt, o.egOpt)
+	c := o.newConsumer()
+	bfConn, ui, err := UBClientcore.NewBroflake(o.bfOpt, &c.rtc, o.egOpt)
 	if err != nil {
+		c.close()
 		return fmt.Errorf("unbounded: start broflake: %w", err)
 	}
 	o.logger.InfoContext(startCtx, "unbounded broflake built", "elapsed", time.Since(startedAt))
+	c.ui = ui
 	ql, err := UBClientcore.NewQUICLayer(bfConn, tlsConf)
 	if err != nil {
-		ui.Stop()
+		c.close()
 		return fmt.Errorf("unbounded: start QUIC layer: %w", err)
 	}
 
-	o.broflakeConn = bfConn
-	o.ui = ui
-	o.consumerSlots = ui.BroflakeEngine.ConsumerSlots
-	o.path.Store(&helperPathSource{connected: ui.BroflakeEngine.ConsumerConnected, started: startedAt})
-	o.ql = ql
-	o.dial = UBClientcore.CreateSOCKS5Dialer(ql)
-
-	go o.ql.ListenAndMaintainQUICConnection()
+	if c.rtc.ConsumerRoomsOnly {
+		o.consumerSlots = ui.BroflakeEngine.ConsumerSlots
+		o.path.Store(&helperPathSource{connected: ui.BroflakeEngine.ConsumerConnected, started: startedAt})
+	}
+	c.ql = ql
+	c.dial = UBClientcore.CreateSOCKS5Dialer(ql)
+	o.current = c
+	go ql.ListenAndMaintainQUICConnection()
 	o.logger.InfoContext(startCtx, "unbounded Start complete, SOCKS5Dialer ready",
 		"elapsed", time.Since(startedAt))
 	return nil
 }
 
-func (o *Outbound) Close() error {
-	// Stop the broflake workers before closing the QUIC layer they drain into. A
-	// worker blocked mid-send cannot be cancelled until that send completes, so
-	// removing the drain first risks stranding one — which blocks the engine's
-	// teardown and retains its whole stack.
-	if o.ui != nil {
-		o.ui.Stop()
-	}
-	if o.exits != nil {
-		o.exits.close()
-	}
-	if o.ql != nil {
-		o.ql.Close()
-	}
-	return nil
-}
-
-func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	// Populate outbound / destination on the connection metadata so per-outbound
-	// routing, logging, and tracker integrations see this dial. All the other
-	// custom outbounds in lantern-box do this; Nelson's earlier draft only did
-	// it on ListenPacket.
+// dialContext tries a direct exit first and uses the relay only when no exit is available.
+func (o *Outbound) dialContext(ctx context.Context, c *consumer, network string, destination M.Socksaddr) (net.Conn, error) {
 	ctx, md := adapter.ExtendContext(ctx)
 	md.Outbound = o.Tag()
 	md.Destination = destination
 
-	if conn, ok, err := o.dialExit(ctx, network, destination); ok {
+	if conn, ok, err := o.dialExit(ctx, c.exits, network, destination); ok {
 		return conn, err
 	}
-	if o.dial == nil {
-		return nil, fmt.Errorf("unbounded: not started (DialContext called before Start)")
+	if c.dial == nil {
+		return nil, errNotStarted
 	}
 	if err := o.checkHelperConnected(); err != nil {
 		return nil, err
@@ -314,58 +316,27 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
 		o.logger.DebugContext(ctx, "unbounded TCP dial start", "dest", dest)
-		conn, err := o.dial(ctx, network, dest)
-		if err != nil {
-			if err, ok := helperUnavailable(err); ok {
-				o.logger.DebugContext(ctx, "unbounded TCP dial failed: helper unavailable")
-				return nil, err
-			}
-			o.logger.ErrorContext(ctx, "unbounded TCP dial failed",
-				"dest", dest,
-				"elapsed", time.Since(started),
-				"err", err)
-			return nil, err
-		}
-		elapsed := time.Since(started)
-		o.logger.DebugContext(ctx, "unbounded TCP dial ok",
-			"dest", dest,
-			"elapsed", elapsed)
-		o.recordWatchdog(ctx, elapsed)
-		return conn, nil
+		conn, err := c.dial(ctx, network, dest)
+		return conn, o.finishRelayDial(ctx, "unbounded TCP dial", dest, started, err)
 	case N.NetworkUDP:
 		o.logger.DebugContext(ctx, "unbounded UoT dial start", "dest", dest)
-		conn, err := o.uot.DialContext(ctx, network, destination)
-		if err != nil {
-			if err, ok := helperUnavailable(err); ok {
-				o.logger.DebugContext(ctx, "unbounded UoT dial failed: helper unavailable")
-				return nil, err
-			}
-			o.logger.ErrorContext(ctx, "unbounded UoT dial failed",
-				"dest", dest,
-				"elapsed", time.Since(started),
-				"err", err)
-			return nil, err
-		}
-		elapsed := time.Since(started)
-		o.logger.DebugContext(ctx, "unbounded UoT dial ok",
-			"dest", dest,
-			"elapsed", elapsed)
-		o.recordWatchdog(ctx, elapsed)
-		return conn, nil
+		conn, err := c.uot().DialContext(ctx, network, destination)
+		return conn, o.finishRelayDial(ctx, "unbounded UoT dial", dest, started, err)
 	}
 	return nil, fmt.Errorf("unbounded: unsupported network %q", network)
 }
 
-func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+// listenPacket falls back to UDP over TCP when the consumer has no direct exit.
+func (o *Outbound) listenPacket(ctx context.Context, c *consumer, destination M.Socksaddr) (net.PacketConn, error) {
 	ctx, md := adapter.ExtendContext(ctx)
 	md.Outbound = o.Tag()
 	md.Destination = destination
 
-	if pc, ok, err := o.listenExit(ctx, destination); ok {
+	if pc, ok, err := o.listenExit(ctx, c.exits, destination); ok {
 		return pc, err
 	}
-	if o.dial == nil {
-		return nil, fmt.Errorf("unbounded: not started (ListenPacket called before Start)")
+	if c.dial == nil {
+		return nil, errNotStarted
 	}
 	if err := o.checkHelperConnected(); err != nil {
 		return nil, err
@@ -373,24 +344,24 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	started := time.Now()
 	dest := destination.String()
 	o.logger.DebugContext(ctx, "unbounded UoT ListenPacket start", "dest", dest)
-	pc, err := o.uot.ListenPacket(ctx, destination)
-	if err != nil {
-		if err, ok := helperUnavailable(err); ok {
-			o.logger.DebugContext(ctx, "unbounded UoT ListenPacket failed: helper unavailable")
-			return nil, err
-		}
-		o.logger.ErrorContext(ctx, "unbounded UoT ListenPacket failed",
-			"dest", dest,
-			"elapsed", time.Since(started),
-			"err", err)
-		return nil, err
-	}
+	pc, err := c.uot().ListenPacket(ctx, destination)
+	return pc, o.finishRelayDial(ctx, "unbounded UoT ListenPacket", dest, started, err)
+}
+
+// finishRelayDial counts only successful relay dials toward the pairing's latency.
+func (o *Outbound) finishRelayDial(ctx context.Context, operation, dest string, started time.Time, err error) error {
 	elapsed := time.Since(started)
-	o.logger.DebugContext(ctx, "unbounded UoT ListenPacket ok",
-		"dest", dest,
-		"elapsed", elapsed)
+	if err != nil {
+		if unavailable, ok := helperUnavailable(err); ok {
+			o.logger.DebugContext(ctx, operation+" failed: helper unavailable")
+			return unavailable
+		}
+		o.logger.ErrorContext(ctx, operation+" failed", "dest", dest, "elapsed", elapsed, "err", err)
+		return err
+	}
+	o.logger.DebugContext(ctx, operation+" ok", "dest", dest, "elapsed", elapsed)
 	o.recordWatchdog(ctx, elapsed)
-	return pc, nil
+	return nil
 }
 
 // errNoExitPath is what exitPaths returns when it has no live direct exit path; the outbound
@@ -400,12 +371,12 @@ var errNoExitPath = errors.New("unbounded: no direct exit")
 // dialExit dials through a direct exit when the outbound has a live one. ok is false when it
 // has none, and the caller takes today's path. Its error is logged by class only: a direct
 // exit client's errors can carry the volunteer's certificate pin.
-func (o *Outbound) dialExit(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, bool, error) {
-	if o.exits == nil {
+func (o *Outbound) dialExit(ctx context.Context, exits *exitPaths, network string, destination M.Socksaddr) (net.Conn, bool, error) {
+	if exits == nil {
 		return nil, false, nil
 	}
 	started := time.Now()
-	conn, err := o.exits.dial(ctx, network, destination)
+	conn, err := exits.dial(ctx, network, destination)
 	if errors.Is(err, errNoExitPath) {
 		return nil, false, nil
 	}
@@ -414,12 +385,12 @@ func (o *Outbound) dialExit(ctx context.Context, network string, destination M.S
 }
 
 // listenExit is ListenPacket's dialExit.
-func (o *Outbound) listenExit(ctx context.Context, destination M.Socksaddr) (net.PacketConn, bool, error) {
-	if o.exits == nil {
+func (o *Outbound) listenExit(ctx context.Context, exits *exitPaths, destination M.Socksaddr) (net.PacketConn, bool, error) {
+	if exits == nil {
 		return nil, false, nil
 	}
 	started := time.Now()
-	pc, err := o.exits.listenPacket(ctx, destination)
+	pc, err := exits.listenPacket(ctx, destination)
 	if errors.Is(err, errNoExitPath) {
 		return nil, false, nil
 	}
@@ -668,22 +639,19 @@ func cryptoRandIntN(n int) (int, error) {
 	return int(v.Int64()), nil
 }
 
-// uotDialer adapts the broflake SOCKS5 dialer to N.Dialer so uot.Client can use
-// it. We keep it as a type alias around *Outbound rather than a stored field
-// so there's no cycle to watch.
-type uotDialer Outbound
-
-func (d *uotDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	if d.dial == nil {
-		return nil, fmt.Errorf("unbounded: not started")
-	}
-	return d.dial(ctx, network, destination.String())
+// uot binds the UDP tunnel to this consumer even if the outbound starts another one.
+func (c *consumer) uot() *uot.Client {
+	return &uot.Client{Dialer: c, Version: uot.Version}
 }
 
-func (d *uotDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	// uot.Client's Dialer only dials TCP for the UoT tunnel — the PacketConn
-	// case here should be unreachable, but return a clear error if it isn't.
-	return nil, fmt.Errorf("unbounded: uotDialer does not support ListenPacket: %w", os.ErrInvalid)
+// DialContext opens the tunnel's TCP stream without acquiring a second flow.
+func (c *consumer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return c.dial(ctx, network, destination.String())
+}
+
+// ListenPacket is unsupported because the UDP tunnel runs over a TCP stream.
+func (c *consumer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, fmt.Errorf("unbounded: UDP tunnel requires TCP: %w", os.ErrInvalid)
 }
 
 // Helpers — keep NewOutbound readable by pushing the zero-check logic out.

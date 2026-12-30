@@ -184,6 +184,8 @@ type memberState struct {
 	firstConfirmFailedAt time.Time
 	confirmedAt          time.Time
 	outcome              *probeOutcome
+	// A skip finishes existing waiters without replacing the last measurement.
+	skip probeSkip
 }
 
 // networkSelection is one network's selected member and the state kept

@@ -14,7 +14,26 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/getlantern/lantern-box/adapter"
 )
+
+func TestProbePurpose(t *testing.T) {
+	ctx := t.Context()
+	require.False(t, adapter.IsProbe(ctx))
+	require.False(t, adapter.IsBackgroundProbe(ctx))
+	out := &stubOutbound{dial: func(ctx context.Context) (net.Conn, error) {
+		assert.True(t, adapter.IsProbe(ctx))
+		if adapter.IsBackgroundProbe(ctx) {
+			return nil, adapter.ErrProbeSkipped
+		}
+		return nil, assert.AnError
+	}}
+	_, err := Run(ctx, out, "http://probe.test/", time.Second)
+	require.ErrorIs(t, err, adapter.ErrProbeSkipped)
+	_, err = Measure(ctx, out, "http://probe.test/", time.Second, 0)
+	require.ErrorIs(t, err, assert.AnError)
+}
 
 func TestProbeSendsChromeUserAgent(t *testing.T) {
 	chromeUA := regexp.MustCompile(`^Mozilla/5\.0 \([^)]+\) AppleWebKit/537\.36 \(KHTML, like Gecko\) Chrome/\d+\.\d+\.\d+\.\d+ Safari/537\.36$`)

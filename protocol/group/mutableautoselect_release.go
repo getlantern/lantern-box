@@ -129,14 +129,13 @@ func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool, forNe
 			if i == 1 && (c.tag == sticky || c.demote != demoteSoft || s.pastRetention(c)) {
 				continue
 			}
-			if s.passedStartedSinceLocked(c.tag, since) || probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
+			if s.passedStartedSinceLocked(c.tag, since) || !s.canProbeForReleaseLocked(c.tag, since) {
 				// One ranked above the member passing is probed too, so its
 				// delay from before isn't taken at face value on the next dial.
 				s.forceProbesLocked(requested...)
 				return c, false
 			}
-			state := s.members[c.tag]
-			if state == nil || state.outcome == nil || state.outcome.started.Before(since) {
+			if s.probedBeforeLocked(c.tag, since) {
 				requested = append(requested, c.tag)
 			}
 		}
@@ -146,6 +145,12 @@ func (s *MutableAutoSelect) hardDemotionReleaseLocked(sticky string, pool, forNe
 	}
 	s.forceProbesLocked(requested...)
 	return rankedCandidate{}, true
+}
+
+// canProbeForReleaseLocked reports whether a switch can wait for a probe of tag.
+func (s *MutableAutoSelect) canProbeForReleaseLocked(tag string, since time.Time) bool {
+	state := s.members[tag]
+	return state != nil && !s.skippedForReleaseLocked(tag, since) && probe.ValidateURL(s.probeURLForLocked(tag)) == nil
 }
 
 // streakReleaseDueLocked returns why c, network's selection, may be released
@@ -239,8 +244,7 @@ func (s *MutableAutoSelect) streakProbeLocked(sticky string, since time.Time) *p
 // unless a probe of it started since then has completed. It reports whether
 // that probe is still to complete.
 func (s *MutableAutoSelect) probeHeldStreakLocked(network, sticky string, since time.Time) bool {
-	if s.members[sticky] == nil || s.streakProbeLocked(sticky, since) != nil ||
-		probe.ValidateURL(s.probeURLForLocked(sticky)) != nil {
+	if s.streakProbeLocked(sticky, since) != nil || !s.canProbeForReleaseLocked(sticky, since) {
 		return false
 	}
 	// A probe started before since completing drops this request, so
@@ -276,7 +280,7 @@ func (s *MutableAutoSelect) streakReplacementLocked(pool, forNetwork []rankedCan
 	// consider reports whether c, if usable, is the replacement, counting it
 	// as failed or to be probed otherwise.
 	consider := func(c rankedCandidate, usable bool) bool {
-		if probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
+		if !s.canProbeForReleaseLocked(c.tag, since) {
 			return usable
 		}
 		// A pass counts from passedSince, a failure from since.
@@ -322,12 +326,11 @@ func (s *MutableAutoSelect) streakReplacementLocked(pool, forNetwork []rankedCan
 	if len(requested) > 0 {
 		s.forceProbesLocked(requested...)
 	} else if failed > 0 {
-		own := s.members[sticky]
 		// sticky's own probe must start since since, as within
 		// streakSwitchCooldown only such a probe decides its release.
 		ownOutcome := s.currentOutcomeLocked(sticky)
 		fresh := ownOutcome != nil && !ownOutcome.started.Before(since)
-		if !fresh && own != nil && probe.ValidateURL(s.probeURLForLocked(sticky)) == nil {
+		if !fresh && s.canProbeForReleaseLocked(sticky, since) {
 			s.forceProbesLocked(sticky)
 			return rankedCandidate{}, false, true
 		}
@@ -586,6 +589,10 @@ func (s *MutableAutoSelect) tryPendingConfirmedSwitchLocked() {
 	default:
 		tag, since := p.tag, p.since
 		p.tag = ""
+		// A skipped replacement leaves the network's reachability unknown.
+		if slices.ContainsFunc(pool, func(c rankedCandidate) bool { return s.skippedForReleaseLocked(c.tag, since) }) {
+			return
+		}
 		// A member that passed, the selection itself or one that may not take
 		// the selection yet, as in its recovery gate, shows the network is up.
 		if !s.passedHereSinceLocked(tag, since) && !s.otherMemberPassedSinceLocked(tag, since) {
@@ -614,7 +621,7 @@ func (s *MutableAutoSelect) recheckFailedSelectionLocked(tag string, since time.
 			passed = state.outcome.completed
 		}
 	}
-	if !failed || passed.IsZero() {
+	if !failed || passed.IsZero() || !s.canProbeForReleaseLocked(tag, passed) {
 		return false, false
 	}
 	// A probe of tag that started before the pass may have run while the
