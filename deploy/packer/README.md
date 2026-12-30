@@ -290,7 +290,9 @@ accumulates forever. Both passes are kept rather than only the unfiltered one, s
 pruning does not depend on whether gcore's default listing happens to include private
 images. The `lantern-box-` name prefix is what keeps gcore's own public catalog out
 of the union, and a `403` on delete is treated like `404` — another project's public
-image can match the prefix, and that is not ours to delete or to fail on.
+image can match the prefix, and that is not ours to delete or to fail on. An image a
+running box still uses is skipped too: gcore refuses with a `409`, or a `400` whose
+`type` is `resource-in-use`. Any other `400` fails the job.
 
 **Local build:** the QEMU build requires **Linux + KVM** (`/dev/kvm`), so it runs
 in CI, not on macOS. To validate the config anywhere:
