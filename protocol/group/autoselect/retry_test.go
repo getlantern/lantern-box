@@ -626,6 +626,99 @@ func TestFreezeTrialNeedsProgress(t *testing.T) {
 	}
 }
 
+func TestTransferTrialSurvivesAnotherReport(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reason   retryReason
+		answered bool
+		after    time.Duration
+		want     string
+	}{
+		{"freeze trial", retryFreeze, true, 3 * time.Second, "b"},
+		{"throughput trial", retryThroughput, true, 3 * time.Second, "b"},
+		{"no reply", retryFreeze, false, 3 * time.Second, "a"},
+		{"expired", retryFreeze, true, dataplane.FreshnessWindow + time.Second, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := passingProbesGroup(t, "a", "b", "c")
+				s.cfg.throughputRecovery = true
+				dest := metadata.ParseSocksaddr("service.test:443")
+				key := destKey(dest)
+				o := s.originAt("a", s.detector.networkGeneration.Load())
+				o.setupStarted = time.Now()
+				report := func(reason retryReason) {
+					now := time.Now()
+					s.noteRetry(o, key, now, now, reason, 0)
+					synctest.Wait()
+				}
+				report(tc.reason)
+				trial, ok := s.takeTrial("tcp", key)
+				require.True(t, ok)
+				require.Equal(t, "b", trial.out.Tag())
+				s.noteTrialSetup(trial)
+				if tc.answered {
+					s.noteTrialAnswer(trial, "tcp", "", key, time.Now(), time.Now())
+				}
+				time.Sleep(tc.after)
+				report(retryFreeze)
+				s.access.Lock()
+				s.finishRetryLocked(trial, time.Now())
+				s.access.Unlock()
+				require.Equal(t, tc.want, s.Now())
+			})
+		})
+	}
+}
+
+func TestThroughputPromotionKeepsPendingRequests(t *testing.T) {
+	for _, reason := range []retryReason{retryThroughput, retryFirstResponse} {
+		t.Run(fmt.Sprint(reason), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := passingProbesGroup(t, "a", "b")
+				s.cfg.throughputRecovery = true
+				dest := metadata.ParseSocksaddr("service.test:443")
+				var conns []net.Conn
+				var raws []*scriptedConn
+				for _, request := range []string{"POST / HTTP/1.1\r\n", "opaque request"} {
+					o := s.originAt("a", s.detector.networkGeneration.Load())
+					o.setupStarted = time.Now()
+					raw := newScriptedConn()
+					c := s.stream("tcp", metadata.ParseSocksaddr("other.test:443")).wrap(raw, o, nil)
+					defer c.Close()
+					_, err := c.Write([]byte(request))
+					require.NoError(t, err)
+					conns, raws = append(conns, c), append(raws, raw)
+				}
+				time.Sleep(3 * time.Second)
+				reportSlowTransfer(s, "a", destKey(dest), 0)
+				synctest.Wait()
+				trial, ok := s.takeTrial("tcp", destKey(dest))
+				require.True(t, ok)
+				trial.retry.reason = reason
+				s.access.Lock()
+				s.finishRetryLocked(trial, time.Now())
+				s.access.Unlock()
+				synctest.Wait()
+				require.Equal(t, "b", s.Now())
+				for i, c := range conns {
+					select {
+					case <-raws[i].closed:
+						require.Equal(t, retryFirstResponse, reason)
+						continue
+					default:
+						require.Equal(t, retryThroughput, reason)
+					}
+					raws[i].reads <- scriptedRead{data: []byte("reply")}
+					n, err := c.Read(make([]byte, 5))
+					require.NoError(t, err)
+					require.Equal(t, 5, n)
+				}
+			})
+		})
+	}
+}
+
 func TestFreezeTrialsAreBounded(t *testing.T) {
 	for _, reset := range []string{"cooldown", "network change"} {
 		t.Run(reset, func(t *testing.T) {

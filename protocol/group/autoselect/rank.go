@@ -97,6 +97,10 @@ type switchReason struct {
 	// every TCP conn the member hasn't answered is doomed, however briefly
 	// it has waited.
 	probesFailed bool
+	// keepWaiting leaves the previous member's unanswered TCP conns open: a
+	// slow transfer says nothing about whether they will be answered, and
+	// their callers may repeat a request the server is still processing.
+	keepWaiting bool
 }
 
 // switchSelectionLocked makes next network's selection in place of prev and
@@ -132,7 +136,7 @@ func (s *MutableAutoSelect) switchSelectionLocked(network, prev, next string, wh
 	// A member released for failing has its stuck UDP sessions or doomed
 	// TCP conns closed.
 	switch {
-	case !why.released:
+	case !why.released || why.keepWaiting:
 	case network == N.NetworkUDP:
 		s.closeStuckUDPLocked(prev, "", 0, true)
 	case why.probesFailed:

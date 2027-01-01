@@ -311,7 +311,7 @@ func (s *MutableAutoSelect) noteSelectionMissLocked(network, tag, dest string) {
 	}
 	now := time.Now()
 	if move, byHold := s.trialMoveLocked(network, tag, now); move != "" {
-		s.moveToTrialLocked(network, tag, move, byHold)
+		s.moveToTrialLocked(network, tag, move, byHold, false)
 		return
 	}
 	if network == N.NetworkUDP {
@@ -365,15 +365,16 @@ func (s *MutableAutoSelect) trialPoolLocked(now time.Time, network, sticky strin
 
 // moveToTrialLocked moves network's selection from prev to tag, whose trial
 // answered. A move a hold's rule named (trialMoveLocked's byHold) stands in
-// for a release, so it starts the streak cooldown as one would.
-func (s *MutableAutoSelect) moveToTrialLocked(network, prev, tag string, byHold bool) {
+// for a release, so it starts the streak cooldown as one would. keepWaiting is
+// as switchReason has it.
+func (s *MutableAutoSelect) moveToTrialLocked(network, prev, tag string, byHold, keepWaiting bool) {
 	if s.members[tag] == nil {
 		return
 	}
 	if byHold {
 		s.selectionFor(network).lastStreakSwitch = time.Now()
 	}
-	s.switchSelectionLocked(network, prev, tag, switchReason{text: "trial answered", released: true})
+	s.switchSelectionLocked(network, prev, tag, switchReason{text: "trial answered", released: true, keepWaiting: keepWaiting})
 	// Its trial's setup succeeded, and an app may keep using that handle.
 	s.trialsLocked(network).setupOK = true
 }

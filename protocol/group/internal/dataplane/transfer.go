@@ -79,6 +79,9 @@ type transferProgress struct {
 	bytes                     int64
 	sampling, slow, streaming bool
 	reads                     int
+	// slowRead is whether the last sample was one slow bulk read. Two in a row
+	// mark a slow transfer, as either alone may have waited on an idle sender.
+	slowRead bool
 }
 
 func (p *transferProgress) read(n int, start, end, previous time.Time, unanswered uint64, measureThroughput, trial bool) bool {
@@ -114,7 +117,9 @@ func (p *transferProgress) read(n int, start, end, previous time.Time, unanswere
 	if p.waited >= slowTransferWindow {
 		enough := p.bytes >= slowTransferBytesPerSecond*int64(p.waited/time.Millisecond)/1000
 		improved := trial && p.reads > 1 && enough
-		p.slow = p.reads > 1 && !enough
+		slowRead := p.reads == 1 && !enough && n >= fastTransferBytes && unanswered < MinUnanswered
+		p.slow = p.reads > 1 && !enough || slowRead && p.slowRead
+		p.slowRead = slowRead
 		p.waited, p.bytes, p.reads = 0, 0, 0
 		return improved
 	}

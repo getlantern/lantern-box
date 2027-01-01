@@ -65,6 +65,9 @@ type tcpRetry struct {
 	dest         uint64
 	first, last  time.Time
 	sent         bool
+	// answered is whether a trial that needsProgress got its first response, so
+	// it keeps its chance to qualify while fresh.
+	answered bool
 }
 
 func (r *tcpRetry) window() time.Duration {
@@ -181,7 +184,7 @@ func (s *MutableAutoSelect) noteRetry(o connOrigin, dest uint64, since, now time
 	}
 	prev := t.retry
 	if prev != nil && s.retryFreshLocked(t, now) {
-		if !ready || prev.dest != dest && (prev.sent || now.Sub(prev.last) < trialInterval) {
+		if !ready || prev.answered || prev.dest != dest && (prev.sent || now.Sub(prev.last) < trialInterval) {
 			return
 		}
 	}
@@ -567,7 +570,7 @@ func (s *MutableAutoSelect) finishRetryLocked(o connOrigin, at time.Time) {
 	if !s.matchesRetryLocked(t, o, at) {
 		return
 	}
-	s.moveToTrialLocked(N.NetworkTCP, t.owner.Tag, o.out.Tag(), true)
+	s.moveToTrialLocked(N.NetworkTCP, t.owner.Tag, o.out.Tag(), true, o.retry.reason == retryThroughput)
 }
 
 func (s *MutableAutoSelect) noteColdTimeout(o connOrigin, dest uint64, started time.Time) {

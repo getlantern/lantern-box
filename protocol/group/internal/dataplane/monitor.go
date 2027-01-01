@@ -291,8 +291,20 @@ func (w *watchdog) noteIOFrom(n int, err error, isRead bool, source M.Socksaddr,
 		w.hooks.IOError(err, state, excused)
 		return
 	}
-	// Ignore empty I/O and benign terminal conditions.
-	if n <= 0 || err != nil {
+	// Ignore empty I/O and benign terminal conditions, but add bytes read with
+	// them to received.
+	if n <= 0 {
+		return
+	}
+	if err != nil {
+		if isRead && !readStart.IsZero() {
+			w.ioMu.Lock()
+			confirmed := w.receiveLocked(n)
+			w.ioMu.Unlock()
+			if confirmed != nil {
+				confirmed(time.Now())
+			}
+		}
 		return
 	}
 	// Mark the conn proven once cumulative Read bytes cross the
@@ -304,6 +316,9 @@ func (w *watchdog) noteIOFrom(n int, err error, isRead bool, source M.Socksaddr,
 	}
 	var improved func(time.Time)
 	w.ioMu.Lock()
+	if isRead && !readStart.IsZero() {
+		improved = w.receiveLocked(n)
+	}
 	// An IO that took its time getting here doesn't undo a later one, whose
 	// time the stall counts from.
 	if !now.Before(w.lastIO) {
@@ -321,21 +336,32 @@ func (w *watchdog) noteIOFrom(n int, err error, isRead bool, source M.Socksaddr,
 				improved = w.ThroughputTrial
 				w.ThroughputTrial = nil
 			}
-			w.received += uint64(n)
-			if w.FreezeTrial != nil && w.received >= w.FreezeTarget {
-				improved = w.FreezeTrial
-				w.FreezeTrial = nil
-			}
 		}
 		w.lastReadAt, w.unanswered = now, 0
 	default:
 		w.unanswered += uint64(n)
 	}
 	w.armStallLocked()
+	// A later read may have been recorded first.
+	improvedAt := now
+	if w.lastReadAt.After(now) {
+		improvedAt = w.lastReadAt
+	}
 	w.ioMu.Unlock()
 	if improved != nil {
-		improved(now)
+		improved(improvedAt)
 	}
+}
+
+// receiveLocked counts n bytes read, whatever order concurrent reads are
+// recorded in. If they reach FreezeTarget, it clears and returns FreezeTrial,
+// which must run without ioMu held.
+func (w *watchdog) receiveLocked(n int) (confirmed func(time.Time)) {
+	w.received += uint64(n)
+	if w.FreezeTrial != nil && w.received >= w.FreezeTarget {
+		confirmed, w.FreezeTrial = w.FreezeTrial, nil
+	}
+	return confirmed
 }
 
 func (w *watchdog) armStallLocked() {

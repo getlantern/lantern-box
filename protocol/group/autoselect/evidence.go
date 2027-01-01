@@ -293,7 +293,11 @@ func (s *MutableAutoSelect) noteTrialAnswer(origin connOrigin, network, dest str
 	defer s.access.Unlock()
 	answered := s.recordAnswerLocked(origin, network, dest, key, opened, at)
 	if origin.retry != nil {
-		if answered && !origin.retry.needsProgress() {
+		switch {
+		case !answered:
+		case origin.retry.needsProgress():
+			origin.retry.answered = true
+		default:
 			s.finishRetryLocked(origin, at)
 		}
 		return
@@ -350,7 +354,7 @@ func (s *MutableAutoSelect) reconcileLocked(network string) {
 	}
 	now := time.Now()
 	if move, byHold := s.trialMoveLocked(network, sel, now); move != "" && move != sel {
-		s.moveToTrialLocked(network, sel, move, byHold)
+		s.moveToTrialLocked(network, sel, move, byHold, false)
 		return
 	}
 	if network == N.NetworkUDP {

@@ -10,7 +10,8 @@
   got stuck in F13. The new retry passes both. The fixture gained a
   service-only close and a single-path restore, which no other scenario uses.
 - Documented the accepted limits of frozen-transfer recovery and the
-  five-minute spacing of throughput trials. Clarified that the
+  five-minute spacing of throughput trials. Noted that a freeze promotion
+  closes other waiting requests on the old path. Clarified that the
   single-destination cooldown covers connections closed without a reply but
   not resets, and that it needs probe URLs and callers that give up within
   ten seconds.

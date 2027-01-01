@@ -4535,7 +4535,7 @@ func TestTrial_PromotedMemberCanBeTrialledAwayFrom(t *testing.T) {
 		s, _ := newConfirmationTestMUR(t, "a", "b")
 		s.access.Lock()
 		defer s.access.Unlock()
-		s.moveToTrialLocked("udp", "a", "b", false)
+		s.moveToTrialLocked("udp", "a", "b", false, false)
 		assert.True(t, s.trialsLocked("udp").setupOK, "b's trial setup succeeded")
 	})
 }

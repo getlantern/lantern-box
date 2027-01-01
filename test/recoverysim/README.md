@@ -245,6 +245,10 @@ We accept these limits for now. In experiments, trying an alternate before
 its probe finished shortened recovery if the alternate worked and lengthened
 it if the alternate was silent.
 
+When a freeze trial changes the default, other requests on the old path
+that have waited at least 1.5 seconds for a first reply are closed,
+including HTTP POSTs. A caller that retries may submit such a request twice.
+
 Freeze trials share a budget across destinations. After two trials, the
 selector waits five minutes from the last trial before trying again.
 Healthy traffic can consume that budget and delay recovery elsewhere.

@@ -6,7 +6,9 @@
 // Rules.Lateness after the I/O saw them; a report later than that is dropped.
 // Within that bound, every verdict is a function of the outcomes reported and
 // the time it is asked for, whatever order they were reported in: outcomes
-// are applied in one canonical order, and a late one is put in its place.
+// are applied in one canonical order, and a late one is put in its place. The
+// exception is a timeout and the late answer sharing its TimeoutID, which must
+// be reported in that order.
 // Only the last stretch of outcomes, which a late report can still land
 // among, is kept; everything older is folded into the run it left behind.
 package ledger
@@ -65,7 +67,8 @@ type Event struct {
 	// Conn identifies the UDP handle the outcome came on, or is zero if
 	// unknown.
 	Conn uint64
-	// TimeoutID pairs a TCP first-response timeout with its own late answer.
+	// TimeoutID pairs a TCP first-response timeout with its own late answer,
+	// which must be recorded after it.
 	TimeoutID uint64
 	// Silent marks a TCP failure that got no response from a destination
 	// that hadn't answered through the member before Started: any attempt
