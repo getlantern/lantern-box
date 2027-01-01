@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
 
 const (
@@ -86,11 +87,11 @@ func helperDialErr(tag string) error {
 func TestMutableSelectorSpans_RedactHelperTags(t *testing.T) {
 	exporter := recordSpans(t)
 
-	ob := &mockOutbound{tag: helperTagA}
+	ob := &grouptest.Outbound{Name: helperTagA}
 	ob.On("DialContext").Return(nil, helperDialErr(helperTagA))
 	ob.On("ListenPacket").Return(nil, helperDialErr(helperTagA))
 	ctx := service.ContextWith[sbAdapter.OutboundManager](context.Background(),
-		&mockOutboundManager{outbounds: map[string]sbAdapter.Outbound{helperTagA: ob}})
+		&grouptest.Manager{Members: map[string]sbAdapter.Outbound{helperTagA: ob}})
 	out, err := NewMutableSelector(ctx, nil, log.NewNOPFactory().Logger(), "selector",
 		option.MutableSelectorOutboundOptions{Outbounds: []string{helperTagA}})
 	require.NoError(t, err)
@@ -154,8 +155,13 @@ func TestMutableURLTestSpans_RedactHelperTags(t *testing.T) {
 
 func TestMutableAutoSelectSpans_RedactHelperTags(t *testing.T) {
 	exporter := recordSpans(t)
-	s, obs := newTestMUR(t, helperTagA)
-	recordSuccess(s, helperTagA, 50)
+	obs := map[string]*grouptest.Outbound{helperTagA: {Name: helperTagA}}
+	ctx := service.ContextWith[sbAdapter.OutboundManager](context.Background(), &grouptest.Manager{Members: map[string]sbAdapter.Outbound{helperTagA: obs[helperTagA]}})
+	out, err := NewMutableAutoSelect(ctx, nil, log.NewNOPFactory().Logger(), "test", option.MutableAutoSelectOutboundOptions{Outbounds: []string{helperTagA}})
+	require.NoError(t, err)
+	s := out.(*MutableAutoSelect)
+	t.Cleanup(func() { s.Close() })
+	require.NoError(t, s.Start())
 	obs[helperTagA].On("DialContext").Return(&net.TCPConn{}, nil)
 	obs[helperTagA].On("ListenPacket").Return(&net.UDPConn{}, nil)
 

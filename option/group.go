@@ -169,6 +169,10 @@ type MutableAutoSelectOutboundOptions struct {
 	// is allowed to fire. Default 4096.
 	DataPlaneProvedReadBytes uint32 `json:"data_plane_proved_read_bytes,omitempty"`
 
+	// ThroughputRecovery allows a trial on another member when the caller
+	// closes a severely slowed TCP transfer and reconnects to the same destination.
+	ThroughputRecovery bool `json:"throughput_recovery,omitempty"`
+
 	// DemoteOnlySelectedTag restricts data-plane stall, reset, and no-response
 	// attribution to the tag currently selected for TCP or UDP. Default
 	// true; set false to count failures from every wrapped conn. Even when

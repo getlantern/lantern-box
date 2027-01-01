@@ -13,6 +13,8 @@ import (
 	"github.com/sagernet/sing/service/pause"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
 
 func TestURLTestGroup_CloseStopsCheckLoop(t *testing.T) {
@@ -20,7 +22,7 @@ func TestURLTestGroup_CloseStopsCheckLoop(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"test": nil}}, // mock or stub
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"test": nil}}, // mock or stub
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"test"},
 		"https://example.com",
@@ -60,7 +62,7 @@ func TestTestURLForTag_DefaultURL(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"out1": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"out1": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"out1"},
 		"https://default.example.com",
@@ -77,7 +79,7 @@ func TestSetURLOverrides(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{
+		&grouptest.Manager{Members: map[string]adapter.Outbound{
 			"out1": nil, "out2": nil, "out3": nil,
 		}},
 		sboxLog.NewNOPFactory().Logger(),
@@ -118,7 +120,7 @@ func TestSetURLOverrides_ClearsHistoryOnlyForChangedURLs(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"out1": nil, "out2": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"out1": nil, "out2": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"out1", "out2"},
 		"https://default.example.com",
@@ -144,7 +146,7 @@ func TestNewURLTestGroup_DoesNotMutateOptionsMap(t *testing.T) {
 	opts := map[string]string{"out1": "https://out1.example.com"}
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"out1": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"out1": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"out1"},
 		"https://default.example.com",
@@ -161,14 +163,14 @@ func TestURLTestGroupRemove_DeletesURLOverride(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"out1": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"out1": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"out1"},
 		"https://default.example.com",
 		map[string]string{"out1": "https://out1.example.com"},
 		time.Minute, time.Minute, 50,
 	)
-	g.outbounds.Store("out1", &mockOutbound{tag: "out1"})
+	g.outbounds.Store("out1", &grouptest.Outbound{Name: "out1"})
 
 	n, err := g.Remove([]string{"out1"})
 	assert.NoError(t, err)
@@ -181,7 +183,7 @@ func TestSetURLOverrides_DoesNotMutateCallerMap(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"out1": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"out1": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"out1"},
 		"https://default.example.com",
@@ -202,7 +204,7 @@ func TestTestURLForTag_ConcurrentWithSetURLOverrides(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"out1": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"out1": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"out1"},
 		"https://default.example.com",
@@ -232,7 +234,7 @@ func TestTestURLForTag_WithOverrides(t *testing.T) {
 	}
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{
+		&grouptest.Manager{Members: map[string]adapter.Outbound{
 			"out1": nil, "out2": nil, "out3": nil,
 		}},
 		sboxLog.NewNOPFactory().Logger(),
@@ -256,7 +258,7 @@ func TestKeepAlive_ConcurrentCallsNoPanic(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"test": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"test": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"test"},
 		"https://example.com",
@@ -295,7 +297,7 @@ func TestOnInterfaceUpdated_RestartsDeadCheckLoop(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"test": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"test": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"test"},
 		"https://example.com",
@@ -339,7 +341,7 @@ func TestOnInterfaceUpdated_NoopWhenClosed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{"test": nil}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{"test": nil}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{"test"},
 		"https://example.com",
@@ -367,7 +369,7 @@ func TestOnInterfaceUpdated_NoopWhenNoTags(t *testing.T) {
 	defer cancel()
 	g := newURLTestGroup(
 		ctx,
-		&mockOutboundManager{outbounds: map[string]adapter.Outbound{}},
+		&grouptest.Manager{Members: map[string]adapter.Outbound{}},
 		sboxLog.NewNOPFactory().Logger(),
 		[]string{}, // no tags
 		"https://example.com",
@@ -490,8 +492,8 @@ func TestURLTestGroup_RemoveDuringFirstCheck(t *testing.T) {
 	for range 10 {
 		ctx, cancel := context.WithCancel(context.Background())
 		link, dial := probeServer(t)
-		a := &mockOutbound{tag: "a", dial: dial}
-		b := &mockOutbound{tag: "b", dial: dial}
+		a := &grouptest.Outbound{Name: "a", Dial: dial}
+		b := &grouptest.Outbound{Name: "b", Dial: dial}
 		u := newTestURLTest(t, ctx, newSyncOutboundManager(a, b), link, "a", "b")
 		require.NoError(t, u.PostStart())
 
@@ -515,8 +517,8 @@ func TestURLTestGroup_ReadMembersAfterRemove(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	link, dial := probeServer(t)
-	a := &mockOutbound{tag: "a", dial: dial}
-	b := &mockOutbound{tag: "b", dial: dial}
+	a := &grouptest.Outbound{Name: "a", Dial: dial}
+	b := &grouptest.Outbound{Name: "b", Dial: dial}
 	u := newTestURLTest(t, ctx, newSyncOutboundManager(a, b), link, "a", "b")
 
 	done := make(chan []string)
@@ -532,8 +534,8 @@ func TestURLTestGroup_ReadMembersAfterRemove(t *testing.T) {
 }
 
 func TestMutableURLTest_AllReturnsCopy(t *testing.T) {
-	a := &mockOutbound{tag: "a"}
-	b := &mockOutbound{tag: "b"}
+	a := &grouptest.Outbound{Name: "a"}
+	b := &grouptest.Outbound{Name: "b"}
 	u := newTestURLTest(t, context.Background(), newSyncOutboundManager(a, b), "", "a", "b")
 	all := u.All()
 	_, err := u.Remove("a")

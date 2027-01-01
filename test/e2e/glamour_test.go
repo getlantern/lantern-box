@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/stretchr/testify/require"
 
@@ -45,7 +44,7 @@ func TestGlamourDetour(t *testing.T) {
 	var clientPort uint16
 	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
 		clientPort = port("tcp")
-		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+		return mustOptions(boxCtx, t, fmt.Sprintf(`{
 			"log": {"level": "error"},
 			"dns": {"servers": [
 				{"type": "local", "tag": "local"},
@@ -105,7 +104,7 @@ func TestGlamourBadSpec(t *testing.T) {
 	} {
 		boxCtx := box.BaseContext()
 		b := startBoxOnFreePorts(t, boxCtx, func(func(string) uint16) option.Options {
-			return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+			return mustOptions(boxCtx, t, fmt.Sprintf(`{
 				"log": {"level": "panic"},
 				"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q%s}]
 			}`, c.spec, c.extra))
@@ -132,7 +131,7 @@ func TestGlamourDNSRule(t *testing.T) {
 	var clientPort uint16
 	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
 		clientPort = port("tcp")
-		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+		return mustOptions(boxCtx, t, fmt.Sprintf(`{
 			"log": {"level": "error"},
 			"dns": {
 				"servers": [
@@ -182,7 +181,7 @@ func TestGlamourSegment(t *testing.T) {
 	var clientPort uint16
 	startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
 		clientPort = port("tcp")
-		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+		return mustOptions(boxCtx, t, fmt.Sprintf(`{
 			"log": {"level": "error"},
 			"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
 			"outbounds": [
@@ -240,7 +239,7 @@ func TestGlamourHalfClose(t *testing.T) {
 		var clientPort uint16
 		startBoxOnFreePorts(t, boxCtx, func(port func(string) uint16) option.Options {
 			clientPort = port("tcp")
-			return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+			return mustOptions(boxCtx, t, fmt.Sprintf(`{
 				"log": {"level": "error"},
 				"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
 				"outbounds": [{"type": "glamour", "tag": "shape", "spec": %q}],
@@ -264,13 +263,6 @@ func TestGlamourHalfClose(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "got "+sent, string(reply), "%q", sent)
 	}
-}
-
-func glamourOptions(ctx context.Context, t *testing.T, raw string) option.Options {
-	t.Helper()
-	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(raw))
-	require.NoError(t, err)
-	return opts
 }
 
 // startTLSConnectProxy serves HTTP CONNECT over TLS, with origin's test

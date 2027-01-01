@@ -2,7 +2,6 @@ package group
 
 import (
 	"context"
-	"net"
 	"sync/atomic"
 	"testing"
 
@@ -14,14 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
-
-type closeCountConn struct {
-	net.Conn
-	closes atomic.Int32
-}
-
-func (c *closeCountConn) Close() error { c.closes.Add(1); return nil }
 
 type closeCountPacketConn struct {
 	N.PacketConn
@@ -41,9 +34,9 @@ func TestMutableSelectorNoOutboundClosesConn(t *testing.T) {
 	var reported atomic.Int32
 	onClose := func(error) { reported.Add(1) }
 
-	conn := &closeCountConn{}
+	conn := &grouptest.CloseCountConn{}
 	s.NewConnection(context.Background(), conn, A.InboundContext{Destination: M.ParseSocksaddr("1.2.3.4:443")}, onClose)
-	assert.Equal(t, int32(1), conn.closes.Load(), "the conn wasn't closed")
+	assert.Equal(t, int32(1), conn.Closes.Load(), "the conn wasn't closed")
 
 	pc := &closeCountPacketConn{}
 	s.NewPacketConnection(context.Background(), pc, A.InboundContext{Destination: M.ParseSocksaddr("1.2.3.4:443")}, onClose)

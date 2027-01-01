@@ -15,6 +15,7 @@ import (
 
 	lAdapter "github.com/getlantern/lantern-box/adapter"
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
 
 type connLabelKey struct{}
@@ -47,7 +48,7 @@ func (o *recordingHedgeObserver) committed() []string {
 func newObservedHedgeFixture(t *testing.T, first, then *fakeOutbound) (*hedgeFixture, *recordingHedgeObserver) {
 	t.Helper()
 	first.tag, then.tag = "first", "then"
-	mgr := &mockOutboundManager{outbounds: map[string]adapter.Outbound{"first": first, "then": then}}
+	mgr := &grouptest.Manager{Members: map[string]adapter.Outbound{"first": first, "then": then}}
 	ctx := service.ContextWithDefaultRegistry(context.Background())
 	service.MustRegister[adapter.OutboundManager](ctx, mgr)
 	obs := &recordingHedgeObserver{}

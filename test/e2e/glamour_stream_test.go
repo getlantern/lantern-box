@@ -151,7 +151,7 @@ func startStreamServer(t *testing.T, stateDir string, node *fakeNode) uint16 {
 	var port uint16
 	startBoxOnFreePorts(t, boxCtx, func(free func(string) uint16) option.Options {
 		port = free("tcp")
-		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+		return mustOptions(boxCtx, t, fmt.Sprintf(`{
 			"log": {"level": "error"},
 			"inbounds": [
 				{"type": "glamour", "tag": "bitcoin", "listen": "127.0.0.1", "listen_port": %d,
@@ -175,7 +175,7 @@ func startStreamClient(t *testing.T, serverPort uint16) uint16 {
 	var port uint16
 	startBoxOnFreePorts(t, boxCtx, func(free func(string) uint16) option.Options {
 		port = free("tcp")
-		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+		return mustOptions(boxCtx, t, fmt.Sprintf(`{
 			"log": {"level": "error"},
 			"inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": %d}],
 			"outbounds": [
@@ -232,7 +232,7 @@ func probe(t *testing.T, port uint16, node *fakeNode) []byte {
 // TestGlamourStreamOptions parses the glamour inbound's and outbound's
 // stream options from JSON.
 func TestGlamourStreamOptions(t *testing.T) {
-	opts := glamourOptions(box.BaseContext(), t, `{
+	opts := mustOptions(box.BaseContext(), t, `{
 		"inbounds": [
 			{"type": "glamour", "tag": "bitcoin", "listen": "::", "listen_port": 8333, "detour": "ss-in",
 			 "spec": "{}", "key": "a2V5", "state_dir": "/var/lib/lantern-box/glamour",
@@ -263,7 +263,7 @@ func TestGlamourStreamOptions(t *testing.T) {
 func TestGlamourStreamNoKey(t *testing.T) {
 	boxCtx := box.BaseContext()
 	b := startBoxOnFreePorts(t, boxCtx, func(func(string) uint16) option.Options {
-		return glamourOptions(boxCtx, t, fmt.Sprintf(`{
+		return mustOptions(boxCtx, t, fmt.Sprintf(`{
 			"log": {"level": "panic"},
 			"outbounds": [{"type": "glamour", "tag": "stream", "spec": %q}]
 		}`, streamSpec))

@@ -38,6 +38,7 @@ import (
 	isync "github.com/getlantern/lantern-box/internal/sync"
 	lLog "github.com/getlantern/lantern-box/log"
 	"github.com/getlantern/lantern-box/option"
+	"github.com/getlantern/lantern-box/protocol/group/internal/groupinfo"
 )
 
 func RegisterMutableURLTest(registry *outbound.Registry) {
@@ -180,11 +181,11 @@ func (s *MutableURLTest) CheckOutbounds() {
 }
 
 func (s *MutableURLTest) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	ctx, span := otel.Tracer(tracerName).Start(ctx, "MutableURLTest.DialContext", trace.WithAttributes(
+	ctx, span := otel.Tracer(groupinfo.TracerName).Start(ctx, "MutableURLTest.DialContext", trace.WithAttributes(
 		attribute.String("network", network),
 		attribute.StringSlice("supported_network_options", s.Network()),
-		tagAttr("outbound", s.Now()),
-		tagAttr("tag", s.Tag()),
+		groupinfo.TagAttr("outbound", s.Now()),
+		groupinfo.TagAttr("tag", s.Tag()),
 		attribute.String("type", s.Type()),
 	))
 	defer span.End()
@@ -201,10 +202,10 @@ func (s *MutableURLTest) DialContext(ctx context.Context, network string, destin
 }
 
 func (s *MutableURLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	ctx, span := otel.Tracer(tracerName).Start(ctx, "MutableURLTest.ListenPacket", trace.WithAttributes(
+	ctx, span := otel.Tracer(groupinfo.TracerName).Start(ctx, "MutableURLTest.ListenPacket", trace.WithAttributes(
 		attribute.StringSlice("supported_network_options", s.Network()),
-		tagAttr("outbound", s.Now()),
-		tagAttr("tag", s.Tag()),
+		groupinfo.TagAttr("outbound", s.Now()),
+		groupinfo.TagAttr("tag", s.Tag()),
 		attribute.String("type", s.Type()),
 	))
 	defer span.End()
@@ -242,34 +243,34 @@ func tryEachOutbound[T any](
 			if !errors.Is(err, errNetworkNotSupported) && lastErr != nil {
 				err = fmt.Errorf("%w: %w", ErrAllOutboundsFailed, lastErr)
 			}
-			recordError(span, err)
+			groupinfo.RecordError(span, err)
 			return zero, "", err
 		}
-		triedTag := realTag(outbound)
+		triedTag := groupinfo.RealTag(outbound)
 		conn, err := dial(outbound)
 		if err == nil {
 			// Re-evaluate post-attempt so the returned tag reflects the
 			// nested group's current selection rather than the stale pre-dial
 			// snapshot.
-			return conn, realTag(outbound), nil
+			return conn, groupinfo.RealTag(outbound), nil
 		}
 		s.logger.DebugContext(ctx, "outbound attempt failed",
 			"outbound", triedTag, "attempt", n+1, "error", err)
 		span.AddEvent(failEvent, trace.WithAttributes(
-			tagAttr("outbound", triedTag),
+			groupinfo.TagAttr("outbound", triedTag),
 			attribute.Int("attempt", n+1),
 			attribute.String("error", adapter.RedactHelperTags(err.Error())),
 		))
 		s.group.markFailedAndReselect(outbound)
 		lastErr = err
 		if ctx.Err() != nil {
-			recordError(span, ctx.Err())
+			groupinfo.RecordError(span, ctx.Err())
 			return zero, "", ctx.Err()
 		}
 		tried[triedTag] = true
 	}
 	err := fmt.Errorf("%w: %w", ErrAllOutboundsFailed, lastErr)
-	recordError(span, err)
+	groupinfo.RecordError(span, err)
 	return zero, "", err
 }
 
@@ -288,7 +289,7 @@ func (s *MutableURLTest) selectOutbound(network string, excluded map[string]bool
 		return nil, fmt.Errorf("%w: %s", errNetworkNotSupported, network)
 	}
 	if outbound != nil {
-		if rTag := realTag(outbound); rTag == "" || excluded[rTag] {
+		if rTag := groupinfo.RealTag(outbound); rTag == "" || excluded[rTag] {
 			outbound = nil
 		}
 	}
@@ -700,7 +701,7 @@ func (g *urlTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 			go testGroup.URLTest(ctx)
 			continue
 		}
-		realTag := realTag(outbound) // gets the selected outbound if it's a group
+		realTag := groupinfo.RealTag(outbound) // gets the selected outbound if it's a group
 		if realTag == "" {
 			g.logger.Trace("skipping outbound", "tag", tag, "reason", "empty real tag")
 			continue
@@ -809,7 +810,7 @@ func (g *urlTestGroup) probeReplacement(tag string, member A.Outbound, testURL s
 // the selection.
 func (g *urlTestGroup) markFailedAndReselect(outbound A.Outbound) {
 	g.awaitingProbe.CompareAndDelete(outbound.Tag(), outbound)
-	g.history.DeleteURLTestHistory(realTag(outbound))
+	g.history.DeleteURLTestHistory(groupinfo.RealTag(outbound))
 	g.updateSelected()
 }
 
@@ -845,8 +846,8 @@ func (g *urlTestGroup) pickBestOutbound(network string, current A.Outbound, excl
 		minDelay    uint16
 		minOutbound A.Outbound
 	)
-	if current != nil && !excluded[realTag(current)] && slices.Contains(current.Network(), network) {
-		if history := g.history.LoadURLTestHistory(realTag(current)); history != nil {
+	if current != nil && !excluded[groupinfo.RealTag(current)] && slices.Contains(current.Network(), network) {
+		if history := g.history.LoadURLTestHistory(groupinfo.RealTag(current)); history != nil {
 			minOutbound = current
 			minDelay = history.Delay
 		} else if g.isAwaitingProbe(current) {
@@ -858,7 +859,7 @@ func (g *urlTestGroup) pickBestOutbound(network string, current A.Outbound, excl
 		if !slices.Contains(outbound.Network(), network) {
 			continue
 		}
-		rTag := realTag(outbound)
+		rTag := groupinfo.RealTag(outbound)
 		if rTag == "" || excluded[rTag] {
 			continue
 		}
@@ -881,7 +882,7 @@ func (g *urlTestGroup) pickBestOutbound(network string, current A.Outbound, excl
 		if outbound == current {
 			continue
 		}
-		rTag := realTag(outbound)
+		rTag := groupinfo.RealTag(outbound)
 		if rTag == "" || excluded[rTag] {
 			continue
 		}
@@ -921,13 +922,6 @@ func resetTimer(t *time.Timer, d time.Duration) {
 		}
 	}
 	t.Reset(d)
-}
-
-func realTag(outbound A.Outbound) string {
-	if group, isGroup := outbound.(A.OutboundGroup); isGroup {
-		return group.Now()
-	}
-	return outbound.Tag()
 }
 
 // urlTestGET is a replacement for urltest.URLTest that sends a GET request

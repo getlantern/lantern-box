@@ -180,6 +180,13 @@ func TestTelemetryE2E(t *testing.T) {
 	}, 10*time.Second, 500*time.Millisecond)
 }
 
+func mustOptions(ctx context.Context, t *testing.T, raw string) option.Options {
+	t.Helper()
+	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(raw))
+	require.NoError(t, err)
+	return opts
+}
+
 func getOptions(ctx context.Context, t *testing.T, path string) option.Options {
 	buf, err := os.ReadFile(path)
 	require.NoError(t, err)

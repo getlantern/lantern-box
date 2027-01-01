@@ -17,6 +17,7 @@ import (
 
 	"github.com/getlantern/lantern-box/constant"
 	isync "github.com/getlantern/lantern-box/internal/sync"
+	"github.com/getlantern/lantern-box/protocol/group/internal/grouptest"
 )
 
 func TestUpdateSelected(t *testing.T) {
@@ -39,7 +40,7 @@ func TestUpdateSelected(t *testing.T) {
 	}
 	for tag, delay := range outbounds {
 		testGroup.tags = append(testGroup.tags, tag)
-		testGroup.outbounds.Store(tag, &mockOutbound{tag: tag})
+		testGroup.outbounds.Store(tag, &grouptest.Outbound{Name: tag})
 		testGroup.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
 			Time:  time.Now(),
 			Delay: delay,
@@ -69,7 +70,7 @@ func TestMarkFailedAndReselect_SwitchesToHealthyOutbound(t *testing.T) {
 	delays := map[string]uint16{"alpha": 50, "beta": 1000, "gamma": 2000}
 	outboundByTag := make(map[string]adapter.Outbound, len(delays))
 	for tag, delay := range delays {
-		ob := &mockOutbound{tag: tag}
+		ob := &grouptest.Outbound{Name: tag}
 		g.tags = append(g.tags, tag)
 		g.outbounds.Store(tag, ob)
 		g.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
@@ -94,10 +95,10 @@ func TestPerformUpdateCheck_ConcurrentWithMembershipChanges(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	outbounds := map[string]adapter.Outbound{
-		"alpha": &mockOutbound{tag: "alpha"},
-		"beta":  &mockOutbound{tag: "beta"},
+		"alpha": &grouptest.Outbound{Name: "alpha"},
+		"beta":  &grouptest.Outbound{Name: "beta"},
 	}
-	g := newURLTestGroup(ctx, &mockOutboundManager{outbounds: outbounds}, sbLog.NewNOPFactory().Logger(),
+	g := newURLTestGroup(ctx, &grouptest.Manager{Members: outbounds}, sbLog.NewNOPFactory().Logger(),
 		[]string{"alpha", "beta"}, "https://example.com", nil, time.Minute, time.Minute, 50)
 	for tag := range outbounds {
 		g.outbounds.Store(tag, outbounds[tag])
@@ -151,7 +152,7 @@ var retryModes = []retryMode{
 	},
 }
 
-func newRetryRig(mode retryMode, ctx context.Context, delays map[string]uint16, firstSelected string) (*MutableURLTest, map[string]*mockOutbound) {
+func newRetryRig(mode retryMode, ctx context.Context, delays map[string]uint16, firstSelected string) (*MutableURLTest, map[string]*grouptest.Outbound) {
 	g := &urlTestGroup{
 		ctx:       ctx,
 		logger:    sbLog.NewNOPFactory().Logger(),
@@ -159,9 +160,9 @@ func newRetryRig(mode retryMode, ctx context.Context, delays map[string]uint16, 
 		tolerance: 50,
 		history:   urltest.NewHistoryStorage(),
 	}
-	outbounds := make(map[string]*mockOutbound, len(delays))
+	outbounds := make(map[string]*grouptest.Outbound, len(delays))
 	for tag, delay := range delays {
-		ob := &mockOutbound{tag: tag}
+		ob := &grouptest.Outbound{Name: tag}
 		g.tags = append(g.tags, tag)
 		g.outbounds.Store(tag, ob)
 		g.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: time.Now(), Delay: delay})
@@ -263,7 +264,7 @@ func TestMutableURLTest_RetryCap(t *testing.T) {
 	}
 }
 
-func callCount(m *mockOutbound, method string) int {
+func callCount(m *grouptest.Outbound, method string) int {
 	n := 0
 	for _, c := range m.Calls {
 		if c.Method == method {
@@ -280,8 +281,8 @@ func TestPickBestOutbound_FallbackSkipsCurrent(t *testing.T) {
 		tolerance: 50,
 		history:   urltest.NewHistoryStorage(),
 	}
-	alpha := &mockOutbound{tag: "alpha"}
-	beta := &mockOutbound{tag: "beta"}
+	alpha := &grouptest.Outbound{Name: "alpha"}
+	beta := &grouptest.Outbound{Name: "beta"}
 	g.outbounds.Store("alpha", alpha)
 	g.outbounds.Store("beta", beta)
 
