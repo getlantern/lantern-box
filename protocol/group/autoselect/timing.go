@@ -103,9 +103,10 @@ const (
 
 const lastResortSuccessFreshness = 5 * time.Minute
 
-// earlyConfirmCooldown spaces early confirmations of one member: a member
-// that failed is moved off within one, and repeating them on a member that
-// passed, or through an outage, only adds probes and probe failures.
+// earlyConfirmCooldown spaces early confirmations of one member, separately
+// for slow responses and for accumulated short waits: a member that failed is
+// moved off within one, and repeating either kind sooner on a member that
+// passed, or through an outage, mostly adds probes and probe failures.
 const earlyConfirmCooldown = 30 * time.Second
 
 // confirmStrikeWindow bounds the gap between the two consecutive failed

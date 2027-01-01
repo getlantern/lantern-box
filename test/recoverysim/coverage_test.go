@@ -48,6 +48,10 @@ func alsoDifferentProtocol(fault activation) activation {
 	}
 }
 
+func closeServiceAll(_ workload, inc *simPath, others []*simPath) []*simPath {
+	return setEvery(inc, others, func(p *simPath) { p.closeService = true })
+}
+
 func additionalScenarios() []scenario {
 	mixed := map[string]string{"P5": "hysteria2", "P6": "trojan"}
 	near := pool()
@@ -119,6 +123,8 @@ func additionalScenarios() []scenario {
 			time.AfterFunc(2*time.Second, func() { inc.set(func(p *simPath) { p.mode = faultBlackhole }) })
 			return appBlackholeInc(w, inc, others)
 		}, clientTimeout: 500 * time.Millisecond},
+		{id: "F13-short.site-recovers-first", work: shortTCP, paths: small(), activate: closeServiceAll, probes: probesUp, churnOnly: 5 * time.Minute, churnRestore: 1, minSuccesses: 200},
+		{id: "F14-short.site-recovers-last", work: shortTCP, paths: small(), activate: closeServiceAll, probes: probesUp, churnOnly: 5 * time.Minute, churnRestore: 3, minSuccesses: 200},
 		{id: "X03-persistent.freeze-16k", work: persistentTCP, paths: pair(true), activate: freezeInc(16 << 10)},
 		{id: "X04-persistent.freeze-25-segments", work: persistentTCP, paths: pair(true), activate: faultIncumbent(func(p *simPath) { p.freezeSegments = 25 })},
 		{id: "X05-persistent.throttle", work: persistentTCP, paths: pair(true), throughputRecovery: true, activate: throttle},

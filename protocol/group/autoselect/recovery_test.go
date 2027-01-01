@@ -81,15 +81,20 @@ func slowProbeResponderConn(delay time.Duration) net.Conn {
 	client, server := net.Pipe()
 	go func() {
 		defer server.Close()
-		req, err := http.ReadRequest(bufio.NewReader(server))
-		if err != nil {
-			return
-		}
-		io.Copy(io.Discard, req.Body)
-		time.Sleep(delay)
-		io.WriteString(server, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+		answerProbe(bufio.NewReader(server), server, delay)
 	}()
 	return client
+}
+
+// answerProbe answers the probe request on r after delay.
+func answerProbe(r *bufio.Reader, w io.Writer, delay time.Duration) {
+	req, err := http.ReadRequest(r)
+	if err != nil {
+		return
+	}
+	io.Copy(io.Discard, req.Body)
+	time.Sleep(delay)
+	io.WriteString(w, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
 }
 
 // scriptedConn accepts every write and returns reads queued on reads.

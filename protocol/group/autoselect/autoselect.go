@@ -286,9 +286,6 @@ func (s *MutableAutoSelect) Close() error {
 	s.closeOnce.Do(func() {
 		s.cancel()
 		s.access.Lock()
-		for i := range s.selections {
-			s.selections[i].rankWait.reset()
-		}
 		s.scheduler.closeProbesLocked()
 		close(s.exhaustionCh)
 		s.access.Unlock()

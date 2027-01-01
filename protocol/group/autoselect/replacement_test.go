@@ -648,104 +648,50 @@ func TestLatencySwitchStreakCooldown(t *testing.T) {
 	}
 }
 
-func TestRankWaitBound(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		deadline, delay time.Duration
-		want            string
-		wait            time.Duration
-	}{
-		{"better passes", time.Second, 200 * time.Millisecond, "b", 90 * time.Millisecond},
-		{"better hangs", time.Second, 2 * time.Second, "c", replacementGrace},
-		{"short caller", 500 * time.Millisecond, 2 * time.Second, "c", 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-				obs["a"].Dial = denyDial
-				obs["b"].Dial = answersIn(tc.delay)
-				obs["c"].Dial = answersIn(100 * time.Millisecond)
-				for range s.hist.consecutiveFailLimit {
-					seedProbe(s, "a", false, 0)
-				}
-				require.Equal(t, "a", selectOutboundTag(t, s, "tcp"))
-				time.Sleep(110 * time.Millisecond)
-				synctest.Wait()
-				start := time.Now()
-				ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
-				defer cancel()
-				o, err := s.selectPrimary(ctx, "tcp")
-				require.NoError(t, err)
-				require.Equal(t, tc.want, o.out.Tag())
-				require.Equal(t, tc.wait, time.Since(start))
-				time.Sleep(2 * time.Second)
-				synctest.Wait()
+func TestReplacementIgnoresAPendingHigherRank(t *testing.T) {
+	for _, release := range []string{"streak", "confirmed", "hard demotion"} {
+		for _, tc := range []struct {
+			name  string
+			delay time.Duration
+			fails bool
+		}{
+			{"better fails first", 50 * time.Millisecond, true},
+			{"better fails later", 200 * time.Millisecond, true},
+			{"better passes later", 200 * time.Millisecond, false},
+			{"better hangs", 10 * time.Second, true},
+		} {
+			t.Run(release+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, obs := newConfirmationTestMUR(t, "a", "b", "c")
+					obs["a"].Dial = denyDial
+					obs["b"].Dial = answersIn(tc.delay)
+					if tc.fails {
+						obs["b"].Dial = func(context.Context) (net.Conn, error) {
+							time.Sleep(tc.delay)
+							return nil, errors.New("unreachable")
+						}
+					}
+					obs["c"].Dial = answersIn(100 * time.Millisecond)
+					switch release {
+					case "streak":
+						streakOnA(t, s, "tcp")
+					case "confirmed":
+						s.requestFailureConfirmation(s.originAt("a", s.detector.networkGeneration.Load()), "")
+					default:
+						for range s.hist.consecutiveFailLimit {
+							seedProbe(s, "a", false, 0)
+						}
+						require.Equal(t, "a", selectOutboundTag(t, s, "tcp"))
+					}
+					time.Sleep(110 * time.Millisecond)
+					synctest.Wait()
+					require.Equal(t, "c", selectOutboundTag(t, s, "tcp"), "c passed first")
+					time.Sleep(150 * time.Millisecond)
+					synctest.Wait()
+					require.Equal(t, "c", selectOutboundTag(t, s, "tcp"), "b's result came after the move")
+					time.Sleep(time.Minute)
+				})
 			})
-		})
-	}
-}
-
-func replacementOffA(s *MutableAutoSelect, since time.Time) string {
-	s.access.Lock()
-	defer s.access.Unlock()
-	now := time.Now()
-	tag := s.findProbedReplacementLocked(now, s.replacementPoolLocked(now, "tcp", "a"), since)
-	return tag
-}
-
-func TestStreak_ReleaseWaitsForAHigherRankedProbe(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-		obs["a"].Dial = func(context.Context) (net.Conn, error) { return nil, errors.New("blocked") }
-		obs["b"].Dial = answersIn(200 * time.Millisecond)
-		obs["c"].Dial = answersIn(100 * time.Millisecond)
-		since := streakOnA(t, s, "tcp")
-		time.Sleep(110 * time.Millisecond)
-		synctest.Wait()
-		s.access.Lock()
-		passedC, pendingB := s.passedSinceLocked("c", since), s.probePendingLocked("b")
-		s.access.Unlock()
-		require.True(t, passedC, "c has passed")
-		require.True(t, pendingB, "b's probe is still running")
-		assert.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "c's pass waits for b, ranked above it")
-		time.Sleep(150 * time.Millisecond)
-		synctest.Wait()
-		assert.Equal(t, "b", selectOutboundTag(t, s, "tcp"), "the release lands on the best member that passed")
-	})
-}
-
-func TestConfirmedFailure_ReplacementWaitsForAHigherRankedProbe(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-		obs["b"].Dial = answersIn(200 * time.Millisecond)
-		obs["c"].Dial = answersIn(100 * time.Millisecond)
-		since := time.Now()
-		forceProbes(s, []string{"b", "c"})
-		time.Sleep(110 * time.Millisecond)
-		synctest.Wait()
-		assert.Empty(t, replacementOffA(s, since), "c's pass waits for b, ranked above it")
-		time.Sleep(150 * time.Millisecond)
-		synctest.Wait()
-		assert.Equal(t, "b", replacementOffA(s, since), "the replacement is the best member that passed")
-	})
-}
-
-func TestHardDemotion_ReleaseWaitsForAHigherRankedProbe(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, obs := newConfirmationTestMUR(t, "a", "b", "c")
-		obs["a"].Dial = func(context.Context) (net.Conn, error) { return nil, errors.New("unreachable") }
-		obs["b"].Dial = answersIn(200 * time.Millisecond)
-		obs["c"].Dial = answersIn(100 * time.Millisecond)
-		for range s.hist.consecutiveFailLimit {
-			seedProbe(s, "a", false, 0)
 		}
-		_, _, err := s.selectOutbound("tcp", "")
-		require.NoError(t, err)
-		time.Sleep(110 * time.Millisecond)
-		synctest.Wait()
-		assert.Equal(t, "a", selectOutboundTag(t, s, "tcp"), "c's pass waits for b, ranked above it")
-		time.Sleep(150 * time.Millisecond)
-		synctest.Wait()
-		assert.Equal(t, "b", selectOutboundTag(t, s, "tcp"), "the release lands on the best member that passed")
-	})
+	}
 }

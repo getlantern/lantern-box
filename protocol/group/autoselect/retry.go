@@ -46,13 +46,25 @@ func (b *freezeBudget) record(now time.Time) {
 // Require another 4 KiB beyond the stall to avoid promoting on a repeated reply.
 const freezeProgress = 4 << 10
 
+// maxShortWaits bounds the destinations whose short waits are kept at once. With
+// only one, a busy app's traffic to another destination would keep a
+// destination's waits from adding up.
+const maxShortWaits = 8
+
+// shortWait accumulates first-reply waits on dest that callers abandoned before
+// dataplane.UnansweredAfter.
+type shortWait struct {
+	dest        uint64
+	first, last time.Time
+	waited      time.Duration
+}
+
 type tcpRetry struct {
 	freezeTarget uint64
 	reason       retryReason
 	dest         uint64
 	first, last  time.Time
-	waited       time.Duration
-	ready, sent  bool
+	sent         bool
 }
 
 func (r *tcpRetry) window() time.Duration {
@@ -113,6 +125,24 @@ func (s *MutableAutoSelect) retireRetry(retry *tcpRetry) {
 	if t := s.trialsLocked(N.NetworkTCP); t.retry == retry {
 		t.retry = nil
 	}
+	if sel := s.selectionFor(N.NetworkTCP); sel.throughputSetup == retry {
+		sel.throughputSetup = nil
+	}
+}
+
+// noteTrialSetup records that o's setup succeeded, starting the throughput
+// trial cooldown if o is the pending throughput retry. Only a success starts
+// it, as a failed setup measures no throughput.
+func (s *MutableAutoSelect) noteTrialSetup(o connOrigin) {
+	if o.retry == nil {
+		return
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	if sel := s.selectionFor(N.NetworkTCP); sel.throughputSetup == o.retry {
+		sel.throughputSetup = nil
+		sel.lastThroughputTrial = time.Now()
+	}
 }
 
 func (s *MutableAutoSelect) noteRetry(o connOrigin, dest uint64, since, now time.Time, reason retryReason, received uint64) {
@@ -129,8 +159,7 @@ func (s *MutableAutoSelect) noteRetry(o connOrigin, dest uint64, since, now time
 		return
 	}
 	ready := reason != retryFirstResponse
-	waited := now.Sub(since)
-	if !ready && waited >= dataplane.UnansweredAfter {
+	if !ready && now.Sub(since) >= dataplane.UnansweredAfter {
 		at, _ := s.detector.book.LastAnswer(o.owner(), ledger.TCP)
 		sel := s.selectionFor(N.NetworkTCP)
 		cluster := sel.firstMissDest == dest && sel.firstMissAt.After(sel.since) &&
@@ -142,12 +171,16 @@ func (s *MutableAutoSelect) noteRetry(o connOrigin, dest uint64, since, now time
 		}
 		ready = true
 	}
+	if !ready && !s.detector.book.Known(o.owner(), ledger.TCP, dest, since) {
+		// It could never qualify, only displace waits that are adding up.
+		return
+	}
 	t := s.trialsLocked(N.NetworkTCP)
-	if reason == retryThroughput && now.Sub(t.lastThroughputTrial) < streakSwitchCooldown {
+	if sel := s.selectionFor(N.NetworkTCP); reason == retryThroughput && (sel.throughputSetup != nil || now.Sub(sel.lastThroughputTrial) < streakSwitchCooldown) {
 		return
 	}
 	prev := t.retry
-	if prev != nil && prev.ready && s.retryFreshLocked(t, now) {
+	if prev != nil && s.retryFreshLocked(t, now) {
 		if !ready || prev.dest != dest && (prev.sent || now.Sub(prev.last) < trialInterval) {
 			return
 		}
@@ -156,16 +189,12 @@ func (s *MutableAutoSelect) noteRetry(o connOrigin, dest uint64, since, now time
 		if since.Before(prev.last) || prev.sent && now.Sub(t.lastAt) < trialInterval {
 			return
 		}
-		if !ready && !prev.ready {
-			prev.last = now
-			prev.waited += waited
-			prev.ready = prev.waited >= dataplane.EarlyConfirmAfter && s.passedHereSinceLocked(o.out.Tag(), prev.first) &&
-				s.detector.book.Known(o.owner(), ledger.TCP, dest, prev.first) &&
-				s.streakReleaseAllowedLocked(N.NetworkTCP, o.out.Tag(), prev.first)
-			return
-		}
 	}
-	t.retry = &tcpRetry{reason: reason, dest: dest, first: since, last: now, waited: waited, ready: ready}
+	if !ready {
+		s.noteShortWaitLocked(t, o, dest, since, now)
+		return
+	}
+	t.retry = &tcpRetry{reason: reason, dest: dest, first: since, last: now}
 	if reason == retryFreeze {
 		t.retry.freezeTarget = received + freezeProgress
 		if now.Sub(t.lastFreezeProbe) < dataplane.FreshnessWindow || !s.selectionFor(N.NetworkTCP).freezeBudget.available(now) {
@@ -173,9 +202,56 @@ func (s *MutableAutoSelect) noteRetry(o connOrigin, dest uint64, since, now time
 		}
 		t.lastFreezeProbe = now
 	}
-	if ready {
-		s.probeTCPReplacementsLocked(o.out.Tag(), since)
+	if reason == retryThroughput {
+		// A prompt redial skips members being probed, so probing on every
+		// report could keep all of them ineligible.
+		if now.Sub(t.lastThroughputProbe) < streakSwitchCooldown {
+			if _, ok := s.retryCandidateLocked(t, now, t.retry, false); ok {
+				return
+			}
+		}
+		t.lastThroughputProbe = now
 	}
+	s.probeTCPReplacementsLocked(o.out.Tag(), since)
+}
+
+func (s *MutableAutoSelect) noteShortWaitLocked(t *trialState, o connOrigin, dest uint64, since, now time.Time) {
+	tag := o.out.Tag()
+	w, added := t.addShortWait(dest, since, now)
+	if !added || w.waited < dataplane.EarlyConfirmAfter || !s.detector.book.Known(o.owner(), ledger.TCP, dest, w.first) ||
+		!s.streakReleaseAllowedLocked(N.NetworkTCP, tag, w.first) {
+		return
+	}
+	if !s.passedHereSinceLocked(tag, w.first) {
+		s.confirmShortWaitsLocked(o, now)
+		return
+	}
+	t.shortWaits = slices.DeleteFunc(t.shortWaits, func(other shortWait) bool { return other.dest == dest })
+	t.retry = &tcpRetry{reason: retryFirstResponse, dest: dest, first: w.first, last: now}
+}
+
+// addShortWait records a wait on dest from since to now, and reports whether it
+// added to earlier ones, which a wait overlapping the latest doesn't. A new
+// destination past maxShortWaits replaces the one that waited longest ago.
+func (t *trialState) addShortWait(dest uint64, since, now time.Time) (w shortWait, added bool) {
+	t.shortWaits = slices.DeleteFunc(t.shortWaits, func(w shortWait) bool { return now.Sub(w.first) >= dataplane.FreshnessWindow })
+	i := slices.IndexFunc(t.shortWaits, func(w shortWait) bool { return w.dest == dest })
+	if i < 0 {
+		if len(t.shortWaits) >= maxShortWaits {
+			t.shortWaits = slices.Delete(t.shortWaits, 0, 1)
+		}
+		w = shortWait{dest: dest, first: since, last: now, waited: now.Sub(since)}
+		t.shortWaits = append(t.shortWaits, w)
+		return w, false
+	}
+	w = t.shortWaits[i]
+	if since.Before(w.last) {
+		return w, false
+	}
+	w.last = now
+	w.waited += now.Sub(since)
+	t.shortWaits = append(slices.Delete(t.shortWaits, i, i+1), w)
+	return w, true
 }
 
 func (s *MutableAutoSelect) retryAnsweredLocked(owner ledger.Owner, dest uint64, reason retryReason, since time.Time) bool {
@@ -197,7 +273,7 @@ func (s *MutableAutoSelect) retryFrozenAlternateLocked(o connOrigin, since, now 
 	}
 	pool := s.replacementPoolLocked(now, N.NetworkTCP, t.owner.Tag)
 	s.probeReplacementsLocked(slices.DeleteFunc(pool, func(c rankedCandidate) bool { return c.tag == o.out.Tag() }), since)
-	t.retry = &tcpRetry{reason: retryFreeze, dest: o.retry.dest, first: o.retry.first, last: now, ready: true, freezeTarget: received + freezeProgress}
+	t.retry = &tcpRetry{reason: retryFreeze, dest: o.retry.dest, first: o.retry.first, last: now, freezeTarget: received + freezeProgress}
 }
 
 func (s *MutableAutoSelect) retryCurrentLocked(o connOrigin, since time.Time) bool {
@@ -220,7 +296,7 @@ func (s *MutableAutoSelect) silentDestinationRetryLocked(t *trialState, dest uin
 		!s.sameSilentDestinationLocked(sel.fallbackFrom, st) || !s.passedHereSinceLocked(t.owner.Tag, st.LimitAt) {
 		return nil
 	}
-	return &tcpRetry{reason: retrySilentDestination, dest: dest, first: st.FirstAt, last: st.LastAt, ready: true}
+	return &tcpRetry{reason: retrySilentDestination, dest: dest, first: st.FirstAt, last: st.LastAt}
 }
 
 func (s *MutableAutoSelect) takeRetryLocked(t *trialState, dest uint64, now time.Time) (connOrigin, bool) {
@@ -231,7 +307,7 @@ func (s *MutableAutoSelect) takeRetryLocked(t *trialState, dest uint64, now time
 	if r != nil && !s.retryFreshLocked(t, now) {
 		r = nil
 	}
-	if r != nil && (!r.ready || r.sent || dest != r.dest) {
+	if r != nil && (r.sent || dest != r.dest) {
 		return connOrigin{}, false
 	}
 	if r == nil || r.reason == retryFirstResponse {
@@ -247,6 +323,9 @@ func (s *MutableAutoSelect) takeRetryLocked(t *trialState, dest uint64, now time
 		return connOrigin{}, false
 	}
 	candidate, ok := s.retryCandidateLocked(t, now, r, true)
+	if !ok && r.reason == retrySilentDestination {
+		candidate, ok = s.failedDestinationCandidateLocked(t, r, now)
+	}
 	if !ok {
 		return connOrigin{}, false
 	}
@@ -256,12 +335,15 @@ func (s *MutableAutoSelect) takeRetryLocked(t *trialState, dest uint64, now time
 	t.retry = r
 	t.lastAt = now
 	t.lastRetry = trial.owner()
+	if r.reason == retrySilentDestination {
+		t.noteDestinationTrial(trial.owner(), r.dest, now)
+	}
 	if r.reason == retryFreeze {
 		s.selectionFor(N.NetworkTCP).freezeBudget.record(now)
 		s.members[t.owner.Tag].lastFreeze = r.last
 	}
 	if r.reason == retryThroughput {
-		t.lastThroughputTrial = now
+		s.selectionFor(N.NetworkTCP).throughputSetup = r
 	}
 	r.sent = true
 	return trial, true
@@ -271,11 +353,8 @@ func (s *MutableAutoSelect) retryCandidateLocked(t *trialState, now time.Time, r
 	tag := t.owner.Tag
 	pool := s.replacementPoolLocked(now, N.NetworkTCP, tag)
 	eligible := func(candidate rankedCandidate) bool {
-		if r.reason == retrySilentDestination {
-			st := s.streakLocked(candidate.tag, N.NetworkTCP)
-			if st.OneDestination && st.Dest == r.dest {
-				return false
-			}
+		if r.reason == retrySilentDestination && !s.failedDestinationAtLocked(t, r, candidate.tag).IsZero() {
+			return false
 		}
 		if r.reason == retryStalledRead && !s.passedHereSinceLocked(candidate.tag, r.first) {
 			return false
@@ -301,6 +380,54 @@ func (s *MutableAutoSelect) retryCandidateLocked(t *trialState, now time.Time, r
 		}
 	}
 	return rankedCandidate{}, false
+}
+
+func (t *trialState) noteDestinationTrial(owner ledger.Owner, dest uint64, now time.Time) {
+	if t.destinationTrials == nil || t.triedDestination != dest {
+		t.destinationTrials, t.triedDestination = make(map[ledger.Owner]time.Time), dest
+	}
+	t.destinationTrials[owner] = now
+}
+
+// failedDestinationAtLocked returns the later of tag's last failure at r's
+// destination, if its current failures are all there, and its last
+// retrySilentDestination trial for that destination since r.first; or zero
+// without either. A trial that failed during setup never reached the
+// destination, so only the trial shows it.
+func (s *MutableAutoSelect) failedDestinationAtLocked(t *trialState, r *tcpRetry, tag string) time.Time {
+	var at time.Time
+	if st := s.streakLocked(tag, N.NetworkTCP); st.OneDestination && st.Dest == r.dest {
+		at = st.LastAt
+	}
+	if t.triedDestination == r.dest {
+		if tried := t.destinationTrials[s.ownerLocked(tag)]; tried.After(r.first) && tried.After(at) {
+			at = tried
+		}
+	}
+	return at
+}
+
+// failedDestinationCandidateLocked chooses a member to retry r's destination
+// through among those failedDestinationAtLocked reports, least recent first, so
+// members take turns. It chooses none within trialRetryAfter of the latest
+// trial. A hold-off or demotion doesn't rule a member out, as the destination
+// may have been down; a failed probe or being a last resort does.
+func (s *MutableAutoSelect) failedDestinationCandidateLocked(t *trialState, r *tcpRetry, now time.Time) (rankedCandidate, bool) {
+	if now.Sub(t.lastAt) < trialRetryAfter {
+		return rankedCandidate{}, false
+	}
+	var next rankedCandidate
+	var nextAt time.Time
+	for _, c := range s.rankLocked(now) {
+		if c.tag == t.owner.Tag || !slices.Contains(c.outbound.Network(), N.NetworkTCP) || c.probeFailed || c.lastResort {
+			continue
+		}
+		at := s.failedDestinationAtLocked(t, r, c.tag)
+		if !at.IsZero() && (nextAt.IsZero() || at.Before(nextAt)) {
+			next, nextAt = c, at
+		}
+	}
+	return next, !nextAt.IsZero()
 }
 
 // One second after the slow-response signal leaves time for a fresh dial
@@ -399,7 +526,7 @@ func (r *connReport) reserveReadRetryLocked(since time.Time) bool {
 	if now.Sub(t.lastAt) < trialInterval || s.retryReservedLocked(t, now) {
 		return false
 	}
-	retry := &tcpRetry{dest: r.destKey, first: since, last: now, ready: true, reason: retryStalledRead}
+	retry := &tcpRetry{dest: r.destKey, first: since, last: now, reason: retryStalledRead}
 	if _, ok := s.retryCandidateLocked(t, now, retry, false); !ok {
 		return false
 	}
@@ -409,7 +536,7 @@ func (r *connReport) reserveReadRetryLocked(since time.Time) bool {
 
 func (s *MutableAutoSelect) retryReservedLocked(t *trialState, now time.Time) bool {
 	r := t.retry
-	return r != nil && r.ready && s.retryFreshLocked(t, now) && (r.sent || now.Sub(r.last) < trialInterval)
+	return r != nil && s.retryFreshLocked(t, now) && (r.sent || now.Sub(r.last) < trialInterval)
 }
 
 func (s *MutableAutoSelect) retryFreshLocked(t *trialState, now time.Time) bool {
@@ -455,6 +582,6 @@ func (s *MutableAutoSelect) noteColdTimeout(o connOrigin, dest uint64, started t
 	t := s.trialsLocked(N.NetworkTCP)
 	now := time.Now()
 	if !s.retryReservedLocked(t, now) {
-		t.retry = &tcpRetry{dest: dest, first: started, last: now, ready: true, reason: retryColdTimeout}
+		t.retry = &tcpRetry{dest: dest, first: started, last: now, reason: retryColdTimeout}
 	}
 }

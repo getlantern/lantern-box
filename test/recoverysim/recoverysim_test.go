@@ -189,7 +189,10 @@ type simPath struct {
 
 // faults is what a scenario breaks on a path; its zero value is a healthy one.
 type faults struct {
-	mode             faultMode
+	mode faultMode
+	// closeService closes new service conns after their request, without a
+	// reply; validation traffic is unaffected.
+	closeService     bool
 	freezeAfter      int // per-conn downstream bytes before a silent freeze; 0 is unlimited
 	freezeSegments   int
 	throttleAfter    int
@@ -361,7 +364,7 @@ func (p *simPath) dialTCP(ctx context.Context, dest M.Socksaddr, info *infoProfi
 		server.Close()
 		return nil, p.setupErr(ctx, mode)
 	}
-	c.closeAfterRequest = mode == faultRejectNewEOF
+	c.closeAfterRequest = mode == faultRejectNewEOF || service && p.closeService
 	p.conns[c] = struct{}{}
 	p.mu.Unlock()
 	switch {
@@ -1873,6 +1876,9 @@ type scenario struct {
 	restoreAfter time.Duration
 	// churnOnly judges only route changes over a window of this length.
 	churnOnly time.Duration
+	// churnRestore restores only this path five seconds after activation and
+	// starts the churnOnly window then.
+	churnRestore byte
 	// linger keeps each answered short conn open and idle this long.
 	linger time.Duration
 	// outage restores every path this long after activation, then judges
@@ -2650,6 +2656,14 @@ func runTrialBubble(t *testing.T, sc scenario, seed uint64, logw io.Writer) resu
 			res.verdict, res.reason = "harness_failure", reason
 		}
 	case sc.churnOnly > 0:
+		if sc.churnRestore != 0 {
+			sleepUntil(tr.tFault.Add(5 * time.Second))
+			tr.requireOutage(tr.tFault, time.Now())
+			restore(func(p *simPath) bool { return p.id == sc.churnRestore })
+			still := maps.Clone(tr.faulted)
+			delete(still, sc.churnRestore)
+			tr.measureFromNow(still, "one path restored")
+		}
 		tr.trialEnd = tr.tFault.Add(sc.churnOnly)
 		tr.observeEnd()
 		res = tr.judgeChurn(tr.tFault, tr.trialEnd)

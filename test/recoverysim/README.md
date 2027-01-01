@@ -236,6 +236,15 @@ default. It must deliver at least 4 KiB more than the stalled connection
 received. A resumed download can finish successfully with too few bytes
 left to meet that threshold.
 
+Frozen transfers can take more than one retry to recover. A retry skips
+alternates whose probes are still running, so with two or three alternates
+a prompt retry can return to the frozen path. If a trial connects but
+receives no data, the next retry also returns to the frozen path.
+Freeze detection stops on a stream whose first reply took over ten seconds.
+We accept these limits for now. In experiments, trying an alternate before
+its probe finished shortened recovery if the alternate worked and lengthened
+it if the alternate was silent.
+
 Freeze trials share a budget across destinations. After two trials, the
 selector waits five minutes from the last trial before trying again.
 Healthy traffic can consume that budget and delay recovery elsewhere.
@@ -243,10 +252,29 @@ In one ten-minute test, a healthy client read 16 KiB, waited 4.5 seconds
 in a read, closed and reconnected two seconds later. Four connections
 used an alternate without changing the default.
 
-If a destination goes silent on two consecutive TCP selections while
-connectivity probes pass, the selector keeps its five-minute cooldown.
+With throughput recovery enabled, the selector connects a slow transfer
+through another path at most once every five minutes on the same network,
+even after the default changes. This limits exit IP changes, but a new
+default that turns slow can stay selected until that time passes. Path
+failures can still move it sooner.
+
+If a destination goes silent or closes connections without replying on two
+consecutive TCP selections while connectivity probes pass, the selector
+keeps its five-minute cooldown.
 During that cooldown, a caller retrying the same destination can try
-another path even after a gap longer than 30 seconds.
+another path even after a gap longer than 30 seconds. Once every other
+path has failed there, one request every 30 seconds goes to the path that
+failed or was retried least recently. The default changes only if that request gets a reply.
+If the destination then recovers on a single path, finding it can take
+30 seconds for each alternate.
+This protection has three limits:
+
+- Both selections need a probe URL, or the default can keep switching.
+- Connection resets count as path failures, so a destination that resets
+  connections on every path keeps the default switching.
+- Callers must give up within ten seconds. A longer wait counts as a path
+  failure, so the default can switch again sooner if the selected path has
+  answered no TCP connection since the last switch.
 
 Supplemental ten-minute simulations before the HTTP safeguard illustrate
 three limits. Selection changes count switches of the default outbound.
@@ -323,6 +351,7 @@ both workloads, with TCP metrics at the top level and UDP under `udp`.
 | F05 | Concurrent TCP and UDP must both recover and remain stable. |
 | F06–F08 | Trigger a network update, a 300 ms pause and wake, or removal and re-addition during an alternate probe. |
 | F09 | Restore the fastest path after stability and allow at most one further switch over five minutes. |
+| F13–F14 | One service closes every connection without replying on all three paths while validation works. Five seconds later the original default (F13) or the slowest path (F14) recovers alone. Require at least 200 responses and at most two changes in the next five minutes. |
 | N05, N08–N10 | Require zero exit changes during healthy jitter, alternating small advantages, equal delays and a two-hour healthy run. |
 | N07 | Require adaptation to a sustained latency reversal within 15 minutes. |
 | N06, N11 | Drop 5% of setups on all paths or only on the fastest incumbent. |

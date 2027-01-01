@@ -105,10 +105,9 @@ type switchReason struct {
 // pass to its successor.
 func (s *MutableAutoSelect) switchSelectionLocked(network, prev, next string, why switchReason) {
 	sel := s.selectionFor(network)
-	sel.rankWait.reset()
 	sel.tag.Store(next)
 	sel.since = time.Now()
-	sel.trials.retry = nil
+	sel.trials.retry, sel.trials.shortWaits = nil, nil
 	sel.fallbackFrom, sel.fallbackDest = ledger.Owner{}, 0
 	if prev != "" && why.released && !s.detector.outageSuspectedLocked() {
 		if m := s.members[prev]; m != nil {
@@ -149,7 +148,6 @@ func (s *MutableAutoSelect) switchSelectionLocked(network, prev, next string, wh
 func (s *MutableAutoSelect) clearSelectionLocked(tag string) {
 	for i := range s.selections {
 		if slot := &s.selections[i].tag; loadString(slot) == tag {
-			s.selections[i].rankWait.reset()
 			slot.Store("")
 		}
 	}
@@ -211,14 +209,9 @@ func (s *MutableAutoSelect) splitHealthyForLocked(ranked []rankedCandidate, netw
 	bumped, useLatest := false, false
 	n := streakNetFor(network)
 	sticky := s.selected(network)
-	// Slower alternate probes during the wait cannot undo the failure that triggered it.
-	failed := s.selectionFor(network).rankWait.failure
 	for _, c := range ranked {
 		if !slices.Contains(c.outbound.Network(), network) {
 			continue
-		}
-		if failed != nil && c.tag == sticky && s.currentOutcomeLocked(sticky) == failed && !s.answeredSinceOnLocked(sticky, network, failed.started) {
-			c.demote, bumped = demoteHard, true
 		}
 		st := s.detector.book.StreakOf(s.memberEvidenceLocked(c.tag), n, now)
 		c.streak = uint32(st.Count)
@@ -386,7 +379,6 @@ func (s *MutableAutoSelect) eligibleReplacementLocked(now time.Time, tag string)
 }
 
 func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, pool []rankedCandidate, since time.Time) string {
-	var above []string
 	cleanUndecided := false
 	for i, c := range pool {
 		if c.demote == demoteClean {
@@ -396,15 +388,9 @@ func (s *MutableAutoSelect) findProbedReplacementLocked(now time.Time, pool []ra
 			break
 		}
 		if s.eligibleReplacementLocked(now, c.tag) && s.passedSinceLocked(c.tag, since) {
-			if !s.confirmedSwitchCoolingLocked(s.selected(N.NetworkTCP), now) && s.waitForRankLocked(N.NetworkTCP, since, above) {
-				return ""
-			}
 			return s.recoveryChoiceLocked(s.selected(N.NetworkTCP), N.NetworkTCP, now, c, pool[i+1:], func(alt rankedCandidate) bool {
 				return s.eligibleReplacementLocked(now, alt.tag) && s.passedHereSinceLocked(alt.tag, since)
 			}).tag
-		}
-		if !c.hasRecoveryGate && !c.lastResort && s.probePendingLocked(c.tag) && !s.heldOffLocked(c.tag, N.NetworkTCP, now) {
-			above = append(above, c.tag)
 		}
 	}
 	return ""

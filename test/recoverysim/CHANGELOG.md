@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Added F13 and F14. All three paths close connections to one service
+  without replying while probes pass, then a single path recovers after five
+  seconds: the original default in F13 and the slowest path in F14. Nothing
+  covered a destination that fails everywhere and recovers on one path. In
+  seeds 1-80, the selector at 56eacb1 got stuck in F14 and the one at ad5a3c2
+  got stuck in F13. The new retry passes both. The fixture gained a
+  service-only close and a single-path restore, which no other scenario uses.
+- Documented the accepted limits of frozen-transfer recovery and the
+  five-minute spacing of throughput trials. Clarified that the
+  single-destination cooldown covers connections closed without a reply but
+  not resets, and that it needs probe URLs and callers that give up within
+  ten seconds.
 - Added K21 to cover a single slow HTTP POST after quick replies. K20's
   repeated long polls keep refreshing the timeout history. Before the fix,
   K21 seeds 1–3 passed on main but lost the request and changed exits on

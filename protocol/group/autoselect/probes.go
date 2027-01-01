@@ -636,12 +636,9 @@ func (s *MutableAutoSelect) confirmWaitingTCPAfterResumeLocked() {
 // resetConfirmationsLocked drops every confirmation under way, its strikes
 // and cooldowns, and a pending switch.
 func (s *MutableAutoSelect) resetConfirmationsLocked() {
-	for i := range s.selections {
-		s.selections[i].rankWait.reset()
-	}
 	for _, state := range s.members {
 		state.confirmationPending, state.replacement = false, ""
-		state.firstConfirmFailedAt, state.confirmedAt = time.Time{}, time.Time{}
+		state.firstConfirmFailedAt, state.confirmedAt, state.shortWaitsConfirmedAt = time.Time{}, time.Time{}, time.Time{}
 		state.recoveryFailure = [2]time.Time{}
 		state.lastFreeze = time.Time{}
 	}
@@ -735,6 +732,7 @@ func (s *MutableAutoSelect) advanceNetworkLocked() {
 	for i := range s.selections {
 		sel := &s.selections[i]
 		sel.lastStreakSwitch, sel.releasedSince, sel.trials = time.Time{}, time.Time{}, trialState{}
+		sel.lastThroughputTrial, sel.throughputSetup = time.Time{}, nil
 	}
 	// A decision armed on the old network says nothing about the new one.
 	s.afterOutage.tag = ""

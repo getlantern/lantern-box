@@ -24,10 +24,16 @@ func (s *MutableAutoSelect) claimTrialUnanswered(origin connOrigin, network stri
 }
 
 type trialState struct {
-	retry               *tcpRetry
-	lastRetry           ledger.Owner
-	lastThroughputTrial time.Time
+	retry *tcpRetry
+	// shortWaits is ordered by each latest wait, oldest first.
+	shortWaits []shortWait
+	lastRetry  ledger.Owner
+	// destinationTrials is when each member last took a retrySilentDestination
+	// trial for triedDestination.
+	destinationTrials   map[ledger.Owner]time.Time
+	triedDestination    uint64
 	lastFreezeProbe     time.Time
+	lastThroughputProbe time.Time
 	owner               ledger.Owner
 	// setupOK is whether the selection's latest setup succeeded and its
 	// traffic since hasn't failed locally: a device that lost its own

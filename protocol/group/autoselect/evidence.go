@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"slices"
 	"strings"
 	"time"
 
@@ -311,10 +312,12 @@ func (s *MutableAutoSelect) recordAnswerLocked(origin connOrigin, network, dest 
 	sn := streakNetFor(network)
 	tag := origin.out.Tag()
 	if sn == ledger.TCP && s.detector.matchesGenerationLocked(origin.generation) && tag == s.selected(network) {
-		if t := s.trialsLocked(network); t.retry != nil && !at.Before(t.retry.last) && (t.retry.reason != retryFreeze || t.retry.dest == key) {
+		t := s.trialsLocked(network)
+		if t.retry != nil && !at.Before(t.retry.last) && (t.retry.reason != retryFreeze || t.retry.dest == key) {
 			t.retry = nil
 			t.lastRetry = ledger.Owner{}
 		}
+		t.shortWaits = slices.DeleteFunc(t.shortWaits, func(w shortWait) bool { return !at.Before(w.last) })
 	}
 	streaking := tag == s.selected(network) && !s.streakSinceLocked(tag, network).IsZero()
 	answer := ledger.Event{Member: origin.owner(), Net: sn, Outcome: ledger.Answered,

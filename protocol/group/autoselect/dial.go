@@ -252,6 +252,7 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 			release()
 			return none, net.ErrClosed
 		case err == nil && s.originCurrent(trial):
+			s.noteTrialSetup(trial)
 			return k.wrap(conn, trial, release), nil
 		case err == nil:
 			// Removed during the setup: no one's trial.
@@ -402,50 +403,22 @@ func setUp[C io.Closer, K connKind[C]](ctx context.Context, s *MutableAutoSelect
 	return none, err
 }
 
+// selectPrimary returns the origin of a conn on network through the selection.
+// It may move the selection, but not once ctx has ended or the group has
+// closed, when it fails instead.
 func (s *MutableAutoSelect) selectPrimary(ctx context.Context, network string) (connOrigin, error) {
 	if !supportedNetwork(network) {
 		return connOrigin{}, fmt.Errorf("network %s not supported", network)
 	}
-	deadline, limited := ctx.Deadline()
-	for {
-		s.access.Lock()
-		if err := ctx.Err(); err != nil {
-			s.access.Unlock()
-			return connOrigin{}, err
-		}
-		if s.isClosed() {
-			s.access.Unlock()
-			return connOrigin{}, net.ErrClosed
-		}
-		w := &s.selectionFor(network).rankWait
-		w.pending = false
-		if network == N.NetworkTCP && w.timer != nil {
-			s.tryPendingConfirmedSwitchLocked()
-		}
-		origin, err := s.selectOriginLocked(network, primaryRoute)
-		if err != nil || !w.pending {
-			s.access.Unlock()
-			return origin, err
-		}
-		if limited && time.Until(deadline) <= 2*replacementGrace {
-			w.until = time.Now()
-			if network == N.NetworkTCP {
-				s.tryPendingConfirmedSwitchLocked()
-			}
-			origin, err = s.selectOriginLocked(network, primaryRoute)
-			s.access.Unlock()
-			return origin, err
-		}
-		changed := s.scheduler.probeChanged
-		s.access.Unlock()
-		select {
-		case <-ctx.Done():
-			return connOrigin{}, ctx.Err()
-		case <-s.ctx.Done():
-			return connOrigin{}, net.ErrClosed
-		case <-changed:
-		}
+	s.access.Lock()
+	defer s.access.Unlock()
+	if err := ctx.Err(); err != nil {
+		return connOrigin{}, err
 	}
+	if s.isClosed() {
+		return connOrigin{}, net.ErrClosed
+	}
+	return s.selectOriginLocked(network, primaryRoute)
 }
 
 // selectOrigin picks the member to set up a conn on network through, other

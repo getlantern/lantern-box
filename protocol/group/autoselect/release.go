@@ -121,10 +121,6 @@ func (s *MutableAutoSelect) hardDemotionReleaseLocked(network, sticky string, po
 			outcome := s.probeStartedSinceLocked(c.tag, since)
 			if outcome != nil && outcome.success || probe.ValidateURL(s.probeURLForLocked(c.tag)) != nil {
 				s.forceProbesLocked(requested.tags...)
-				if s.waitForRankLocked(network, since, requested.tags) {
-					s.selectionFor(network).rankWait.failure = s.members[sticky].outcome
-					return rankedCandidate{}, true
-				}
 				return s.recoveryChoiceLocked(sticky, network, time.Now(), c, tier[j+1:], func(alt rankedCandidate) bool {
 					o := s.probeStartedSinceLocked(alt.tag, since)
 					return o != nil && o.success && (i == 0 || !s.decisions.pastRetention(alt))
@@ -197,7 +193,8 @@ func (s *MutableAutoSelect) streakReleasePathLocked(network, sticky string, sinc
 		return "cooldown elapsed"
 	}
 	if !s.answeredSinceOnLocked(sticky, network, last) {
-		if network == N.NetworkTCP && s.sameSilentDestinationLocked(sel.fallbackFrom, s.streakLocked(sticky, network)) &&
+		if network == N.NetworkTCP &&
+			(s.sameSilentDestinationLocked(sel.fallbackFrom, s.streakLocked(sticky, network)) || s.fallbackUnverifiedLocked(sticky)) &&
 			probe.ValidateURL(s.probeURLForLocked(sticky)) == nil {
 			if o := s.probeStartedSinceLocked(sticky, since); o == nil || o.success {
 				return ""
@@ -214,20 +211,45 @@ func (s *MutableAutoSelect) streakReleasePathLocked(network, sticky string, sinc
 	return ""
 }
 
-func (s *MutableAutoSelect) sameSilentDestinationLocked(from ledger.Owner, current ledger.Streak) bool {
+// fallbackStreakLocked returns from's TCP failure streak, and reports whether
+// it reached the failure limit on the one destination current failed at.
+func (s *MutableAutoSelect) fallbackStreakLocked(from ledger.Owner, current ledger.Streak) (prior ledger.Streak, ok bool) {
 	if !current.OneDestination || from.Tag == "" || from != s.ownerLocked(from.Tag) {
+		return ledger.Streak{}, false
+	}
+	prior = s.streakLocked(from.Tag, N.NetworkTCP)
+	return prior, prior.OneDestination && prior.Dest == current.Dest && prior.Count >= consecutiveUserFailureLimit
+}
+
+func (s *MutableAutoSelect) sameSilentDestinationLocked(from ledger.Owner, current ledger.Streak) bool {
+	prior, ok := s.fallbackStreakLocked(from, current)
+	return ok && s.passedHereSinceLocked(from.Tag, prior.FirstStarted)
+}
+
+// fallbackUnverifiedLocked reports whether the previous and current TCP
+// selections each reached the failure limit on the same single destination,
+// and no probe of the previous one has completed since its failures began.
+// Until one does, a dead path and a destination that is down look the same.
+func (s *MutableAutoSelect) fallbackUnverifiedLocked(sticky string) bool {
+	from := s.selectionFor(N.NetworkTCP).fallbackFrom
+	current := s.streakLocked(sticky, N.NetworkTCP)
+	prior, ok := s.fallbackStreakLocked(from, current)
+	if !ok || current.Count < consecutiveUserFailureLimit {
 		return false
 	}
-	prior := s.streakLocked(from.Tag, N.NetworkTCP)
-	return prior.OneDestination && prior.Dest == current.Dest && prior.Count >= consecutiveUserFailureLimit &&
-		s.passedHereSinceLocked(from.Tag, prior.FirstStarted)
+	o := s.currentOutcomeLocked(from.Tag)
+	return (o == nil || o.completed.Before(prior.FirstStarted)) && probe.ValidateURL(s.probeURLForLocked(from.Tag)) == nil
 }
 
 // probeHeldStreakLocked probes sticky, a selection whose release for its
 // failure streak, at the limit since since, streakSwitchCooldown holds back,
 // unless a probe of it started since then has completed. It reports whether
-// that probe is still to complete.
+// that probe is still to complete. It also probes the previous selection while
+// fallbackUnverifiedLocked holds, which the result doesn't reflect.
 func (s *MutableAutoSelect) probeHeldStreakLocked(network, sticky string, since time.Time) bool {
+	if network == N.NetworkTCP && s.fallbackUnverifiedLocked(sticky) {
+		s.forceProbesLocked(s.selectionFor(network).fallbackFrom.Tag)
+	}
 	if s.members[sticky] == nil || s.probeStartedSinceLocked(sticky, since) != nil ||
 		probe.ValidateURL(s.probeURLForLocked(sticky)) != nil {
 		return false
@@ -284,9 +306,6 @@ func (s *MutableAutoSelect) streakReplacementLocked(pool, forNetwork []rankedCan
 			}
 			if consider(c, usable) {
 				s.forceProbesLocked(requested.tags...)
-				if s.waitForRankLocked(network, since, requested.tags) {
-					return rankedCandidate{}, false, false
-				}
 				return s.recoveryChoiceLocked(sticky, network, now, c, tier[j+1:], func(alt rankedCandidate) bool {
 					return (i == 0 || !s.decisions.pastRetention(alt)) && s.passedHereSinceLocked(alt.tag, passedSince)
 				}), true, false
@@ -351,8 +370,8 @@ func (s *MutableAutoSelect) noteFirstTCPMissLocked(tag string, key uint64, waiti
 // probeStreakReplacementLocked starts the probes a release of tag as
 // network's selection for consecutive failures waits on, as soon as the
 // streak reaches its limit, so they are likely done by the next dial: with
-// them, within streakSwitchCooldown, a probe of tag that decides whether it
-// is released.
+// them, within streakSwitchCooldown, the probes that decide whether it is
+// released (probeHeldStreakLocked).
 func (s *MutableAutoSelect) probeStreakReplacementLocked(tag, network string) {
 	// A hold lasts only while the selection passes probes.
 	if _, held := s.heldForTrialLocked(tag, network); held {
@@ -652,65 +671,4 @@ func (s *MutableAutoSelect) otherMemberPassedSinceLocked(tag string, since time.
 		}
 	}
 	return false
-}
-
-// A slow probe gets one short grace period per release, shared by concurrent callers.
-const replacementGrace = 250 * time.Millisecond
-
-type replacementWait struct {
-	failure *probeOutcome
-	until   time.Time
-	timer   *time.Timer
-	pending bool
-}
-
-func (w *replacementWait) reset() {
-	if w.timer != nil {
-		w.timer.Stop()
-	}
-	*w = replacementWait{}
-}
-
-func (s *MutableAutoSelect) waitForRankLocked(network string, since time.Time, above []string) bool {
-	if len(above) == 0 || s.paused() || !slices.ContainsFunc(above, func(tag string) bool {
-		m := s.members[tag]
-		if m == nil {
-			return false
-		}
-		if attempt := s.scheduler.inFlightProbes[m.outbound]; attempt != nil {
-			return !attempt.finalized && !attempt.started.Before(since) && s.validProbeLocked(attempt)
-		}
-		return m.need != probeNotNeeded
-	}) {
-		return false
-	}
-	w := &s.selectionFor(network).rankWait
-	if w.until.IsZero() || since.After(w.until) {
-		w.reset()
-		w.until = time.Now().Add(replacementGrace)
-		var timer *time.Timer
-		timer = time.AfterFunc(replacementGrace, func() {
-			s.access.Lock()
-			defer s.access.Unlock()
-			if w.timer != timer || s.isClosed() {
-				return
-			}
-			w.timer = nil
-			s.scheduler.notifyProbesLocked()
-			if s.paused() {
-				return
-			}
-			if network == N.NetworkTCP {
-				s.tryPendingConfirmedSwitchLocked()
-			} else {
-				s.reselectUDPLocked()
-			}
-		})
-		w.timer = timer
-	}
-	if !time.Now().Before(w.until) {
-		return false
-	}
-	w.pending = true
-	return true
 }

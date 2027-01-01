@@ -28,6 +28,21 @@ func (s *MutableAutoSelect) requestEarlyConfirmation(origin connOrigin) {
 	s.requestFailureConfirmationLocked(tag, "", origin.generation)
 }
 
+// confirmShortWaitsLocked confirms o's member, the TCP selection, for waits
+// that only together amount to a slow response, unless a confirmation is
+// pending or its latest probe failed. It ignores the cooldown of other early
+// confirmations but runs at most once per earlyConfirmCooldown itself, however
+// many destinations go unanswered.
+func (s *MutableAutoSelect) confirmShortWaitsLocked(o connOrigin, now time.Time) {
+	tag := o.out.Tag()
+	state := s.members[tag]
+	if state.confirmationPending || s.latestProbeFailedLocked(tag) || now.Sub(state.shortWaitsConfirmedAt) < earlyConfirmCooldown {
+		return
+	}
+	state.shortWaitsConfirmedAt = now
+	s.requestFailureConfirmationLocked(tag, "", o.generation)
+}
+
 // rearmConfirmationLocked confirms tag again after a failed confirmation,
 // while tag is still the TCP selection.
 func (s *MutableAutoSelect) rearmConfirmationLocked(tag, replacement string) {
