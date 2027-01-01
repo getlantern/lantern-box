@@ -467,31 +467,52 @@ func (w *Stream) AwaitingFirstResponse(now time.Time, minWait time.Duration) boo
 }
 
 // noteWriteStarting starts waiting for a response as a write begins, since a
-// first write can block on a deferred handshake while its caller waits.
-func (w *Stream) noteWriteStarting(p []byte) {
+// first write can block on a deferred handshake while its caller waits. It
+// returns what noteFirstWrite does.
+func (w *Stream) noteWriteStarting(p []byte) (before methodPrefix, noted bool) {
 	if w.UnansweredAfter > 0 {
-		w.noteFirstWrite(p)
+		before, noted = w.noteFirstWrite(p)
 	}
 	if !w.stalled.Load() && w.needsResponseTracking() {
 		w.startFirstResponseTimer()
 	}
+	return before, noted
 }
 
-func (w *Stream) noteFirstWrite(p []byte) {
+// noteFirstWrite records when the first write began and adds p to the method
+// prefix until that is decided. It reports whether it added p and, if so,
+// returns the prefix from before it.
+func (w *Stream) noteFirstWrite(p []byte) (before methodPrefix, noted bool) {
 	if w.prefixDone.Load() {
-		return
+		return methodPrefix{}, false
 	}
 	w.ioMu.Lock()
 	defer w.ioMu.Unlock()
 	if w.firstWriteAt.IsZero() {
 		if w.stalled.Load() {
-			return
+			return methodPrefix{}, false
 		}
 		w.firstWriteAt = time.Now()
 	}
-	if !w.prefixDone.Load() && w.method.consume(p) {
-		w.prefixDone.Store(true)
+	if w.prefixDone.Load() {
+		return methodPrefix{}, false
 	}
+	before = w.method
+	w.prefixDone.Store(w.method.consume(p))
+	return before, true
+}
+
+// notePartialWrite replaces the bytes noteFirstWrite added after before with
+// sent, those the write delivered, as its caller may send the rest again. A
+// recognized method stands, as an overlapping write may have sent the request.
+func (w *Stream) notePartialWrite(before methodPrefix, sent []byte) {
+	w.ioMu.Lock()
+	defer w.ioMu.Unlock()
+	if w.prefixDone.Load() && w.method.possible != 0 {
+		return
+	}
+	w.method = before
+	w.prefixDone.Store(len(sent) > 0 && w.method.consume(sent))
 }
 
 // A methodPrefix tracks candidate methods across writes without retaining request bytes.
@@ -529,8 +550,11 @@ func (m *methodPrefix) consume(p []byte) bool {
 }
 
 // StartsWithHTTPMethod reports whether the stream opened with a recognized
-// HTTP method followed by a space. Tracking requires a positive UnansweredAfter.
+// HTTP method followed by a space, even if the write of it failed. Tracking
+// requires a positive UnansweredAfter.
 func (w *Stream) StartsWithHTTPMethod() bool {
+	w.ioMu.Lock()
+	defer w.ioMu.Unlock()
 	return w.prefixDone.Load() && w.method.possible != 0
 }
 
@@ -922,7 +946,8 @@ func (w *watchdog) fireResetFailure(cause error) {
 type Stream struct {
 	net.Conn
 	watchdog
-	// ioMu protects method until prefixDone publishes the immutable result.
+	// ioMu protects method. prefixDone is whether it is decided, which a
+	// partial write can undo unless a method was recognized.
 	prefixDone atomic.Bool
 	method     methodPrefix
 }
@@ -975,10 +1000,15 @@ func (d *Stream) Read(p []byte) (int, error) {
 
 // Write starts tracking the first request before a potentially blocking write.
 func (d *Stream) Write(p []byte) (int, error) {
+	var before methodPrefix
+	var noted bool
 	if len(p) > 0 {
-		d.noteWriteStarting(p)
+		before, noted = d.noteWriteStarting(p)
 	}
 	n, err := d.Conn.Write(p)
+	if noted && n < len(p) {
+		d.notePartialWrite(before, p[:max(n, 0)])
+	}
 	d.noteIO(n, err, false)
 	return n, err
 }

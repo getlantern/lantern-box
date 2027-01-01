@@ -111,47 +111,54 @@ func TestRetryFirstResponse(t *testing.T) {
 	}
 }
 
-func TestSlowHTTPPreservesStalledReadRecovery(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, _ := passingProbesGroup(t, "a", "b")
-		s.cfg.dataPlaneFirstResponseTimeout = defaultFirstResponseTimeout
-		dest := metadata.ParseSocksaddr("service.test:443")
-		key := destKey(dest)
-		o := s.originAt("a", s.detector.networkGeneration.Load())
-		s.noteAnswer(o, "tcp", "", key, time.Now(), time.Now())
-		open := func(request string) (*scriptedConn, net.Conn) {
-			o.setupStarted = time.Now()
-			raw := newScriptedConn()
-			conn := s.stream("tcp", dest).wrap(raw, o, nil)
-			_, err := conn.Write([]byte(request))
-			require.NoError(t, err)
-			go conn.Read(make([]byte, 1))
-			synctest.Wait()
-			return raw, conn
-		}
+func TestSlowReplyPreservesStalledReadRecovery(t *testing.T) {
+	for _, tc := range []struct{ name, host, request string }{
+		{"HTTP", "service.test:443", "GET / HTTP/1.1\r\nHost: service.test\r\n\r\n"},
+		{"unseen destination", "unseen.test:443", "opaque"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, _ := passingProbesGroup(t, "a", "b")
+				s.cfg.dataPlaneFirstResponseTimeout = defaultFirstResponseTimeout
+				dest := metadata.ParseSocksaddr("service.test:443")
+				key := destKey(dest)
+				o := s.originAt("a", s.detector.networkGeneration.Load())
+				s.noteAnswer(o, "tcp", "", key, time.Now(), time.Now())
+				open := func(host, request string) (*scriptedConn, net.Conn) {
+					o.setupStarted = time.Now()
+					raw := newScriptedConn()
+					conn := s.stream("tcp", metadata.ParseSocksaddr(host)).wrap(raw, o, nil)
+					_, err := conn.Write([]byte(request))
+					require.NoError(t, err)
+					go conn.Read(make([]byte, 1))
+					synctest.Wait()
+					return raw, conn
+				}
 
-		time.Sleep(time.Second)
-		httpStart := time.Now()
-		raw, conn := open("GET / HTTP/1.1\r\nHost: service.test\r\n\r\n")
-		time.Sleep(14 * time.Second)
-		raw.reads <- scriptedRead{data: []byte("x")}
-		synctest.Wait()
-		conn.Close()
-		s.access.Lock()
-		probed := s.passedHereSinceLocked("b", httpStart)
-		s.access.Unlock()
-		require.False(t, probed, "HTTP timeout triggered a replacement probe")
+				time.Sleep(time.Second)
+				slowStart := time.Now()
+				raw, conn := open(tc.host, tc.request)
+				time.Sleep(14 * time.Second)
+				raw.reads <- scriptedRead{data: []byte("x")}
+				synctest.Wait()
+				conn.Close()
+				s.access.Lock()
+				probed := s.passedHereSinceLocked("b", slowStart)
+				s.access.Unlock()
+				require.False(t, probed, "the slow reply triggered a replacement probe")
 
-		time.Sleep(time.Minute)
-		stalled, next := open("opaque")
-		defer next.Close()
-		time.Sleep(defaultFirstResponseTimeout + streakProbeWait + time.Millisecond)
-		synctest.Wait()
-		require.True(t, channelClosed(stalled.closed), "slow HTTP reply suppressed recovery for the next stalled read")
-		trial, ok := s.takeTrial("tcp", key)
-		require.True(t, ok)
-		require.Equal(t, "b", trial.out.Tag())
-	})
+				time.Sleep(time.Minute)
+				stalled, next := open("service.test:443", "opaque")
+				defer next.Close()
+				time.Sleep(defaultFirstResponseTimeout + streakProbeWait + time.Millisecond)
+				synctest.Wait()
+				require.True(t, channelClosed(stalled.closed), "the slow reply suppressed recovery for the next stalled read")
+				trial, ok := s.takeTrial("tcp", key)
+				require.True(t, ok)
+				require.Equal(t, "b", trial.out.Tag())
+			})
+		})
+	}
 }
 
 func TestRetryShortDeadlines(t *testing.T) {

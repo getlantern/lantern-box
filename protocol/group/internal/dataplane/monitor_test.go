@@ -43,6 +43,84 @@ func TestStreamHTTPMethod(t *testing.T) {
 	}
 }
 
+// partialWriter delivers only the next count in sent from each write and fails
+// it; once sent is used up, writes succeed.
+type partialWriter struct {
+	net.Conn
+	sent []int
+}
+
+func (c *partialWriter) Write(p []byte) (int, error) {
+	if len(c.sent) == 0 {
+		return len(p), nil
+	}
+	n := c.sent[0]
+	c.sent = c.sent[1:]
+	return n, os.ErrDeadlineExceeded
+}
+
+func TestStreamHTTPMethodRetriedWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sent    []int
+		request string
+		chunk   int
+		want    bool
+	}{
+		{"nothing sent", []int{0, 0}, "POST / HTTP/1.1\r\n", 1, true},
+		{"part of the method sent", []int{2}, "POST / HTTP/1.1\r\n", 3, true},
+		{"past the method", []int{7}, "POST / HTTP/1.1\r\n", 64, true},
+		{"not HTTP", []int{0, 2}, "PPOST / HTTP/1.1\r\n", 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewStream(&partialWriter{Conn: grouptest.EchoConn{}, sent: tc.sent}, time.Hour, 1, dataPlaneHooks{})
+			defer d.Close()
+			d.UnansweredAfter = UnansweredAfter
+			for rest := []byte(tc.request); len(rest) > 0; {
+				n, _ := d.Write(rest[:min(tc.chunk, len(rest))])
+				rest = rest[n:]
+			}
+			require.Equal(t, tc.want, d.StartsWithHTTPMethod())
+		})
+	}
+}
+
+// overtakenWriter holds its first write until released, then fails it with
+// nothing sent.
+type overtakenWriter struct {
+	net.Conn
+	writes        atomic.Int32
+	held, release chan struct{}
+}
+
+func (c *overtakenWriter) Write(p []byte) (int, error) {
+	if c.writes.Add(1) > 1 {
+		return len(p), nil
+	}
+	close(c.held)
+	<-c.release
+	return 0, os.ErrDeadlineExceeded
+}
+
+func TestStreamHTTPMethodOverlappingWrites(t *testing.T) {
+	conn := &overtakenWriter{Conn: grouptest.EchoConn{}, held: make(chan struct{}), release: make(chan struct{})}
+	d := NewStream(conn, time.Hour, 1, dataPlaneHooks{})
+	defer d.Close()
+	d.UnansweredAfter = UnansweredAfter
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.Write([]byte("POST /first HTTP/1.1\r\n"))
+	}()
+	<-conn.held
+	require.True(t, d.StartsWithHTTPMethod(), "a blocked request is recognized")
+	_, err := d.Write([]byte("POST /second HTTP/1.1\r\n"))
+	require.NoError(t, err)
+	close(conn.release)
+	<-done
+	require.True(t, d.StartsWithHTTPMethod())
+}
+
 func refusedErr() error {
 	return &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}
 }

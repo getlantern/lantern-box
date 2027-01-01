@@ -492,6 +492,10 @@ func (r *connReport) checkStalledRead(since time.Time) {
 	if !s.retryCurrentLocked(r.origin, since) {
 		return
 	}
+	if !s.detector.book.Known(r.origin.owner(), ledger.TCP, r.destKey, r.opened) {
+		// It could never qualify, only use up the window for one that does.
+		return
+	}
 	sel := s.selectionFor(N.NetworkTCP)
 	quiet := time.Since(sel.lastReadTimeout) >= streakSwitchCooldown
 	sel.lastReadTimeout = time.Now()
